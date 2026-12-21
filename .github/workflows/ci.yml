@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    name: Linux (Go 1.27 + Real RPM/APT Tools + 6-Target Cross-Compile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+
+      - name: Install real RPM & DEB/APT cross-test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm dpkg-dev gpgv apt
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.14.0
+
+      - name: Run full test suite with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Verify 6-target CGO_ENABLED=0 cross-compilation (GUI + CLI)
+        run: |
+          for pair in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${pair%/*}"
+            arch="${pair#*/}"
+            echo "Building ${os}/${arch}..."
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -o /dev/null ./cmd/mygo-pgp ./cmd/mygo-pgp-cli
+          done
+
+  test-macos:
+    name: macOS (Native Secure Enclave Bindings + Universal Build)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+
+      - name: Run go vet & tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Verify macOS Universal binary build
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags mygo_noinspector -o /tmp/mygo-pgp-arm64 ./cmd/mygo-pgp
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -tags mygo_noinspector -o /tmp/mygo-pgp-amd64 ./cmd/mygo-pgp
+          lipo -create -output /tmp/mygo-pgp-universal /tmp/mygo-pgp-arm64 /tmp/mygo-pgp-amd64
+          file /tmp/mygo-pgp-universal
+
+  test-windows:
+    name: Windows (Native WebAuthn PRF & DPAPI Bindings)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+
+      - name: Run go vet & tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build Windows amd64 & arm64 binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CGO_ENABLED="0"
+          $env:GOOS="windows"
+          foreach ($arch in @("amd64", "arm64")) {
+            $env:GOARCH = $arch
+            go build -tags mygo_noinspector -ldflags "-s -w -H windowsgui" -o "mygo-pgp-$arch.exe" ./cmd/mygo-pgp
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go build -ldflags "-s -w" -o "mygo-pgp-cli-$arch.exe" ./cmd/mygo-pgp-cli
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

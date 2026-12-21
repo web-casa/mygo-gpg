@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	if err := cli.Execute(os.Args[1:], os.Stdout, os.Stderr, hwunlock.NewRegistry()); err != nil {
+	if err := cli.Execute(os.Args[1:], os.Stdout, os.Stderr, hwunlock.DefaultRegistry()); err != nil {
 		var silent *cli.SilentExitError
 		if errors.As(err, &silent) && silent.ExitCode != 0 {
 			os.Exit(silent.ExitCode)

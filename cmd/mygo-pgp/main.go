@@ -17,7 +17,7 @@ func main() {
 	profile := flag.String("vault", os.Getenv("MYGO_PGP_VAULT"), "Initial vault profile ID or name")
 	flag.Parse()
 
-	svc, err := app.NewService(*dataDir, hwunlock.NewRegistry())
+	svc, err := app.NewService(*dataDir, hwunlock.DefaultRegistry())
 	if err != nil {
 		log.Fatalf("initialize vault service: %v", err)
 	}
