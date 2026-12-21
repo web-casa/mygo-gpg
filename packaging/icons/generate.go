@@ -518,6 +518,66 @@ func encodePNG(img *image.NRGBA) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// encodeICODIB encodes an NRGBA image as a standard Windows 32-bit BGRA DIB icon frame
+// (40-byte BITMAPINFOHEADER with biHeight=2*h, bottom-up BGRA XOR pixels, and 1-bpp AND mask).
+// Windows shell APIs (ExtractAssociatedIcon, Explorer, taskbar) expect BMP/DIB for sizes < 256
+// and PNG compression only for 256x256.
+func encodeICODIB(img *image.NRGBA) []byte {
+	w := img.Bounds().Dx()
+	h := img.Bounds().Dy()
+	xorSize := w * h * 4
+	andStride := ((w + 31) / 32) * 4
+	andSize := andStride * h
+
+	var buf bytes.Buffer
+	buf.Grow(40 + xorSize + andSize)
+	// BITMAPINFOHEADER (40 bytes)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))               // biSize
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))                 // biWidth
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))               // biHeight (XOR + AND)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))                // biPlanes
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))               // biBitCount
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biCompression (BI_RGB)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(xorSize+andSize))  // biSizeImage
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                 // biXPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))                 // biYPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biClrUsed
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))                // biClrImportant
+
+	// Bottom-up 32-bit BGRA XOR bitmap
+	xorRow := make([]byte, w*4)
+	for y := h - 1; y >= 0; y-- {
+		for x := 0; x < w; x++ {
+			off := img.PixOffset(x, y)
+			r := img.Pix[off+0]
+			g := img.Pix[off+1]
+			b := img.Pix[off+2]
+			a := img.Pix[off+3]
+			dx := x * 4
+			xorRow[dx+0] = b
+			xorRow[dx+1] = g
+			xorRow[dx+2] = r
+			xorRow[dx+3] = a
+		}
+		buf.Write(xorRow)
+	}
+
+	// Bottom-up 1-bpp AND mask (1 = transparent where alpha == 0)
+	andRow := make([]byte, andStride)
+	for y := h - 1; y >= 0; y-- {
+		clear(andRow)
+		for x := 0; x < w; x++ {
+			off := img.PixOffset(x, y)
+			if img.Pix[off+3] == 0 {
+				andRow[x/8] |= 0x80 >> uint(x%8)
+			}
+		}
+		buf.Write(andRow)
+	}
+
+	return buf.Bytes()
+}
+
 // buildICO builds a multi-resolution PNG-in-ICO container.
 func buildICO(sizes []int, pngData map[int][]byte) ([]byte, error) {
 	var buf bytes.Buffer
@@ -831,7 +891,7 @@ func main() {
 		pngMain[s] = data
 	}
 
-	pngICO := make(map[int][]byte)
+	icoFrames := make(map[int][]byte)
 	icoSizes := []int{16, 32, 48, 64, 128, 256}
 	for _, s := range icoSizes {
 		var img *image.NRGBA
@@ -840,19 +900,23 @@ func main() {
 		} else {
 			img = downsampleArea(master, s)
 		}
-		data, err := encodePNG(img)
-		if err != nil {
-			panic(err)
+		if s >= 256 {
+			data, err := encodePNG(img)
+			if err != nil {
+				panic(err)
+			}
+			icoFrames[s] = data
+		} else {
+			icoFrames[s] = encodeICODIB(img)
 		}
-		pngICO[s] = data
 	}
 
 	// Standalone PNGs for Linux & documentation/preview
 	mustWriteFile("packaging/icons/mygo-gpg-1024.png", pngMain[1024])
 	mustWriteFile("packaging/icons/mygo-gpg-256.png", pngMain[256])
 
-	// Windows multi-size .ico
-	icoBytes, err := buildICO(icoSizes, pngICO)
+	// Windows multi-size .ico (32-bit DIB for <=128px, PNG for 256px)
+	icoBytes, err := buildICO(icoSizes, icoFrames)
 	if err != nil {
 		panic(err)
 	}
@@ -866,13 +930,13 @@ func main() {
 	mustWriteFile("packaging/macos/AppIcon.icns", icnsBytes)
 
 	// Windows COFF .syso resource files (CGO_ENABLED=0 native go build embedding)
-	sysoAMD64, err := buildWindowsSYSO(0x8664, 0x0003, icoSizes, pngICO)
+	sysoAMD64, err := buildWindowsSYSO(0x8664, 0x0003, icoSizes, icoFrames)
 	if err != nil {
 		panic(err)
 	}
 	mustWriteFile("cmd/mygo-gpg/resource_windows_amd64.syso", sysoAMD64)
 
-	sysoARM64, err := buildWindowsSYSO(0xAA64, 0x0002, icoSizes, pngICO)
+	sysoARM64, err := buildWindowsSYSO(0xAA64, 0x0002, icoSizes, icoFrames)
 	if err != nil {
 		panic(err)
 	}

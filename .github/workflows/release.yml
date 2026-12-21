@@ -52,7 +52,9 @@ jobs:
   build-macos:
     name: Build macOS Universal (arm64 + amd64)
     needs: [validate-tag]
-    runs-on: macos-latest
+    # Pure-Go CGO_ENABLED=0 universal cross-build (arm64+amd64) runs identically on Intel & Apple Silicon;
+    # macos-15-intel avoids GitHub Actions macOS arm64 runner capacity queues while keeping full Xcode/notarytool support.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
