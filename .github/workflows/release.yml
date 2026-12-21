@@ -330,5 +330,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.validate-tag.outputs.tag }}
+          prerelease: ${{ contains(needs.validate-tag.outputs.tag, '-') }}
           generate_release_notes: true
           files: all-assets/*
