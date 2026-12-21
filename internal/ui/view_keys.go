@@ -9,9 +9,9 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
 )
 
 func (a *App) renderKeysView() {

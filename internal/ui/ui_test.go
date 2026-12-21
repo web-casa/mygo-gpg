@@ -13,11 +13,11 @@ import (
 
 	mui "github.com/egoist/mygo/ui"
 	"github.com/pquerna/otp/totp"
-	"github.com/web-casa/mygo-pgp/internal/app"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/app"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 type fakeClipboard struct {
@@ -142,7 +142,7 @@ func TestFullInteractiveDesktopFlowHeadless(t *testing.T) {
 	tt := mui.NewTester(a.Render, 1200, 780)
 	tt.Frame()
 
-	if !tt.HasText("Welcome to mygo-pgp") {
+	if !tt.HasText("Welcome to mygo-gpg") {
 		t.Fatalf("expected welcome screen, got texts: %v", tt.Texts())
 	}
 
@@ -196,7 +196,7 @@ func TestFullInteractiveDesktopFlowHeadless(t *testing.T) {
 		t.Fatalf("click Text & File Crypto: %v", err)
 	}
 	tt.Frame()
-	a.textInput.Set("Hello MyGo PGP Native GPU UI!")
+	a.textInput.Set("Hello MyGo GPG Native GPU UI!")
 	tt.Frame()
 
 	if err := tt.Click("Clearsign"); err != nil {

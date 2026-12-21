@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
 )
 
 const (
-	DefaultRepo            = "web-casa/mygo-pgp"
+	DefaultRepo            = "web-casa/mygo-gpg"
 	maxReleaseResponseSize = 256 << 10 // 256 KiB
 )
 
@@ -93,7 +93,7 @@ func CheckLatestRelease(ctx context.Context, currentVersion, repo string) (*Rele
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "mygo-pgp/"+Version)
+	req.Header.Set("User-Agent", "mygo-gpg/"+Version)
 
 	resp, err := client.Do(req)
 	if err != nil {

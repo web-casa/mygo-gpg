@@ -16,7 +16,7 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 )
 
 const (
@@ -39,7 +39,7 @@ const (
 	laErrorSystemCancel      = int64(-4)
 	laErrorAppCancel         = int64(-9)
 
-	macOSTouchIDTagPrefix = "com.web-casa.mygo-pgp.se."
+	macOSTouchIDTagPrefix = "com.web-casa.mygo-gpg.se."
 )
 
 type darwinSecAPI struct {
@@ -405,7 +405,7 @@ func (p *MacOSTouchIDProvider) Enroll(ctx context.Context, vaultID string, keyEp
 
 	tag := macOSTouchIDTagPrefix + slotID
 	if label == "" {
-		label = "mygo-pgp Touch ID (" + slotID[:8] + ")"
+		label = "mygo-gpg Touch ID (" + slotID[:8] + ")"
 	}
 
 	var eciesCiphertext []byte
@@ -531,7 +531,7 @@ func (p *MacOSTouchIDProvider) Unlock(ctx context.Context, vaultID string, keyEp
 		return nil, errors.New("missing Secure Enclave ECIES blob")
 	}
 	if promptReason == "" {
-		promptReason = "Unlock mygo-pgp Vault"
+		promptReason = "Unlock mygo-gpg Vault"
 	}
 
 	var hwSecret []byte

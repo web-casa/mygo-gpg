@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 )
 
 const (
@@ -100,11 +100,11 @@ func (p *LinuxSecretServiceProvider) Enroll(ctx context.Context, vaultID string,
 	defer crypto.ZeroBytes(hwSecret)
 
 	if label == "" {
-		label = "mygo-pgp Linux Keyring (" + slotID[:8] + ")"
+		label = "mygo-gpg Linux Keyring (" + slotID[:8] + ")"
 	}
 
 	attrs := map[string]string{
-		"application": "mygo-pgp",
+		"application": "mygo-gpg",
 		"vault_id":    vaultID,
 		"slot_id":     slotID,
 	}
@@ -174,7 +174,7 @@ func (p *LinuxSecretServiceProvider) Unlock(ctx context.Context, vaultID string,
 	defer closeSession()
 
 	attrs := map[string]string{
-		"application": "mygo-pgp",
+		"application": "mygo-gpg",
 		"vault_id":    vaultID,
 		"slot_id":     slot.SlotID,
 	}
@@ -229,12 +229,12 @@ func (p *LinuxSecretServiceProvider) Remove(ctx context.Context, slot HardwareSl
 	}
 	defer closeSession()
 
-	// Strictly discover items owned by mygo-pgp via SearchItems attributes rather than trusting
+	// Strictly discover items owned by mygo-gpg via SearchItems attributes rather than trusting
 	// an arbitrary D-Bus object path from slot JSON.
 	svc := conn.Object(dbusSecretsService, dbusSecretsPath)
 	var unlocked, locked []dbus.ObjectPath
 	attrs := map[string]string{
-		"application": "mygo-pgp",
+		"application": "mygo-gpg",
 		"slot_id":     slot.SlotID,
 	}
 	if err := svc.CallWithContext(ctx, dbusServiceIface+".SearchItems", 0, attrs).Store(&unlocked, &locked); err != nil {

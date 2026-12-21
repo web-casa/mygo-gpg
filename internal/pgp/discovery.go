@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
 )
 
 const (
@@ -226,7 +226,7 @@ func fetchSafeHTTPS(ctx context.Context, client *http.Client, rawURL string) ([]
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "mygo-pgp")
+	req.Header.Set("User-Agent", "mygo-gpg")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

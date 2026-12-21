@@ -13,7 +13,7 @@ import (
 
 	"github.com/pquerna/otp/totp"
 	qrcode "github.com/skip2/go-qrcode"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 )
 
 const (
@@ -32,7 +32,7 @@ type RecoveryCodeRecord struct {
 
 func GenerateTOTPSecret(issuer, username string) (secret string, provisioningURL string, err error) {
 	if strings.TrimSpace(issuer) == "" {
-		issuer = "mygo-pgp"
+		issuer = "mygo-gpg"
 	}
 	key, err := totp.Generate(totp.GenerateOpts{
 		Issuer:      issuer,

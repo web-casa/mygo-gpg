@@ -13,7 +13,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"golang.org/x/sys/windows"
 )
 
@@ -47,7 +47,7 @@ const (
 	errWin32Canceled = uint32(1223)
 
 	cryptProtectUIForbidden = uint32(0x01)
-	webauthnRPID            = "mygo-pgp.local"
+	webauthnRPID            = "mygo-gpg.local"
 )
 
 type webauthnRPEntityInfo struct {
@@ -277,7 +277,7 @@ func (p *WindowsWebAuthnProvider) Enroll(ctx context.Context, vaultID string, ke
 		return nil, err
 	}
 	if label == "" {
-		label = "mygo-pgp Windows Hello (" + slotID[:8] + ")"
+		label = "mygo-gpg Windows Hello (" + slotID[:8] + ")"
 	}
 
 	credID, err := p.makeCredential(ctx, slotID, label)
@@ -368,7 +368,7 @@ func (p *WindowsWebAuthnProvider) makeCredential(ctx context.Context, slotID, la
 	}
 
 	rpIDPtr, _ := windows.UTF16PtrFromString(webauthnRPID)
-	rpNamePtr, _ := windows.UTF16PtrFromString("mygo-pgp")
+	rpNamePtr, _ := windows.UTF16PtrFromString("mygo-gpg")
 	userNamePtr, _ := windows.UTF16PtrFromString(label)
 	pubKeyPtr, _ := windows.UTF16PtrFromString("public-key")
 	sha256Ptr, _ := windows.UTF16PtrFromString("SHA-256")
@@ -618,7 +618,7 @@ func (p *WindowsDPAPIProvider) Enroll(ctx context.Context, vaultID string, keyEp
 	if label == "" {
 		label = "Windows DPAPI Convenience (" + slotID[:8] + ")"
 	}
-	entropy := crypto.BuildAAD("mygopgp", "dpapi", "v1", vaultID, slotID)
+	entropy := crypto.BuildAAD("mygogpg", "dpapi", "v1", vaultID, slotID)
 	protected, err := dpapiProtect(hwSecret, entropy)
 	if err != nil {
 		return nil, err
@@ -661,7 +661,7 @@ func (p *WindowsDPAPIProvider) Unlock(ctx context.Context, vaultID string, keyEp
 	if err != nil || len(protected) == 0 {
 		return nil, errors.New("missing DPAPI blob")
 	}
-	entropy := crypto.BuildAAD("mygopgp", "dpapi", "v1", vaultID, slot.SlotID)
+	entropy := crypto.BuildAAD("mygogpg", "dpapi", "v1", vaultID, slot.SlotID)
 	hwSecret, err := dpapiUnprotect(protected, entropy)
 	if err != nil {
 		return nil, err

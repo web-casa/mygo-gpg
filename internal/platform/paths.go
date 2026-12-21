@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const AppDirName = "mygo-pgp"
+const AppDirName = "mygo-gpg"
 
 // ErrAtomicNoReplaceUnsupported indicates the host OS/filesystem cannot guarantee atomic non-replacing rename.
 var ErrAtomicNoReplaceUnsupported = errors.New("atomic non-replacing rename is not supported on this filesystem")

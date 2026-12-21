@@ -9,16 +9,16 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/platform"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 const (
-	EnvCIKeyFile        = "MYGO_PGP_CI_KEY_FILE"
-	EnvCIPassphraseFile = "MYGO_PGP_CI_PASSPHRASE_FILE"
-	EnvCIPassphrase     = "MYGO_PGP_CI_PASSPHRASE"
+	EnvCIKeyFile        = "MYGO_GPG_CI_KEY_FILE"
+	EnvCIPassphraseFile = "MYGO_GPG_CI_PASSPHRASE_FILE"
+	EnvCIPassphrase     = "MYGO_GPG_CI_PASSPHRASE"
 
 	maxCIKeyBytes        = 4 << 20 // 4 MiB
 	maxCIPassphraseBytes = 4096
@@ -146,8 +146,8 @@ func LoadCIPublicKeyRing(pubKeyFiles []string) (openpgp.EntityList, error) {
 	return out, nil
 }
 
-// ResolveCIPassphrase loads a CI passphrase from --passphrase-file, MYGO_PGP_CI_PASSPHRASE_FILE,
-// or MYGO_PGP_CI_PASSPHRASE (in that precedence order). Empty string is valid for unprotected keys.
+// ResolveCIPassphrase loads a CI passphrase from --passphrase-file, MYGO_GPG_CI_PASSPHRASE_FILE,
+// or MYGO_GPG_CI_PASSPHRASE (in that precedence order). Empty string is valid for unprotected keys.
 func ResolveCIPassphrase(passphraseFile string) (string, error) {
 	if strings.TrimSpace(passphraseFile) == "" {
 		passphraseFile = strings.TrimSpace(os.Getenv(EnvCIPassphraseFile))

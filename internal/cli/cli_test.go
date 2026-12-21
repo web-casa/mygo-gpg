@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
 )
 
 func TestHeadlessCICLIJSONAndPermissionEnforcement(t *testing.T) {

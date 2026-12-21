@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and codesign mygo-pgp.app and mygo-pgp-cli locally on macOS.
+# Build and codesign mygo-gpg.app and mygo-gpg-cli locally on macOS.
 # Usage:
 #   ./scripts/sign-macos-local.sh
 #   ARCH=universal \
 #     CODESIGN_IDENTITY="Developer ID Application: Web Casa (XXXXXXXXXX)" \
 #     APPLE_TEAM_ID="XXXXXXXXXX" \
-#     PROVISION_PROFILE_PATH="$HOME/Downloads/mygo_pgp_mac.provisionprofile" \
+#     PROVISION_PROFILE_PATH="$HOME/Downloads/mygo_gpg_mac.provisionprofile" \
 #     ./scripts/sign-macos-local.sh
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
-APP_BUNDLE="$DIST_DIR/mygo-pgp.app"
+APP_BUNDLE="$DIST_DIR/mygo-gpg.app"
 ARCH="${ARCH:-host}" # host | universal
 VERSION="${VERSION:-$(git -C "$ROOT_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)}"
 COMMIT="${COMMIT:-$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-LDFLAGS="-s -w -X github.com/web-casa/mygo-pgp/internal/buildinfo.Version=${VERSION} -X github.com/web-casa/mygo-pgp/internal/buildinfo.Commit=${COMMIT} -X github.com/web-casa/mygo-pgp/internal/buildinfo.BuildDate=${BUILD_DATE}"
+LDFLAGS="-s -w -X github.com/web-casa/mygo-gpg/internal/buildinfo.Version=${VERSION} -X github.com/web-casa/mygo-gpg/internal/buildinfo.Commit=${COMMIT} -X github.com/web-casa/mygo-gpg/internal/buildinfo.BuildDate=${BUILD_DATE}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "ERROR: scripts/sign-macos-local.sh must be run on macOS." >&2
@@ -34,21 +34,21 @@ mkdir -p "$DIST_DIR"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-echo "==> Building mygo-pgp (ARCH=${ARCH}, VERSION=${VERSION}, CGO_ENABLED=0)..."
+echo "==> Building mygo-gpg (ARCH=${ARCH}, VERSION=${VERSION}, CGO_ENABLED=0)..."
 if [[ "$ARCH" == "universal" ]]; then
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -tags mygo_noinspector -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-pgp-arm64" "$ROOT_DIR/cmd/mygo-pgp"
-  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -tags mygo_noinspector -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-pgp-amd64" "$ROOT_DIR/cmd/mygo-pgp"
-  lipo -create -output "$APP_BUNDLE/Contents/MacOS/mygo-pgp" "$DIST_DIR/mygo-pgp-arm64" "$DIST_DIR/mygo-pgp-amd64"
-  rm -f "$DIST_DIR/mygo-pgp-arm64" "$DIST_DIR/mygo-pgp-amd64"
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -tags mygo_noinspector -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-gpg-arm64" "$ROOT_DIR/cmd/mygo-gpg"
+  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -tags mygo_noinspector -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-gpg-amd64" "$ROOT_DIR/cmd/mygo-gpg"
+  lipo -create -output "$APP_BUNDLE/Contents/MacOS/mygo-gpg" "$DIST_DIR/mygo-gpg-arm64" "$DIST_DIR/mygo-gpg-amd64"
+  rm -f "$DIST_DIR/mygo-gpg-arm64" "$DIST_DIR/mygo-gpg-amd64"
 
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-pgp-cli-arm64" "$ROOT_DIR/cmd/mygo-pgp-cli"
-  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-pgp-cli-amd64" "$ROOT_DIR/cmd/mygo-pgp-cli"
-  lipo -create -output "$DIST_DIR/mygo-pgp-cli" "$DIST_DIR/mygo-pgp-cli-arm64" "$DIST_DIR/mygo-pgp-cli-amd64"
-  rm -f "$DIST_DIR/mygo-pgp-cli-arm64" "$DIST_DIR/mygo-pgp-cli-amd64"
+  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-gpg-cli-arm64" "$ROOT_DIR/cmd/mygo-gpg-cli"
+  CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-gpg-cli-amd64" "$ROOT_DIR/cmd/mygo-gpg-cli"
+  lipo -create -output "$DIST_DIR/mygo-gpg-cli" "$DIST_DIR/mygo-gpg-cli-arm64" "$DIST_DIR/mygo-gpg-cli-amd64"
+  rm -f "$DIST_DIR/mygo-gpg-cli-arm64" "$DIST_DIR/mygo-gpg-cli-amd64"
 else
   HOST_GOARCH="$(go env GOARCH)"
-  CGO_ENABLED=0 GOOS=darwin GOARCH="$HOST_GOARCH" go build -trimpath -tags mygo_noinspector -ldflags "$LDFLAGS" -o "$APP_BUNDLE/Contents/MacOS/mygo-pgp" "$ROOT_DIR/cmd/mygo-pgp"
-  CGO_ENABLED=0 GOOS=darwin GOARCH="$HOST_GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-pgp-cli" "$ROOT_DIR/cmd/mygo-pgp-cli"
+  CGO_ENABLED=0 GOOS=darwin GOARCH="$HOST_GOARCH" go build -trimpath -tags mygo_noinspector -ldflags "$LDFLAGS" -o "$APP_BUNDLE/Contents/MacOS/mygo-gpg" "$ROOT_DIR/cmd/mygo-gpg"
+  CGO_ENABLED=0 GOOS=darwin GOARCH="$HOST_GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "$DIST_DIR/mygo-gpg-cli" "$ROOT_DIR/cmd/mygo-gpg-cli"
 fi
 
 sed "s/__VERSION__/${CLEAN_VERSION}/g" "$ROOT_DIR/packaging/macos/Info.plist" > "$APP_BUNDLE/Contents/Info.plist"
@@ -64,7 +64,7 @@ if [[ -z "$PROFILE_SRC" && -f "$ROOT_DIR/packaging/macos/embedded.provisionprofi
   PROFILE_SRC="$ROOT_DIR/packaging/macos/embedded.provisionprofile"
 fi
 
-ENTITLEMENTS_TMP="$(mktemp "${TMPDIR:-/tmp}/mygo-pgp-entitlements.XXXXXX.plist")"
+ENTITLEMENTS_TMP="$(mktemp "${TMPDIR:-/tmp}/mygo-gpg-entitlements.XXXXXX.plist")"
 trap 'rm -f "$ENTITLEMENTS_TMP"' EXIT
 
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
@@ -100,23 +100,23 @@ if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
   # Standalone CLI Mach-O binaries cannot embed a provisioning profile; sign cleanly with Hardened Runtime only.
   codesign --force --options runtime --timestamp \
     --sign "$CODESIGN_IDENTITY" \
-    "$DIST_DIR/mygo-pgp-cli"
+    "$DIST_DIR/mygo-gpg-cli"
 else
   echo "WARN: No Apple Development / Developer ID signing identity found in keychain." >&2
   echo "      Falling back to ad-hoc signature (GUI runs normally; Touch ID Secure Enclave requires Apple cert + provisioning profile)." >&2
   cp "$ROOT_DIR/packaging/macos/entitlements-adhoc.plist" "$ENTITLEMENTS_TMP"
   codesign --force --deep --sign - --entitlements "$ENTITLEMENTS_TMP" "$APP_BUNDLE"
-  codesign --force --sign - "$DIST_DIR/mygo-pgp-cli"
+  codesign --force --sign - "$DIST_DIR/mygo-gpg-cli"
 fi
 
 echo "==> Verifying codesign integrity..."
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
-codesign --verify --strict --verbose=2 "$DIST_DIR/mygo-pgp-cli"
+codesign --verify --strict --verbose=2 "$DIST_DIR/mygo-gpg-cli"
 codesign -d --entitlements - "$APP_BUNDLE" 2>/dev/null || true
 
 echo ""
 echo "Done! Built:"
 echo "  App: $APP_BUNDLE"
-echo "  CLI: $DIST_DIR/mygo-pgp-cli"
+echo "  CLI: $DIST_DIR/mygo-gpg-cli"
 echo "Run:"
 echo "  open \"$APP_BUNDLE\""

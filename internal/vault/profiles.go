@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/platform"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 const (

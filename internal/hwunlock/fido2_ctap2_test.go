@@ -13,7 +13,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 )
 
 // fakeCTAP2Device simulates a real USB-HID FIDO2 CTAP2 authenticator supporting

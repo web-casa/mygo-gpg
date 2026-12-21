@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/pquerna/otp/totp"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 func TestHighSecurityPerOpNeverCachesRootKeyInRAM(t *testing.T) {

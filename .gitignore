@@ -1,8 +1,8 @@
 # Build artifacts
 /build/
 /dist/
-/mygo-pgp
-/mygo-pgp-cli
+/mygo-gpg
+/mygo-gpg-cli
 *.exe
 *.app
 *.dmg
@@ -16,7 +16,7 @@
 *.gpg
 *.rev
 *.gpgvault
-*.mygopgp
+*.mygogpg
 profiles.json
 profiles.lock
 state.json

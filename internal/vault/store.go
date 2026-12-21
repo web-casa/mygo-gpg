@@ -14,12 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/auth"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/platform"
+	"github.com/web-casa/mygo-gpg/internal/auth"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 const (
@@ -223,11 +223,11 @@ func (s *Store) Initialized() bool {
 }
 
 func passwordSlotAAD(vaultID string, keyEpoch uint64) []byte {
-	return crypto.BuildAAD("mygopgp", "v1", "slot", vaultID, "password", strconv.FormatUint(keyEpoch, 10))
+	return crypto.BuildAAD("mygogpg", "v1", "slot", vaultID, "password", strconv.FormatUint(keyEpoch, 10))
 }
 
 func recoverySlotAAD(vaultID string, keyEpoch uint64) []byte {
-	return crypto.BuildAAD("mygopgp", "v1", "slot", vaultID, "recovery", strconv.FormatUint(keyEpoch, 10))
+	return crypto.BuildAAD("mygogpg", "v1", "slot", vaultID, "recovery", strconv.FormatUint(keyEpoch, 10))
 }
 
 // StatePolicyDigest produces a canonical SHA-256 commitment over ALL security-relevant plaintext
@@ -262,7 +262,7 @@ func StatePolicyDigest(state State) string {
 // vaultID, keyEpoch, commitSeq, and the critical security policy in state.json.
 func PayloadAAD(state State, commitSeq uint64) []byte {
 	return crypto.BuildAAD(
-		"mygopgp", "v1", "vault",
+		"mygogpg", "v1", "vault",
 		state.VaultID,
 		strconv.FormatUint(state.KeyEpoch, 10),
 		strconv.FormatUint(commitSeq, 10),
@@ -317,7 +317,7 @@ func (s *Store) Init(opts InitOptions) (*InitResult, error) {
 		keyEpoch := uint64(1)
 		commitSeq := uint64(1)
 
-		totpSecret, totpURL, err := auth.GenerateTOTPSecret("mygo-pgp", username)
+		totpSecret, totpURL, err := auth.GenerateTOTPSecret("mygo-gpg", username)
 		if err != nil {
 			crypto.ZeroBytes(rootKey)
 			return err
@@ -962,7 +962,7 @@ func (s *Store) RecoverWithOfflineKey(opts OfflineRecoveryOptions) (*OfflineReco
 		var newTOTPSecret, newTOTPURL string
 		var newCodes []string
 		if opts.ResetTOTP {
-			sec, u, err := auth.GenerateTOTPSecret("mygo-pgp", stateCopy.Username)
+			sec, u, err := auth.GenerateTOTPSecret("mygo-gpg", stateCopy.Username)
 			if err != nil {
 				crypto.ZeroBytes(newRootKey)
 				return err

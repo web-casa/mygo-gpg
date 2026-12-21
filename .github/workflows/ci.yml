@@ -43,7 +43,7 @@ jobs:
             os="${pair%/*}"
             arch="${pair#*/}"
             echo "Building ${os}/${arch}..."
-            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -o /dev/null ./cmd/mygo-pgp ./cmd/mygo-pgp-cli
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -o /dev/null ./cmd/mygo-gpg ./cmd/mygo-gpg-cli
           done
 
   test-macos:
@@ -64,10 +64,10 @@ jobs:
 
       - name: Verify macOS Universal binary build
         run: |
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags mygo_noinspector -o /tmp/mygo-pgp-arm64 ./cmd/mygo-pgp
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -tags mygo_noinspector -o /tmp/mygo-pgp-amd64 ./cmd/mygo-pgp
-          lipo -create -output /tmp/mygo-pgp-universal /tmp/mygo-pgp-arm64 /tmp/mygo-pgp-amd64
-          file /tmp/mygo-pgp-universal
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags mygo_noinspector -o /tmp/mygo-gpg-arm64 ./cmd/mygo-gpg
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -tags mygo_noinspector -o /tmp/mygo-gpg-amd64 ./cmd/mygo-gpg
+          lipo -create -output /tmp/mygo-gpg-universal /tmp/mygo-gpg-arm64 /tmp/mygo-gpg-amd64
+          file /tmp/mygo-gpg-universal
 
   test-windows:
     name: Windows (Native WebAuthn PRF & DPAPI Bindings)
@@ -93,8 +93,8 @@ jobs:
           $env:GOOS="windows"
           foreach ($arch in @("amd64", "arm64")) {
             $env:GOARCH = $arch
-            go build -tags mygo_noinspector -ldflags "-s -w -H windowsgui" -o "mygo-pgp-$arch.exe" ./cmd/mygo-pgp
+            go build -tags mygo_noinspector -ldflags "-s -w -H windowsgui" -o "mygo-gpg-$arch.exe" ./cmd/mygo-gpg
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            go build -ldflags "-s -w" -o "mygo-pgp-cli-$arch.exe" ./cmd/mygo-pgp-cli
+            go build -ldflags "-s -w" -o "mygo-gpg-cli-$arch.exe" ./cmd/mygo-gpg-cli
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

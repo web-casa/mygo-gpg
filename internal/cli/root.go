@@ -10,13 +10,13 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/web-casa/mygo-pgp/internal/app"
-	"github.com/web-casa/mygo-pgp/internal/audit"
-	"github.com/web-casa/mygo-pgp/internal/buildinfo"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/prompt"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/app"
+	"github.com/web-casa/mygo-gpg/internal/audit"
+	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/prompt"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 const jsonSchemaVersion = 1
@@ -67,7 +67,7 @@ func NewRootCmd(out, errOut io.Writer, hwRegistry *hwunlock.Registry) *cobra.Com
 	}
 
 	root := &cobra.Command{
-		Use:           "mygo-pgp-cli",
+		Use:           "mygo-gpg-cli",
 		Short:         "Pure Go OpenPGP Vault, RPM & DEB/APT Signing CLI",
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -179,7 +179,7 @@ func (rc *rootContext) openService() (*app.Service, error) {
 }
 
 // unlockForCommand unlocks a vault for a single CLI invocation using interactive prompts
-// (or optional restricted secret files via env MYGO_PGP_VAULT_PASSWORD_FILE / TOTP prompt).
+// (or optional restricted secret files via env MYGO_GPG_VAULT_PASSWORD_FILE / TOTP prompt).
 func (rc *rootContext) unlockForCommand(svc *app.Service) error {
 	st, err := svc.Status()
 	if err != nil {
@@ -208,7 +208,7 @@ func (rc *rootContext) unlockForCommand(svc *app.Service) error {
 }
 
 func readVaultPasswordInteractive() (string, error) {
-	if pwFile := strings.TrimSpace(os.Getenv("MYGO_PGP_VAULT_PASSWORD_FILE")); pwFile != "" {
+	if pwFile := strings.TrimSpace(os.Getenv("MYGO_GPG_VAULT_PASSWORD_FILE")); pwFile != "" {
 		raw, err := app.ReadRestrictedSecretFile(pwFile, 4096)
 		if err != nil {
 			return "", err
@@ -238,7 +238,7 @@ func (rc *rootContext) newVersionCmd() *cobra.Command {
 				payload["update"] = upd
 			}
 			return rc.emitOK(payload, func(w io.Writer) {
-				writef(w, "mygo-pgp %s (%s, %s, %s/%s)\n", info.Version, info.Commit, info.GoVersion, info.GOOS, info.GOARCH)
+				writef(w, "mygo-gpg %s (%s, %s, %s/%s)\n", info.Version, info.Commit, info.GoVersion, info.GOOS, info.GOARCH)
 				if upd != nil {
 					if upd.UpdateAvail {
 						writef(w, "Update available: %s (%s)\n", upd.TagName, upd.HTMLURL)

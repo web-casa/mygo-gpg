@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 )
 
 // TrustTier distinguishes hardware-enforced cryptographic wrapping from OS keychain convenience storage.
@@ -67,7 +67,7 @@ func SlotAAD(vaultID string, keyEpoch uint64, slot HardwareSlot) []byte {
 	credDigest := crypto.SHA256Hex([]byte(slot.CredentialID))
 	extDigest := crypto.SHA256Hex([]byte(slot.ExternalBlob))
 	return crypto.BuildAAD(
-		"mygopgp", "v1", "slot",
+		"mygogpg", "v1", "slot",
 		vaultID, "hardware",
 		slot.SlotID, string(slot.Kind), string(slot.TrustTier), credDigest, extDigest,
 		strconv.FormatUint(keyEpoch, 10),

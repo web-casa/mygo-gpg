@@ -11,7 +11,7 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
 )
 
 // BuildTrayIconPNG renders a crisp 32x32 shield-with-keyhole tray icon PNG without external assets.

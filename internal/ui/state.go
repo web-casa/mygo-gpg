@@ -13,15 +13,15 @@ import (
 	"github.com/egoist/mygo"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
-	"github.com/web-casa/mygo-pgp/internal/app"
-	"github.com/web-casa/mygo-pgp/internal/apt"
-	"github.com/web-casa/mygo-pgp/internal/audit"
-	"github.com/web-casa/mygo-pgp/internal/backup"
-	"github.com/web-casa/mygo-pgp/internal/buildinfo"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/rpm"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/app"
+	"github.com/web-casa/mygo-gpg/internal/apt"
+	"github.com/web-casa/mygo-gpg/internal/audit"
+	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/rpm"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 // verifyBannerKind distinguishes valid, invalid, and unsigned text crypto verification states.
@@ -280,8 +280,8 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		aptSuite:         mui.NewSignal("stable"),
 		aptCodename:      mui.NewSignal("stable"),
 		aptComponent:     mui.NewSignal("main"),
-		aptOrigin:        mui.NewSignal("mygo-pgp"),
-		aptLabel:         mui.NewSignal("mygo-pgp"),
+		aptOrigin:        mui.NewSignal("mygo-gpg"),
+		aptLabel:         mui.NewSignal("mygo-gpg"),
 		aptValidDays:     mui.NewSignal("30"),
 		aptOutDir:        mui.NewSignal(""),
 		aptExportPubKey:  mui.NewSignal(true),

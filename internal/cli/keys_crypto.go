@@ -8,12 +8,12 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/web-casa/mygo-pgp/internal/app"
-	"github.com/web-casa/mygo-pgp/internal/apt"
-	"github.com/web-casa/mygo-pgp/internal/backup"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/prompt"
+	"github.com/web-casa/mygo-gpg/internal/app"
+	"github.com/web-casa/mygo-gpg/internal/apt"
+	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/prompt"
 )
 
 // ---- key ----
@@ -637,13 +637,13 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 func (rc *rootContext) newBackupCmd() *cobra.Command {
 	backupCmd := &cobra.Command{
 		Use:   "backup",
-		Short: "Export and restore single-file .mygopgp encrypted Vault backups",
+		Short: "Export and restore single-file .mygogpg encrypted Vault backups",
 	}
 
 	var overwriteBackup bool
 	expBakCmd := &cobra.Command{
-		Use:   "export <output.mygopgp>",
-		Short: "Export an encrypted .mygopgp backup (verifies password, TOTP, and offline recovery key)",
+		Use:   "export <output.mygogpg>",
+		Short: "Export an encrypted .mygogpg backup (verifies password, TOTP, and offline recovery key)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			svc, err := rc.openService()
@@ -680,8 +680,8 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 	var mode string
 	var rotateRec, resetTOTP bool
 	restoreCmd := &cobra.Command{
-		Use:   "restore <backup.mygopgp>",
-		Short: "Restore a Vault from a .mygopgp backup (normal, recovery_code, or offline_recovery_key)",
+		Use:   "restore <backup.mygogpg>",
+		Short: "Restore a Vault from a .mygogpg backup (normal, recovery_code, or offline_recovery_key)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := rc.openService()
@@ -763,7 +763,7 @@ func (rc *rootContext) newMigrateCmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-				opts.NewPassword, err = prompt.ReadConfirmedSecret("New mygo-pgp master password (>=12 chars)", "Confirm new password")
+				opts.NewPassword, err = prompt.ReadConfirmedSecret("New mygo-gpg master password (>=12 chars)", "Confirm new password")
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
@@ -773,7 +773,7 @@ func (rc *rootContext) newMigrateCmd() *cobra.Command {
 					return rc.emitFail(nil, err, nil)
 				}
 				if len(opts.Password) < 12 {
-					opts.NewPassword, err = prompt.ReadConfirmedSecret("New mygo-pgp master password (>=12 chars)", "Confirm new password")
+					opts.NewPassword, err = prompt.ReadConfirmedSecret("New mygo-gpg master password (>=12 chars)", "Confirm new password")
 					if err != nil {
 						return rc.emitFail(nil, err, nil)
 					}

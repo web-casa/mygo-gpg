@@ -13,7 +13,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
 )
 
 const maxSignatureBytes = 1 << 20 // 1 MiB

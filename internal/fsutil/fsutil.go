@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/web-casa/mygo-pgp/internal/platform"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 // ErrLimitExceeded indicates a stream or file exceeded its configured size bound.

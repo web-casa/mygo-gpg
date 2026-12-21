@@ -18,7 +18,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 )
 
 // CTAPHID & CTAP2 protocol constants (FIDO Alliance CTAP 2.1 specification).
@@ -46,8 +46,8 @@ const (
 	ctap2StatusNoCredentials     = byte(0x2E)
 	ctap2StatusPINRequired       = byte(0x36)
 
-	fido2RPID   = "mygo-pgp.local"
-	fido2RPName = "mygo-pgp"
+	fido2RPID   = "mygo-gpg.local"
+	fido2RPName = "mygo-gpg"
 )
 
 // HIDDevice represents an open raw 64-byte CTAPHID transport (real /dev/hidraw or test simulator).

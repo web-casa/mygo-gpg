@@ -8,10 +8,10 @@ import (
 	"github.com/Cyenoch/mygoicons/lucide"
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
-	"github.com/web-casa/mygo-pgp/internal/buildinfo"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 func (a *App) renderAuditSettingsView() {

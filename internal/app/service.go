@@ -8,14 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/audit"
-	"github.com/web-casa/mygo-pgp/internal/auth"
-	"github.com/web-casa/mygo-pgp/internal/backup"
-	"github.com/web-casa/mygo-pgp/internal/buildinfo"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/audit"
+	"github.com/web-casa/mygo-gpg/internal/auth"
+	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 var (
@@ -355,7 +355,7 @@ func (s *Service) UnlockHardware(ctx context.Context, slotID, promptReason strin
 		return nil, err
 	}
 	if promptReason == "" {
-		promptReason = "Unlock mygo-pgp Vault"
+		promptReason = "Unlock mygo-gpg Vault"
 	}
 
 	snap, err := store.ReadSnapshot()
@@ -474,7 +474,7 @@ func (s *Service) withSensitiveSession(ctx context.Context, promptReason string,
 	}
 	if highSec {
 		if promptReason == "" {
-			promptReason = "Authorize sensitive mygo-pgp operation"
+			promptReason = "Authorize sensitive mygo-gpg operation"
 		}
 		unlockRes, err := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, promptReason, true)
 		if err != nil {
@@ -633,7 +633,7 @@ type PendingTOTPRotation struct {
 func (s *Service) BeginRotateTOTP(ctx context.Context) (*PendingTOTPRotation, error) {
 	var pending *PendingTOTPRotation
 	err := s.withSensitiveSession(ctx, "Prepare TOTP rotation", func(_ *vault.Store, _ []byte, snap *vault.Snapshot, _ *vault.VaultPayload) error {
-		sec, u, err := auth.GenerateTOTPSecret("mygo-pgp", snap.State.Username)
+		sec, u, err := auth.GenerateTOTPSecret("mygo-gpg", snap.State.Username)
 		if err != nil {
 			return err
 		}

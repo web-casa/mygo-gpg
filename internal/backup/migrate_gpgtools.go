@@ -16,11 +16,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/auth"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/auth"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 const (
@@ -65,7 +65,7 @@ type MigrateGPGToolsOptions struct {
 	TargetStore        *vault.Store
 	Password           string // Legacy backup password (when using password mode)
 	OfflineRecoveryKey string // Optional: decrypt legacy backup via offline recovery key instead of password
-	NewPassword        string // Optional new password for the migrated mygo-pgp vault (defaults to Password)
+	NewPassword        string // Optional new password for the migrated mygo-gpg vault (defaults to Password)
 	GPGKeyPassphrase   string // Optional passphrase if legacy GPG secret keys were individually passphrase-protected
 	MigrateAuditLog    bool
 	AllowEmptyKeys     bool // Explicitly permit committing a vault even if legacy backup contained 0 keys
@@ -85,7 +85,7 @@ type MigrateGPGToolsResult struct {
 }
 
 // MigrateFromGPGTools safely imports a legacy gpgtools v1/v2 .gpgvault backup into a modern
-// mygo-pgp Vault. It strictly whitelists keyring files (dropping all *.conf/scripts/sockets to
+// mygo-gpg Vault. It strictly whitelists keyring files (dropping all *.conf/scripts/sockets to
 // prevent GnuPG config RCE), extracts standard OpenPGP keys, rotates to a brand-new rootKey,
 // and upgrades recovery codes to 80-bit Argon2id.
 func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*MigrateGPGToolsResult, error) {
@@ -203,7 +203,7 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 		return nil, errors.New("no OpenPGP keys could be extracted from legacy .gpgvault backup (aborted to avoid committing an empty vault)")
 	}
 
-	// Build brand-new mygo-pgp generation with rotated rootKey, 80-bit Argon2id recovery codes,
+	// Build brand-new mygo-gpg generation with rotated rootKey, 80-bit Argon2id recovery codes,
 	// and a fresh offline recovery key.
 	newPassword := opts.NewPassword
 	if newPassword == "" {
@@ -241,7 +241,7 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 	totpSecret := legData.TOTPSecret
 	preservedTOTP := totpSecret != ""
 	if totpSecret == "" {
-		sec, _, err := auth.GenerateTOTPSecret("mygo-pgp", legPayload.State.Username)
+		sec, _, err := auth.GenerateTOTPSecret("mygo-gpg", legPayload.State.Username)
 		if err != nil {
 			return nil, err
 		}

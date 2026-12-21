@@ -63,7 +63,7 @@ func Catalogs() map[Lang]map[string]string {
 var catalogs = map[Lang]map[string]string{
 	LangZH: {
 		// App & Navigation
-		"app.name":                 "mygo-pgp",
+		"app.name":                 "mygo-gpg",
 		"app.tagline":              "零外部二进制 · 跨平台 OpenPGP 与软件包签名保险库",
 		"nav.section.vault":        "保险库",
 		"nav.section.security":     "安全与维护",
@@ -97,13 +97,13 @@ var catalogs = map[Lang]map[string]string{
 		"cmd.toggle_sidebar":       "切换侧边栏显示",
 		"cmd.switch_lang":          "切换界面语言 (中文 / English)",
 		"cmd.check_updates":        "手动检查 GitHub 更新",
-		"tray.show":                "显示 mygo-pgp",
+		"tray.show":                "显示 mygo-gpg",
 		"tray.lock":                "立即锁定保险库",
 		"tray.quick_crypto":        "快捷文本加解密",
 		"tray.quit":                "完全退出",
-		"tray.tooltip.locked":      "mygo-pgp · 保险库已锁定",
-		"tray.tooltip.unlocked":    "mygo-pgp · 已解锁",
-		"tray.tooltip.countdown":   "mygo-pgp · 已解锁 (剩余 %s 自动锁定)",
+		"tray.tooltip.locked":      "mygo-gpg · 保险库已锁定",
+		"tray.tooltip.unlocked":    "mygo-gpg · 已解锁",
+		"tray.tooltip.countdown":   "mygo-gpg · 已解锁 (剩余 %s 自动锁定)",
 
 		// Common Actions & Labels
 		"common.cancel":            "取消",
@@ -142,7 +142,7 @@ var catalogs = map[Lang]map[string]string{
 		"common.no_dialog_support": "当前环境不支持原生文件对话框，请直接输入路径或拖入文件",
 
 		// Overview & Unlock Gate & First-Run
-		"overview.welcome.title":       "欢迎使用 mygo-pgp",
+		"overview.welcome.title":       "欢迎使用 mygo-gpg",
 		"overview.welcome.subtitle":    "本地优先、零外部 GPG/RPM/APT 二进制依赖的现代 OpenPGP 保险库。",
 		"overview.init.card.title":     "初始化新保险库",
 		"overview.init.card.desc":      "创建 Argon2id 加密保险库、TOTP 双因素认证、80-bit 恢复码，并可选直接生成 Ed25519+Cv25519 密钥对。",
@@ -285,16 +285,16 @@ var catalogs = map[Lang]map[string]string{
 
 		// Backup & Migration Center
 		"backup.title":                "备份、恢复与安全凭证",
-		"backup.export.title":         "单文件加密备份 (.mygopgp)",
+		"backup.export.title":         "单文件加密备份 (.mygogpg)",
 		"backup.export.desc":          "将整个保险库、密钥、策略和 TOTP 状态打包为经过完整性认证的单文件归档。",
-		"backup.export.out_path":      "备份文件输出路径 (.mygopgp)",
+		"backup.export.out_path":      "备份文件输出路径 (.mygogpg)",
 		"backup.export.password":      "保险库主密码",
 		"backup.export.totp":          "TOTP 验证码",
 		"backup.export.offline_key":   "或填写离线恢复密钥 (替代密码+TOTP)",
 		"backup.export.overwrite":     "允许覆盖已存在的目标备份文件",
-		"backup.export.btn":           "导出 .mygopgp 备份",
-		"backup.restore.title":        "从 .mygopgp 恢复保险库",
-		"backup.restore.in_path":      "备份文件路径 (.mygopgp)",
+		"backup.export.btn":           "导出 .mygogpg 备份",
+		"backup.restore.title":        "从 .mygogpg 恢复保险库",
+		"backup.restore.in_path":      "备份文件路径 (.mygogpg)",
 		"backup.restore.mode":         "恢复模式",
 		"backup.restore.mode.full":    "完整恢复到当前保险库 (密码 + TOTP)",
 		"backup.restore.mode.new":     "迁移到新机器 (密码 + TOTP，重置本地硬件槽)",
@@ -430,7 +430,7 @@ var catalogs = map[Lang]map[string]string{
 	},
 	LangEN: {
 		// App & Navigation
-		"app.name":                 "mygo-pgp",
+		"app.name":                 "mygo-gpg",
 		"app.tagline":              "Zero-External-Binary OpenPGP & Package Signing Vault",
 		"nav.section.vault":        "Vault",
 		"nav.section.security":     "Security & Admin",
@@ -464,13 +464,13 @@ var catalogs = map[Lang]map[string]string{
 		"cmd.toggle_sidebar":       "Toggle Sidebar",
 		"cmd.switch_lang":          "Switch Language (English / 中文)",
 		"cmd.check_updates":        "Check GitHub Releases for Updates",
-		"tray.show":                "Show mygo-pgp",
+		"tray.show":                "Show mygo-gpg",
 		"tray.lock":                "Lock Vault Now",
 		"tray.quick_crypto":        "Quick Text Crypto",
-		"tray.quit":                "Quit mygo-pgp",
-		"tray.tooltip.locked":      "mygo-pgp · Vault Locked",
-		"tray.tooltip.unlocked":    "mygo-pgp · Unlocked",
-		"tray.tooltip.countdown":   "mygo-pgp · Unlocked (locks in %s)",
+		"tray.quit":                "Quit mygo-gpg",
+		"tray.tooltip.locked":      "mygo-gpg · Vault Locked",
+		"tray.tooltip.unlocked":    "mygo-gpg · Unlocked",
+		"tray.tooltip.countdown":   "mygo-gpg · Unlocked (locks in %s)",
 
 		// Common Actions & Labels
 		"common.cancel":            "Cancel",
@@ -509,7 +509,7 @@ var catalogs = map[Lang]map[string]string{
 		"common.no_dialog_support": "Native file dialogs are unavailable here; enter a path or drop files",
 
 		// Overview & Unlock Gate & First-Run
-		"overview.welcome.title":       "Welcome to mygo-pgp",
+		"overview.welcome.title":       "Welcome to mygo-gpg",
 		"overview.welcome.subtitle":    "Local-first OpenPGP vault & RPM/DEB/APT signer with zero external GPG/RPM/APT binaries.",
 		"overview.init.card.title":     "Initialize New Vault",
 		"overview.init.card.desc":      "Create an Argon2id-encrypted vault with TOTP 2FA, 80-bit recovery codes, and an optional Ed25519+Cv25519 keypair.",
@@ -652,16 +652,16 @@ var catalogs = map[Lang]map[string]string{
 
 		// Backup & Migration Center
 		"backup.title":                "Backup, Restore & Credentials",
-		"backup.export.title":         "Single-File Encrypted Backup (.mygopgp)",
+		"backup.export.title":         "Single-File Encrypted Backup (.mygogpg)",
 		"backup.export.desc":          "Export the entire vault, keys, policies, and TOTP state into one authenticated archive.",
-		"backup.export.out_path":      "Output Backup Path (.mygopgp)",
+		"backup.export.out_path":      "Output Backup Path (.mygogpg)",
 		"backup.export.password":      "Vault Master Password",
 		"backup.export.totp":          "TOTP Code",
 		"backup.export.offline_key":   "Or Offline Recovery Key (instead of password + TOTP)",
 		"backup.export.overwrite":     "Overwrite existing backup file if present",
-		"backup.export.btn":           "Export .mygopgp Backup",
-		"backup.restore.title":        "Restore from .mygopgp Archive",
-		"backup.restore.in_path":      "Backup Archive Path (.mygopgp)",
+		"backup.export.btn":           "Export .mygogpg Backup",
+		"backup.restore.title":        "Restore from .mygogpg Archive",
+		"backup.restore.in_path":      "Backup Archive Path (.mygogpg)",
 		"backup.restore.mode":         "Restore Mode",
 		"backup.restore.mode.full":    "Full Restore to Active Vault (Password + TOTP)",
 		"backup.restore.mode.new":     "New Machine Restore (Password + TOTP, resets local HW slots)",

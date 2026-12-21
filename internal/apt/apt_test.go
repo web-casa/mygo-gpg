@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
 )
 
 func buildTestDeb(t *testing.T, dir, pkgName, version, arch, compression string) string {
@@ -31,7 +31,7 @@ Section: utils
 Priority: optional
 Architecture: %s
 Maintainer: Release Bot <apt@example.com>
-Description: Test package for mygo-pgp pure Go APT engine
+Description: Test package for mygo-gpg pure Go APT engine
  This is a multi-line description paragraph.
  .
  Second paragraph preserved via deb822 continuation lines.
@@ -114,8 +114,8 @@ func TestInspectDebAllCompressionsAndAPTRepoCrossVerifyRealAptGet(t *testing.T) 
 				Layout:          LayoutStandard,
 				Suite:           "bookworm",
 				Component:       "main",
-				Origin:          "mygo-pgp",
-				Label:           "mygo-pgp-test",
+				Origin:          "mygo-gpg",
+				Label:           "mygo-gpg-test",
 				Description:     "Pure Go signed APT repository",
 				ValidFor:        7 * 24 * time.Hour,
 				CopyDebsToPool:  true,
@@ -191,7 +191,7 @@ func TestInspectDebAllCompressionsAndAPTRepoCrossVerifyRealAptGet(t *testing.T) 
 				RepoRoot:       flatRoot,
 				DebSources:     []string{debGz, debZst},
 				Layout:         LayoutFlat,
-				Origin:         "mygo-pgp-flat",
+				Origin:         "mygo-gpg-flat",
 				CopyDebsToPool: true,
 			}, priv); err != nil {
 				t.Fatalf("BuildAndSignRepo(flat) failed: %v", err)

@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/pquerna/otp/totp"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
@@ -59,13 +59,13 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		Password:           "MasterBackup#2026!",
 		TOTPCode:           code,
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
-		OutputPath:         filepath.Join(v1Dir, "evil.mygopgp"),
+		OutputPath:         filepath.Join(v1Dir, "evil.mygogpg"),
 	}); err == nil {
 		t.Fatalf("expected export inside vaultDir to be rejected")
 	}
 
 	backupDir := t.TempDir()
-	backupPath := filepath.Join(backupDir, "vault.mygopgp")
+	backupPath := filepath.Join(backupDir, "vault.mygogpg")
 	expRes, err := Export(ExportOptions{
 		Store:              s1,
 		DataRootDir:        dataDir,
@@ -99,7 +99,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 	}
 
 	// Restore Mode 2: Recovery code on a READ-ONLY (0400) backup file MUST succeed AND emit explicit warning!
-	roPath := filepath.Join(backupDir, "readonly.mygopgp")
+	roPath := filepath.Join(backupDir, "readonly.mygogpg")
 	rawBak, _ := os.ReadFile(backupPath)
 	_ = os.WriteFile(roPath, rawBak, 0o400)
 	defer func() { _ = os.Chmod(roPath, 0o600) }()
@@ -207,7 +207,7 @@ func TestMigrateLegacyGPGToolsWhitelistDropsConfAntiRCE(t *testing.T) {
 	legPath := filepath.Join(t.TempDir(), "legacy.gpgvault")
 	_ = os.WriteFile(legPath, envBytes, 0o600)
 
-	// Run migration into a fresh mygo-pgp store!
+	// Run migration into a fresh mygo-gpg store!
 	ps, _ := vault.NewProfileStore(t.TempDir())
 	prof, _ := ps.EnsureDefault()
 	vDir, _ := ps.VaultDir(prof.ID)

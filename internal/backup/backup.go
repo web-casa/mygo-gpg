@@ -12,15 +12,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/auth"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/platform"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/auth"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/platform"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 const (
-	backupFormat      = "mygopgp-backup"
+	backupFormat      = "mygogpg-backup"
 	backupVersion     = 1
 	maxEnvelopeBytes  = 128 << 20 // 128 MiB
 	maxAuditBytes     = 32 << 20  // 32 MiB
@@ -35,7 +35,7 @@ const (
 	ModeOfflineRoot RestoreMode = "offline_recovery_key"
 )
 
-// Envelope is the single-file .mygopgp encrypted backup format.
+// Envelope is the single-file .mygogpg encrypted backup format.
 type Envelope struct {
 	Format               string            `json:"format"`
 	Version              int               `json:"version"`
@@ -107,16 +107,16 @@ type RestoreResult struct {
 }
 
 func envelopePasswordAAD(vaultID string, keyEpoch uint64) []byte {
-	return crypto.BuildAAD("mygopgp", "backup", "v1", "password", vaultID, strconv.FormatUint(keyEpoch, 10))
+	return crypto.BuildAAD("mygogpg", "backup", "v1", "password", vaultID, strconv.FormatUint(keyEpoch, 10))
 }
 
 func envelopeRecoveryAAD(vaultID string, keyEpoch uint64) []byte {
-	return crypto.BuildAAD("mygopgp", "backup", "v1", "recovery", vaultID, strconv.FormatUint(keyEpoch, 10))
+	return crypto.BuildAAD("mygogpg", "backup", "v1", "recovery", vaultID, strconv.FormatUint(keyEpoch, 10))
 }
 
 func envelopePayloadAAD(vaultID, username string, keyEpoch, commitSeq uint64) []byte {
 	return crypto.BuildAAD(
-		"mygopgp", "backup", "v1", "payload",
+		"mygogpg", "backup", "v1", "payload",
 		vaultID, username,
 		strconv.FormatUint(keyEpoch, 10),
 		strconv.FormatUint(commitSeq, 10),
@@ -124,10 +124,10 @@ func envelopePayloadAAD(vaultID, username string, keyEpoch, commitSeq uint64) []
 }
 
 func vaultSlotAAD(vaultID, kind string, keyEpoch uint64) []byte {
-	return crypto.BuildAAD("mygopgp", "v1", "slot", vaultID, kind, strconv.FormatUint(keyEpoch, 10))
+	return crypto.BuildAAD("mygogpg", "v1", "slot", vaultID, kind, strconv.FormatUint(keyEpoch, 10))
 }
 
-// Export creates a consistent, single-file .mygopgp encrypted backup from the current immutable
+// Export creates a consistent, single-file .mygogpg encrypted backup from the current immutable
 // generation + audit.log. Refuses to write inside the vault or application data directory.
 func Export(opts ExportOptions) (*ExportResult, error) {
 	if opts.Store == nil {
@@ -340,7 +340,7 @@ func writeFileAtomicNoReplace(path string, data []byte, mode os.FileMode) (error
 	return nil, nil
 }
 
-// Restore decrypts a .mygopgp backup in one of three modes (normal, recovery_code, offline_recovery_key)
+// Restore decrypts a .mygogpg backup in one of three modes (normal, recovery_code, offline_recovery_key)
 // and commits it atomically into TargetStore. Read-only/symlink backup files are never rejected;
 // explicit warnings are emitted if a consumed recovery code could not be persisted back into the backup file.
 func Restore(opts RestoreOptions) (*RestoreResult, error) {
@@ -353,7 +353,7 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	}
 	var env Envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("parse .mygopgp backup: %w", err)
+		return nil, fmt.Errorf("parse .mygogpg backup: %w", err)
 	}
 	if env.Format != backupFormat || env.Version != backupVersion {
 		return nil, fmt.Errorf("unsupported backup format %q version %d", env.Format, env.Version)
@@ -512,7 +512,7 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		newState.RecoveryKeyHint = auth.HintRecoveryKey(recSecret)
 
 		if mode == ModeOfflineRoot && opts.ResetTOTP {
-			sec, u, err := auth.GenerateTOTPSecret("mygo-pgp", newState.Username)
+			sec, u, err := auth.GenerateTOTPSecret("mygo-gpg", newState.Username)
 			if err != nil {
 				return nil, err
 			}

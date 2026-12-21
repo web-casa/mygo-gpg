@@ -12,12 +12,12 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
-	"github.com/web-casa/mygo-pgp/internal/auth"
-	"github.com/web-casa/mygo-pgp/internal/backup"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/vault"
+	"github.com/web-casa/mygo-gpg/internal/auth"
+	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
 func (a *App) renderModals() {
@@ -564,7 +564,7 @@ func (a *App) renderRevokeSubkeyModal() {
 		panel.Label(a.tr("modal.rev_sub.title")).Style(s.Width(460), s.Padding(22), s.Gap(12), s.Radius(14))
 
 		reason := mui.NewSignal("superseded")
-		desc := mui.NewSignal("Rotated via mygo-pgp")
+		desc := mui.NewSignal("Rotated via mygo-gpg")
 		keyPass := mui.NewSignal("")
 		mui.OnCleanup(func() { keyPass.Set("") })
 

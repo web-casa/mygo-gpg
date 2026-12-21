@@ -8,8 +8,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
-	"github.com/web-casa/mygo-pgp/internal/buildinfo"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
 )
 
 // Render mounts the complete 1Password + macOS Vibrancy native GPU desktop application.
@@ -108,7 +108,7 @@ func (a *App) renderSidebar(vibrant mui.Reader[bool]) {
 			mui.Spacer()
 			mui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 				mui.Icon(lucide.ShieldCheck()).Style(stIcon16, s.TextColor(s.Palette.Accent))
-				mui.Text("mygo-pgp").Style(s.FontSize(13), s.FontWeight(s.Bold))
+				mui.Text("mygo-gpg").Style(s.FontSize(13), s.FontWeight(s.Bold))
 			})
 		})
 
@@ -371,7 +371,7 @@ func (a *App) renderCommandPalette() {
 			{ID: "nav:keys", Title: i18n.T(l, "nav.keys"), Keywords: "gpg pgp subkey fingerprint wkd", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key2}},
 			{ID: "nav:crypto", Title: i18n.T(l, "nav.crypto"), Keywords: "encrypt decrypt clearsign verify file folder", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key3}},
 			{ID: "nav:packages", Title: i18n.T(l, "nav.packages"), Keywords: "rpm repomd deb apt repository sign", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key4}},
-			{ID: "nav:backup", Title: i18n.T(l, "nav.backup"), Keywords: "export restore mygopgp gpgvault migrate totp recovery", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key5}},
+			{ID: "nav:backup", Title: i18n.T(l, "nav.backup"), Keywords: "export restore mygogpg gpgvault migrate totp recovery", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key5}},
 			{ID: "nav:audit", Title: i18n.T(l, "nav.audit"), Keywords: "audit log settings profile high security hardware", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key6}},
 			{ID: "act:lock", Title: i18n.T(l, "cmd.lock"), Keywords: "lock zeroize", Disabled: !unlocked, Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.KeyL}},
 			{ID: "act:genkey", Title: i18n.T(l, "cmd.generate_key"), Keywords: "ed25519 rsa keygen", Disabled: !unlocked},

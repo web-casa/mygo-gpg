@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 )
 
 // MockProvider implements an in-memory software provider for deterministic M1/M2 testing of both

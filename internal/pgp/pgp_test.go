@@ -147,7 +147,7 @@ func TestEncryptDecryptFileStagingAndDirectory(t *testing.T) {
 	inFile := filepath.Join(tmp, "plain.bin")
 	encFile := filepath.Join(tmp, "plain.bin.gpg")
 	decFile := filepath.Join(tmp, "restored.bin")
-	content := bytes.Repeat([]byte("mygo-pgp-stream-check-"), 4096)
+	content := bytes.Repeat([]byte("mygo-gpg-stream-check-"), 4096)
 	if err := os.WriteFile(inFile, content, 0o600); err != nil {
 		t.Fatal(err)
 	}

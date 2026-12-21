@@ -19,7 +19,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
 )
 
 const (

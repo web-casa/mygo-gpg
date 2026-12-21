@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/pquerna/otp/totp"
-	"github.com/web-casa/mygo-pgp/internal/crypto"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 )
 
 func TestProfilesStableUUIDRenameAndDelete(t *testing.T) {

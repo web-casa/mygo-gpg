@@ -1,4 +1,4 @@
-module github.com/web-casa/mygo-pgp
+module github.com/web-casa/mygo-gpg
 
 go 1.27.3
 

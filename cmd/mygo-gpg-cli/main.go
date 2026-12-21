@@ -4,8 +4,8 @@ import (
 	"errors"
 	"os"
 
-	"github.com/web-casa/mygo-pgp/internal/cli"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
+	"github.com/web-casa/mygo-gpg/internal/cli"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 )
 
 func main() {

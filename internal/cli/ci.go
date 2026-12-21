@@ -9,11 +9,11 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/spf13/cobra"
-	"github.com/web-casa/mygo-pgp/internal/app"
-	"github.com/web-casa/mygo-pgp/internal/apt"
-	"github.com/web-casa/mygo-pgp/internal/fsutil"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
-	"github.com/web-casa/mygo-pgp/internal/rpm"
+	"github.com/web-casa/mygo-gpg/internal/app"
+	"github.com/web-casa/mygo-gpg/internal/apt"
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/rpm"
 )
 
 // newCICmd builds the strictly isolated Headless CI command tree:
@@ -54,8 +54,8 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				})
 			},
 		}
-		rpmSign.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_PGP_CI_KEY_FILE)")
-		rpmSign.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file (or MYGO_PGP_CI_PASSPHRASE_FILE / MYGO_PGP_CI_PASSPHRASE)")
+		rpmSign.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_GPG_CI_KEY_FILE)")
+		rpmSign.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file (or MYGO_GPG_CI_PASSPHRASE_FILE / MYGO_GPG_CI_PASSPHRASE)")
 		rpmSign.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		rpmSign.Flags().StringVarP(&outPath, "output", "o", "", "Optional output path (single file)")
 		ciCmd.AddCommand(rpmSign)

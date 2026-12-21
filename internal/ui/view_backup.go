@@ -10,8 +10,8 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
-	"github.com/web-casa/mygo-pgp/internal/backup"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
 )
 
 func (a *App) renderBackupView() {
@@ -33,7 +33,7 @@ func (a *App) renderBackupView() {
 				})
 			})
 
-			// Card 1: Export .mygopgp Single-File Backup.
+			// Card 1: Export .mygogpg Single-File Backup.
 			uiCard(func() {
 				mui.Text(a.tr("backup.export.title")).Style(stTitleMD)
 				mui.Text(a.tr("backup.export.desc")).Style(stMuted)
@@ -44,8 +44,8 @@ func (a *App) renderBackupView() {
 						mui.Button(a.tr("common.browse")).OnClick(func() {
 							a.saveFileDialog(mygo.SaveDialogOptions{
 								Title:       a.t("backup.export.out_path"),
-								DefaultPath: "vault-backup.mygopgp",
-								Filters:     []mygo.FileFilter{{Name: "mygo-pgp Backup", Extensions: []string{"mygopgp"}}},
+								DefaultPath: "vault-backup.mygogpg",
+								Filters:     []mygo.FileFilter{{Name: "mygo-gpg Backup", Extensions: []string{"mygogpg"}}},
 							}, func(p string) { a.backupExportPath.Set(p) })
 						})
 					})
@@ -94,7 +94,7 @@ func (a *App) renderBackupView() {
 					})
 			})
 
-			// Card 2: Restore .mygopgp Archive (3 Modes).
+			// Card 2: Restore .mygogpg Archive (3 Modes).
 			uiCard(func() {
 				mui.Text(a.tr("backup.restore.title")).Style(stTitleMD)
 				uiFormField(a.tr("backup.restore.in_path"), func() {
@@ -103,7 +103,7 @@ func (a *App) renderBackupView() {
 						mui.Button(a.tr("common.browse")).OnClick(func() {
 							a.openFileDialog(mygo.OpenDialogOptions{
 								Title:   a.t("backup.restore.in_path"),
-								Filters: []mygo.FileFilter{{Name: "mygo-pgp Backup", Extensions: []string{"mygopgp"}}},
+								Filters: []mygo.FileFilter{{Name: "mygo-gpg Backup", Extensions: []string{"mygogpg"}}},
 							}, func(paths []string) { a.backupRestorePath.Set(paths[0]) })
 						})
 					})

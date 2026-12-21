@@ -16,7 +16,7 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
-	"github.com/web-casa/mygo-pgp/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/pgp"
 )
 
 func buildTestRPM(t *testing.T, outDir string) string {
@@ -31,10 +31,10 @@ func buildTestRPM(t *testing.T, outDir string) string {
 			t.Fatal(err)
 		}
 	}
-	spec := `Name: mygo-pgp-testpkg
+	spec := `Name: mygo-gpg-testpkg
 Version: 1.2.3
 Release: 1
-Summary: Test package for mygo-pgp pure Go RPM signing
+Summary: Test package for mygo-gpg pure Go RPM signing
 License: MIT
 BuildArch: noarch
 
@@ -42,11 +42,11 @@ BuildArch: noarch
 Minimal test RPM package built cleanly during unit tests.
 
 %install
-mkdir -p %{buildroot}/usr/share/mygo-pgp-testpkg
-echo "hello from mygo-pgp rpm test" > %{buildroot}/usr/share/mygo-pgp-testpkg/README.txt
+mkdir -p %{buildroot}/usr/share/mygo-gpg-testpkg
+echo "hello from mygo-gpg rpm test" > %{buildroot}/usr/share/mygo-gpg-testpkg/README.txt
 
 %files
-/usr/share/mygo-pgp-testpkg/README.txt
+/usr/share/mygo-gpg-testpkg/README.txt
 `
 	specPath := filepath.Join(topDir, "SPECS", "test.spec")
 	if err := os.WriteFile(specPath, []byte(spec), 0o644); err != nil {
@@ -82,7 +82,7 @@ func TestPureGoRPMSignAndVerifyBidirectionalWithRealRPM(t *testing.T) {
 	if err != nil || vUnsigned.OverallStatus != "UNSIGNED" || !vUnsigned.Supported {
 		t.Fatalf("expected UNSIGNED for fresh rpmbuild package, got %+v err=%v", vUnsigned, err)
 	}
-	if vUnsigned.Package.Name != "mygo-pgp-testpkg" || vUnsigned.Package.Version != "1.2.3" {
+	if vUnsigned.Package.Name != "mygo-gpg-testpkg" || vUnsigned.Package.Version != "1.2.3" {
 		t.Fatalf("unexpected parsed RPM metadata: %+v", vUnsigned.Package)
 	}
 

@@ -8,7 +8,7 @@ import (
 	"github.com/Cyenoch/mygoicons/lucide"
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
-	"github.com/web-casa/mygo-pgp/internal/i18n"
+	"github.com/web-casa/mygo-gpg/internal/i18n"
 )
 
 func (a *App) renderOverviewView() {
@@ -190,7 +190,7 @@ func (a *App) renderUnlockGate() {
 					OnClick(func() {
 						a.unlockError.Set("")
 						a.runAsync("overview.unlock.hw_btn", func(ctx context.Context, _ func(func())) error {
-							_, err := a.svc.UnlockHardware(ctx, "", "Unlock mygo-pgp Vault")
+							_, err := a.svc.UnlockHardware(ctx, "", "Unlock mygo-gpg Vault")
 							return err
 						}, func(err error) {
 							if err != nil {

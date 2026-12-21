@@ -7,14 +7,14 @@ import (
 
 	"github.com/egoist/mygo"
 	mui "github.com/egoist/mygo/ui"
-	"github.com/web-casa/mygo-pgp/internal/app"
-	"github.com/web-casa/mygo-pgp/internal/hwunlock"
-	appUI "github.com/web-casa/mygo-pgp/internal/ui"
+	"github.com/web-casa/mygo-gpg/internal/app"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
+	appUI "github.com/web-casa/mygo-gpg/internal/ui"
 )
 
 func main() {
-	dataDir := flag.String("data-dir", os.Getenv("MYGO_PGP_DATA_DIR"), "Override vault data directory")
-	profile := flag.String("vault", os.Getenv("MYGO_PGP_VAULT"), "Initial vault profile ID or name")
+	dataDir := flag.String("data-dir", os.Getenv("MYGO_GPG_DATA_DIR"), "Override vault data directory")
+	profile := flag.String("vault", os.Getenv("MYGO_GPG_VAULT"), "Initial vault profile ID or name")
 	flag.Parse()
 
 	svc, err := app.NewService(*dataDir, hwunlock.DefaultRegistry())
@@ -35,10 +35,10 @@ func main() {
 		tray    *appUI.TrayController
 	)
 
-	mygo.App.SetName("mygo-pgp")
+	mygo.App.SetName("mygo-gpg")
 	mygo.App.WhenReady(func() {
 		mainWin = mygo.NewWindow(mygo.WindowOptions{
-			Title:          "mygo-pgp",
+			Title:          "mygo-gpg",
 			Width:          1180,
 			Height:         760,
 			MinWidth:       920,
@@ -47,7 +47,7 @@ func main() {
 			TitleBarHeight: 52,
 			Transparent:    true,
 			Vibrancy:       mygo.VibrancySidebar,
-			StateKey:       "mygo-pgp-main",
+			StateKey:       "mygo-gpg-main",
 			Content:        mui.View(controller.Render),
 		})
 

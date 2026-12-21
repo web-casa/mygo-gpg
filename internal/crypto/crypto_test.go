@@ -6,8 +6,8 @@ import (
 )
 
 func TestBuildAADPreventsDelimiterCollisions(t *testing.T) {
-	a := BuildAAD("mygopgp", "a:b", "c")
-	b := BuildAAD("mygopgp", "a", "b:c")
+	a := BuildAAD("mygogpg", "a:b", "c")
+	b := BuildAAD("mygogpg", "a", "b:c")
 	if bytes.Equal(a, b) {
 		t.Fatalf("BuildAAD collided across distinct field splits")
 	}
@@ -18,7 +18,7 @@ func TestWrapUnwrapKeyWithAADAndTamperDetection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	aad := BuildAAD("mygopgp", "v1", "slot", "vault-1", "password", "1")
+	aad := BuildAAD("mygogpg", "v1", "slot", "vault-1", "password", "1")
 	wrapped, err := WrapKeyWithAAD("correct-horse-battery-staple", keyMaterial, aad)
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestWrapUnwrapKeyWithAADAndTamperDetection(t *testing.T) {
 	}
 
 	// Wrong AAD must fail.
-	if _, err := UnwrapKeyWithAAD("correct-horse-battery-staple", wrapped, BuildAAD("mygopgp", "v1", "slot", "vault-1", "password", "2")); err == nil {
+	if _, err := UnwrapKeyWithAAD("correct-horse-battery-staple", wrapped, BuildAAD("mygogpg", "v1", "slot", "vault-1", "password", "2")); err == nil {
 		t.Fatalf("expected wrong epoch AAD to fail")
 	}
 	// Wrong password must fail.
