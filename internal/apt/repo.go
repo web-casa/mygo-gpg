@@ -816,11 +816,15 @@ func ensurePathWithinRootNoSymlink(rootDir, targetPath string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("refusing non-regular file inside APT repository: %s", targetPath)
 	}
+	resolvedRoot, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		return "", err
+	}
 	resolved, err := filepath.EvalSymlinks(targetPath)
 	if err != nil {
 		return "", err
 	}
-	if !fsutil.IsWithinDir(resolved, rootDir) {
+	if !fsutil.IsWithinDir(resolved, resolvedRoot) {
 		return "", fmt.Errorf("path %s resolves outside APT repository root %s", targetPath, rootDir)
 	}
 	return resolved, nil

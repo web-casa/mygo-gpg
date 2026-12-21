@@ -9,9 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 func TestWriteFileAtomicPermissionsAndErrorCleanup(t *testing.T) {
@@ -23,14 +26,18 @@ func TestWriteFileAtomicPermissionsAndErrorCleanup(t *testing.T) {
 		t.Fatalf("WriteFileAtomic failed: %v", err)
 	}
 	if syncWarn != nil {
-		t.Fatalf("unexpected syncWarn on Linux tmpfs/ext4: %v", syncWarn)
+		if runtime.GOOS != "windows" || !errors.Is(syncWarn, platform.ErrDirSyncUnsupported) {
+			t.Fatalf("unexpected syncWarn: %v", syncWarn)
+		}
 	}
-	info, err := os.Stat(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected mode 0600, got %04o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected mode 0600, got %04o", info.Mode().Perm())
+		}
 	}
 
 	// Overwrite with new data.

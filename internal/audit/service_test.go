@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -55,13 +56,15 @@ func TestLoggerAppendAndListRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Verify strict file permissions on created audit log.
-	info, err := os.Stat(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		t.Fatalf("audit log permissions too permissive: %04o", info.Mode().Perm())
+	// Verify strict POSIX file permissions on Unix (Windows uses ACLs rather than POSIX mode bits).
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("audit log permissions too permissive: %04o", info.Mode().Perm())
+		}
 	}
 
 	// Default limit (limit<=0) returns latest 50 entries in chronological order.

@@ -497,12 +497,20 @@ func TestBuildAndVerifyRepoMultiArchMultiVersionTamperAndExpiry(t *testing.T) {
 	if vWrong, err := VerifyRepo(stdRoot, "stable", otherKR, false); err != nil || vWrong.Valid || vWrong.Status != "NOKEY" {
 		t.Fatalf("expected NOKEY with wrong keyring, got %+v err=%v", vWrong, err)
 	}
-	// Real gpgv cross-verification if installed.
+	// Real gpgv cross-verification if installed (use relative paths from stdRoot for Windows MSYS2 gpgv compatibility).
 	if gpgvBin, err := exec.LookPath("gpgv"); err == nil {
-		if out, err := exec.Command(gpgvBin, "--keyring", res.PubKeyGPGPath, res.InReleasePath).CombinedOutput(); err != nil {
+		relKey, _ := filepath.Rel(stdRoot, res.PubKeyGPGPath)
+		relInRel, _ := filepath.Rel(stdRoot, res.InReleasePath)
+		relSig, _ := filepath.Rel(stdRoot, res.ReleaseGPG)
+		relRel, _ := filepath.Rel(stdRoot, res.ReleasePath)
+		cmd1 := exec.Command(gpgvBin, "--keyring", "./"+filepath.ToSlash(relKey), "./"+filepath.ToSlash(relInRel))
+		cmd1.Dir = stdRoot
+		if out, err := cmd1.CombinedOutput(); err != nil {
 			t.Fatalf("gpgv rejected InRelease: %v\n%s", err, string(out))
 		}
-		if out, err := exec.Command(gpgvBin, "--keyring", res.PubKeyGPGPath, res.ReleaseGPG, res.ReleasePath).CombinedOutput(); err != nil {
+		cmd2 := exec.Command(gpgvBin, "--keyring", "./"+filepath.ToSlash(relKey), "./"+filepath.ToSlash(relSig), "./"+filepath.ToSlash(relRel))
+		cmd2.Dir = stdRoot
+		if out, err := cmd2.CombinedOutput(); err != nil {
 			t.Fatalf("gpgv rejected Release.gpg: %v\n%s", err, string(out))
 		}
 	}

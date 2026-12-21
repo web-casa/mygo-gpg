@@ -196,7 +196,12 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = in.Close() }()
+	inClosed := false
+	defer func() {
+		if !inClosed {
+			_ = in.Close()
+		}
+	}()
 
 	lead, sigHdr, mainHdr, payloadOffset, err := parseRPMHeaders(in)
 	if err != nil {
@@ -383,6 +388,12 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	// Close the input handle BEFORE atomic replacement so Windows in-place signing (outputPath == inputPath)
+	// does not fail with ERROR_ACCESS_DENIED while replacing an open file.
+	inClosed = true
+	if err := in.Close(); err != nil {
 		return nil, err
 	}
 	if err := platform.ReplaceFileAtomic(tmpName, outputPath); err != nil {

@@ -588,7 +588,7 @@ func minimalGPGEnv(gpgHome string) []string {
 
 func runIsolatedGPGExport(ctx context.Context, gpgBin, gpgHome string, secret bool, passphrase string) ([]byte, error) {
 	args := []string{
-		"--homedir", gpgHome,
+		"--homedir", ".",
 		"--no-options",
 		"--no-tty",
 		"--batch",
@@ -601,7 +601,8 @@ func runIsolatedGPGExport(ctx context.Context, gpgBin, gpgHome string, secret bo
 		args = append(args, "--export")
 	}
 	cmd := exec.CommandContext(ctx, gpgBin, args...)
-	cmd.Env = minimalGPGEnv(gpgHome)
+	cmd.Dir = gpgHome
+	cmd.Env = minimalGPGEnv(".")
 	if secret {
 		cmd.Stdin = strings.NewReader(passphrase + "\n")
 	}
@@ -643,7 +644,8 @@ func killIsolatedGPGAgent(ctx context.Context, gpgHome string) {
 	// Detach from caller cancellation so isolated gpg-agent is ALWAYS stopped before temp dir removal.
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(killCtx, gpgconfBin, "--homedir", gpgHome, "--kill", "gpg-agent")
-	cmd.Env = minimalGPGEnv(gpgHome)
+	cmd := exec.CommandContext(killCtx, gpgconfBin, "--homedir", ".", "--kill", "gpg-agent")
+	cmd.Dir = gpgHome
+	cmd.Env = minimalGPGEnv(".")
 	_ = cmd.Run()
 }

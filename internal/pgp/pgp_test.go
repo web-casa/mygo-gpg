@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -826,14 +827,35 @@ func TestClearsignNormalizationAndGPGInterop(t *testing.T) {
 	gpgPath, _ := exec.LookPath("gpg")
 	var gpgHome string
 	if gpgPath != "" {
-		gpgHome = t.TempDir()
+		// Use a short directory path (macOS gpg-agent socket has a 104-byte SUN_LEN limit) and
+		// relative paths from cmd.Dir (Windows MSYS2 gpg rejects drive-letter paths).
+		baseTmp := ""
+		if runtime.GOOS != "windows" {
+			baseTmp = "/tmp"
+		}
+		var mkErr error
+		gpgHome, mkErr = os.MkdirTemp(baseTmp, "mgp-cs-*")
+		if mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		_ = os.Chmod(gpgHome, 0o700)
+		t.Cleanup(func() {
+			if gpgconf, lErr := exec.LookPath("gpgconf"); lErr == nil {
+				kc := exec.Command(gpgconf, "--homedir", ".", "--kill", "gpg-agent")
+				kc.Dir = gpgHome
+				_ = kc.Run()
+			}
+			_ = os.RemoveAll(gpgHome)
+		})
 		pubBin, err := ExportPublicKey(*rec, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pubPath := filepath.Join(gpgHome, "pub.gpg")
-		_ = os.WriteFile(pubPath, pubBin, 0o600)
-		imp := exec.Command(gpgPath, "--homedir", gpgHome, "--batch", "--yes", "--import", pubPath)
+		if err := os.WriteFile(filepath.Join(gpgHome, "pub.gpg"), pubBin, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		imp := exec.Command(gpgPath, "--homedir", ".", "--batch", "--yes", "--import", "./pub.gpg")
+		imp.Dir = gpgHome
 		if out, err := imp.CombinedOutput(); err != nil {
 			t.Fatalf("gpg --import failed: %v\n%s", err, string(out))
 		}
@@ -862,9 +884,10 @@ func TestClearsignNormalizationAndGPGInterop(t *testing.T) {
 			}
 			// Cross-verify with real gpg --verify if installed.
 			if gpgPath != "" {
-				msgFile := filepath.Join(t.TempDir(), "msg.asc")
-				_ = os.WriteFile(msgFile, signed, 0o600)
-				cmd := exec.Command(gpgPath, "--homedir", gpgHome, "--batch", "--verify", msgFile)
+				msgName := "msg_" + tc.name + ".asc"
+				_ = os.WriteFile(filepath.Join(gpgHome, msgName), signed, 0o600)
+				cmd := exec.Command(gpgPath, "--homedir", ".", "--batch", "--verify", "./"+msgName)
+				cmd.Dir = gpgHome
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("real gpg --verify failed on %s: %v\n%s\nmsg:\n%s", tc.name, err, string(out), string(signed))
 				}

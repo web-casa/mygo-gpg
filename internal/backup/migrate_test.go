@@ -411,11 +411,12 @@ func TestMigrateLegacyGPG21KeyboxPathB(t *testing.T) {
 	}()
 	_ = os.Chmod(gpgHome, 0o700)
 
-	// Import a freshly generated Ed25519 secret key into a real GnuPG 2.1+ keybox (pubring.kbx + private-keys-v1.d).
+	// Import a freshly generated RSA3072 secret key into a real GnuPG 2.1+ keybox (pubring.kbx + private-keys-v1.d).
+	// Using RSA3072 avoids an occasional GnuPG 2.4 libgcrypt leading-zero MPI rejection on Ed25519 keys generated outside GnuPG.
 	rec, _, err := pgp.GenerateKey(pgp.GenerateOptions{
 		Name:   "KBX User",
 		Email:  "kbx@example.com",
-		Preset: pgp.PresetEd25519,
+		Preset: pgp.PresetRSA3072,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -428,8 +429,9 @@ func TestMigrateLegacyGPG21KeyboxPathB(t *testing.T) {
 	if err := os.WriteFile(secFile, rawSec, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	imp := exec.Command(gpgBin, "--homedir", gpgHome, "--batch", "--yes", "--import", secFile)
-	imp.Env = minimalGPGEnv(gpgHome)
+	imp := exec.Command(gpgBin, "--homedir", ".", "--batch", "--yes", "--import", "./sec.asc")
+	imp.Dir = gpgHome
+	imp.Env = minimalGPGEnv(".")
 	if out, err := imp.CombinedOutput(); err != nil {
 		t.Fatalf("gpg --import into keybox failed: %v\n%s", err, string(out))
 	}
@@ -506,7 +508,7 @@ func TestMigrateLegacyGPG21KeyboxPathB(t *testing.T) {
 	protRec, _, err := pgp.GenerateKey(pgp.GenerateOptions{
 		Name:       "KBX Prot",
 		Email:      "kbxprot@example.com",
-		Preset:     pgp.PresetEd25519,
+		Preset:     pgp.PresetRSA3072,
 		Passphrase: "CorrectKeyPass#2026!",
 	})
 	if err != nil {
@@ -515,8 +517,9 @@ func TestMigrateLegacyGPG21KeyboxPathB(t *testing.T) {
 	protSec, _ := pgp.ExportPrivateKey(*protRec, "CorrectKeyPass#2026!", "CorrectKeyPass#2026!", false)
 	protSecFile := filepath.Join(gpgHome2, "prot.asc")
 	_ = os.WriteFile(protSecFile, protSec, 0o600)
-	impProt := exec.Command(gpgBin, "--homedir", gpgHome2, "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "CorrectKeyPass#2026!", "--import", protSecFile)
-	impProt.Env = minimalGPGEnv(gpgHome2)
+	impProt := exec.Command(gpgBin, "--homedir", ".", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "CorrectKeyPass#2026!", "--import", "./prot.asc")
+	impProt.Dir = gpgHome2
+	impProt.Env = minimalGPGEnv(".")
 	if out, err := impProt.CombinedOutput(); err == nil {
 		killIsolatedGPGAgent(context.Background(), gpgHome2)
 		if kbx2, err := os.ReadFile(filepath.Join(gpgHome2, "pubring.kbx")); err == nil {

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -426,8 +427,8 @@ func TestExportBoundaryConditions(t *testing.T) {
 		}
 	}
 
-	// Read-only output directory atomic failure leaves no partial file.
-	if os.Geteuid() != 0 {
+	// Read-only output directory atomic failure leaves no partial file (POSIX directory mode bits do not apply on Windows).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		roDir := filepath.Join(outDir, "ro-dir")
 		if err := os.MkdirAll(roDir, 0o700); err != nil {
 			t.Fatal(err)
