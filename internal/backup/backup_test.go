@@ -15,6 +15,7 @@ import (
 
 	"github.com/pquerna/otp/totp"
 	"github.com/web-casa/mygo-gpg/internal/crypto"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/vault"
 )
@@ -295,4 +296,579 @@ func TestMigrateLegacyGPGToolsWhitelistDropsConfAntiRCE(t *testing.T) {
 	if len(res.DroppedUnsafeFiles) != 4 {
 		t.Fatalf("expected 4 dropped unsafe files, got %v", res.DroppedUnsafeFiles)
 	}
+}
+
+func setupInitializedVault(t *testing.T) (*vault.ProfileStore, *vault.Store, string, string, *vault.InitResult, func() string) {
+	t.Helper()
+	dataDir := t.TempDir()
+	ps, err := vault.NewProfileStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ps.EnsureDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vDir, err := ps.VaultDir(p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := vault.NewStore(p.ID, vDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyRec, _, err := pgp.GenerateKey(pgp.GenerateOptions{Name: "Matrix User", Email: "matrix@example.com", Preset: pgp.PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initRes, err := s.Init(vault.InitOptions{
+		Username:          "admin",
+		Password:          "MasterBackup#2026!",
+		InitialKeys:       []pgp.StoredKeyRecord{*keyRec},
+		DefaultSigningKey: keyRec.Fingerprint,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { crypto.ZeroBytes(initRes.RootKey) })
+	freshTOTP := func() string {
+		t.Helper()
+		c, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	return ps, s, dataDir, vDir, initRes, freshTOTP
+}
+
+func TestExportBoundaryConditions(t *testing.T) {
+	_, s, dataDir, _, initRes, freshTOTP := setupInitializedVault(t)
+	outDir := t.TempDir()
+	const goodPass = "MasterBackup#2026!"
+
+	// Nil store / empty path.
+	if _, err := Export(ExportOptions{OutputPath: filepath.Join(outDir, "a.mygogpg")}); err == nil {
+		t.Fatal("expected nil store error")
+	}
+	if _, err := Export(ExportOptions{Store: s, DataRootDir: dataDir, OutputPath: "  "}); err == nil {
+		t.Fatal("expected empty output path error")
+	}
+
+	// Missing / wrong master password.
+	for _, pw := range []string{"", "WrongPassword#1234!"} {
+		if _, err := Export(ExportOptions{
+			Store: s, DataRootDir: dataDir, Password: pw, TOTPCode: freshTOTP(),
+			OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: filepath.Join(outDir, "badpw.mygogpg"),
+		}); err == nil {
+			t.Fatalf("expected export with password %q to fail", pw)
+		}
+	}
+	// Missing / wrong TOTP.
+	for _, code := range []string{"", "000000"} {
+		if code == freshTOTP() {
+			code = "999999"
+		}
+		if _, err := Export(ExportOptions{
+			Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: code,
+			OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: filepath.Join(outDir, "badtotp.mygogpg"),
+		}); err == nil {
+			t.Fatalf("expected export with TOTP %q to fail", code)
+		}
+	}
+	// Missing / wrong offline recovery key.
+	for _, rk := range []string{"", "WRONG-OFFLINE-KEY-1234"} {
+		if _, err := Export(ExportOptions{
+			Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+			OfflineRecoveryKey: rk, OutputPath: filepath.Join(outDir, "badrk.mygogpg"),
+		}); err == nil {
+			t.Fatalf("expected export with offline recovery key %q to fail", rk)
+		}
+	}
+
+	// Export inside dataDir (not just vaultDir) rejected.
+	if _, err := Export(ExportOptions{
+		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: filepath.Join(dataDir, "nested", "evil.mygogpg"),
+	}); err == nil {
+		t.Fatal("expected export inside dataDir to be rejected")
+	}
+
+	// Valid export, then target exists without Overwrite=true -> reject, with Overwrite=true -> succeed.
+	bakPath := filepath.Join(outDir, "target.mygogpg")
+	if _, err := Export(ExportOptions{
+		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: bakPath,
+	}); err != nil {
+		t.Fatalf("initial Export failed: %v", err)
+	}
+	if _, err := Export(ExportOptions{
+		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: bakPath, Overwrite: false,
+	}); err == nil {
+		t.Fatal("expected Export over existing file without Overwrite=true to fail")
+	}
+	if _, err := Export(ExportOptions{
+		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: bakPath, Overwrite: true,
+	}); err != nil {
+		t.Fatalf("expected Export with Overwrite=true to succeed: %v", err)
+	}
+
+	// Symlink output path rejected.
+	linkPath := filepath.Join(outDir, "link.mygogpg")
+	if err := os.Symlink(bakPath, linkPath); err == nil {
+		if _, err := Export(ExportOptions{
+			Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+			OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: linkPath, Overwrite: true,
+		}); err == nil {
+			t.Fatal("expected Export over symlink path to be rejected")
+		}
+	}
+
+	// Read-only output directory atomic failure leaves no partial file.
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(outDir, "ro-dir")
+		if err := os.MkdirAll(roDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+		roOut := filepath.Join(roDir, "fail.mygogpg")
+		if _, err := Export(ExportOptions{
+			Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+			OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: roOut,
+		}); err == nil {
+			t.Fatal("expected Export into read-only directory to fail")
+		}
+		entries, err := os.ReadDir(roDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("expected ZERO partial files in read-only dir, found %v err=%v", entries, err)
+		}
+	}
+}
+
+func TestRestore3x2x2MatrixAndConsecutiveAuditPreservation(t *testing.T) {
+	ps, s1, dataDir, _, initRes, freshTOTP := setupInitializedVault(t)
+	const goodPass = "MasterBackup#2026!"
+	backupDir := t.TempDir()
+	_ = os.WriteFile(s1.AuditPath(), []byte("{\"action\":\"source-backup\"}\n"), 0o600)
+	bakPath := filepath.Join(backupDir, "matrix.mygogpg")
+	if _, err := Export(ExportOptions{
+		Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: bakPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3 modes × 3 target states (empty, initialized without ForceOverwrite, initialized with ForceOverwrite)
+	// × {RotateRecoveryKey, ResetTOTP} options for offline recovery.
+	modes := []RestoreMode{ModeNormal, ModeRecovery, ModeOfflineRoot}
+	type flagOpt struct {
+		name      string
+		rotRec    bool
+		resetTOTP bool
+	}
+	for _, mode := range modes {
+		for _, targetInit := range []string{"empty", "init_no_force", "init_force"} {
+			flagCases := []flagOpt{{name: "default"}}
+			if mode == ModeOfflineRoot && targetInit == "empty" {
+				flagCases = []flagOpt{
+					{name: "rot=0/totp=0", rotRec: false, resetTOTP: false},
+					{name: "rot=1/totp=0", rotRec: true, resetTOTP: false},
+					{name: "rot=0/totp=1", rotRec: false, resetTOTP: true},
+					{name: "rot=1/totp=1", rotRec: true, resetTOTP: true},
+				}
+			} else if mode == ModeOfflineRoot && targetInit == "init_force" {
+				flagCases = []flagOpt{
+					{name: "rot=1/totp=1", rotRec: true, resetTOTP: true},
+				}
+			}
+			for _, flags := range flagCases {
+				name := string(mode) + "/" + targetInit + "/" + flags.name
+				t.Run(name, func(t *testing.T) {
+					p, err := ps.Create("m-"+strings.ReplaceAll(name, "/", "-"), "shield", "blue", false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					vDir, _ := ps.VaultDir(p.ID)
+					ts, _ := vault.NewStore(p.ID, vDir)
+
+					var origSeq uint64
+					if targetInit != "empty" {
+						k, _, _ := pgp.GenerateKey(pgp.GenerateOptions{Name: "Existing", Email: "ex@example.com", Preset: pgp.PresetEd25519})
+						ir, err := ts.Init(vault.InitOptions{Username: "other", Password: "ExistingPassword#2026!", InitialKeys: []pgp.StoredKeyRecord{*k}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						crypto.ZeroBytes(ir.RootKey)
+						sn, err := ts.ReadSnapshot()
+						if err != nil {
+							t.Fatal(err)
+						}
+						origSeq = sn.Pointer.CommitSeq
+					}
+
+					opts := RestoreOptions{
+						BackupPath:         bakPath,
+						TargetStore:        ts,
+						Mode:               mode,
+						Username:           "admin",
+						Password:           goodPass,
+						OfflineRecoveryKey: initRes.OfflineRecoveryKey,
+						NewPassword:        "NewOfflinePass#2026!",
+						RotateRecoveryKey:  flags.rotRec,
+						ResetTOTP:          flags.resetTOTP,
+						ForceOverwrite:     targetInit == "init_force",
+					}
+					switch mode {
+					case ModeNormal:
+						opts.SecondFactor = freshTOTP()
+					case ModeRecovery:
+						opts.SecondFactor = initRes.RecoveryCodes[0]
+					}
+
+					res, err := Restore(opts)
+					if targetInit == "init_no_force" {
+						if err == nil {
+							t.Fatalf("expected initialized target without ForceOverwrite to fail")
+						}
+						sn, sErr := ts.ReadSnapshot()
+						if sErr != nil || sn.Pointer.CommitSeq != origSeq {
+							t.Fatalf("rejected restore mutated existing vault: %+v err=%v", sn, sErr)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("Restore failed: %v", err)
+					}
+					if res.KeyCount != 1 {
+						t.Fatalf("expected 1 restored key, got %+v", res)
+					}
+					if mode == ModeOfflineRoot {
+						if flags.rotRec && res.NewOfflineKey == "" {
+							t.Fatalf("expected NewOfflineKey when RotateRecoveryKey=true")
+						}
+						if !flags.rotRec && res.NewOfflineKey != "" {
+							t.Fatalf("unexpected NewOfflineKey when RotateRecoveryKey=false")
+						}
+						if flags.resetTOTP && (res.NewTOTPSecret == "" || len(res.NewRecoveryCodes) != 8) {
+							t.Fatalf("expected NewTOTPSecret & 8 recovery codes when ResetTOTP=true")
+						}
+						if !flags.resetTOTP && res.NewTOTPSecret != "" {
+							t.Fatalf("unexpected NewTOTPSecret when ResetTOTP=false")
+						}
+					}
+				})
+			}
+		}
+	}
+
+	// Consecutive force restores (3x) verifying audit.log.pre-restore-* are preserved without clobbering!
+	pc, err := ps.Create("consecutive-audit", "shield", "green", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vcDir, _ := ps.VaultDir(pc.ID)
+	sc, _ := vault.NewStore(pc.ID, vcDir)
+	for i := 1; i <= 3; i++ {
+		if i > 1 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		res, err := Restore(RestoreOptions{
+			BackupPath:     bakPath,
+			TargetStore:    sc,
+			Mode:           ModeNormal,
+			Username:       "admin",
+			Password:       goodPass,
+			SecondFactor:   freshTOTP(),
+			ForceOverwrite: true,
+		})
+		if err != nil {
+			t.Fatalf("restore #%d failed: %v", i, err)
+		}
+		_ = res
+		// Overwrite audit.log with a unique marker so next force restore archives it.
+		marker := "{\"seq\":" + string(rune('0'+i)) + "}\n"
+		if err := os.WriteFile(sc.AuditPath(), []byte(marker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One final 4th restore to archive marker #3 as well -> expect 3 distinct pre-restore files!
+	if _, err := Restore(RestoreOptions{
+		BackupPath:     bakPath,
+		TargetStore:    sc,
+		Mode:           ModeNormal,
+		Username:       "admin",
+		Password:       goodPass,
+		SecondFactor:   freshTOTP(),
+		ForceOverwrite: true,
+	}); err != nil {
+		t.Fatalf("restore #4 failed: %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(vcDir, "audit.log.pre-restore-*"))
+	if err != nil || len(matches) != 3 {
+		t.Fatalf("expected 3 distinct audit.log.pre-restore-* files, got %d (%v) err=%v", len(matches), matches, err)
+	}
+	seen := make(map[string]bool)
+	for _, m := range matches {
+		b, err := os.ReadFile(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[strings.TrimSpace(string(b))] = true
+	}
+	for i := 1; i <= 3; i++ {
+		want := "{\"seq\":" + string(rune('0'+i)) + "}"
+		if !seen[want] {
+			t.Fatalf("missing archived audit marker %q in %v", want, seen)
+		}
+	}
+
+	// Read-only 0444 backup file with UpdateBackupIfWritable=true emits non-fatal warning.
+	ro0444 := filepath.Join(backupDir, "ro0444.mygogpg")
+	rawBak, _ := os.ReadFile(bakPath)
+	_ = os.WriteFile(ro0444, rawBak, 0o444)
+	t.Cleanup(func() { _ = os.Chmod(ro0444, 0o600) })
+	pRO, _ := ps.Create("ro0444", "shield", "red", false)
+	vRODir, _ := ps.VaultDir(pRO.ID)
+	sRO, _ := vault.NewStore(pRO.ID, vRODir)
+	rRO, err := Restore(RestoreOptions{
+		BackupPath:             ro0444,
+		TargetStore:            sRO,
+		Mode:                   ModeRecovery,
+		Username:               "admin",
+		Password:               goodPass,
+		SecondFactor:           initRes.RecoveryCodes[1],
+		UpdateBackupIfWritable: true,
+	})
+	if err != nil || !rRO.RecoveryCodeUsed || rRO.BackupUpdated || len(rRO.Warnings) == 0 {
+		t.Fatalf("expected 0444 read-only backup restore to succeed with warning, got %+v err=%v", rRO, err)
+	}
+
+	// Writable backup file with UpdateBackupIfWritable=true persists consumed recovery code and blocks replay!
+	rwPath := filepath.Join(backupDir, "writable.mygogpg")
+	_ = os.WriteFile(rwPath, rawBak, 0o600)
+	pRW, _ := ps.Create("rw-rec", "shield", "purple", false)
+	vRWDir, _ := ps.VaultDir(pRW.ID)
+	sRW, _ := vault.NewStore(pRW.ID, vRWDir)
+	rRW, err := Restore(RestoreOptions{
+		BackupPath:             rwPath,
+		TargetStore:            sRW,
+		Mode:                   ModeRecovery,
+		Username:               "admin",
+		Password:               goodPass,
+		SecondFactor:           initRes.RecoveryCodes[2],
+		UpdateBackupIfWritable: true,
+	})
+	if err != nil || !rRW.RecoveryCodeUsed || !rRW.BackupUpdated {
+		t.Fatalf("expected writable backup to be updated, got %+v err=%v", rRW, err)
+	}
+	if _, err := Restore(RestoreOptions{
+		BackupPath:   rwPath,
+		TargetStore:  sRW,
+		Mode:         ModeRecovery,
+		Username:     "admin",
+		Password:     goodPass,
+		SecondFactor: initRes.RecoveryCodes[2],
+	}); err == nil {
+		t.Fatal("expected replaying consumed recovery code against updated backup to fail")
+	}
+
+	// Symlink backup file with UpdateBackupIfWritable=true succeeds with warning and leaves symlink untouched.
+	symBak := filepath.Join(backupDir, "sym.mygogpg")
+	if err := os.Symlink(bakPath, symBak); err == nil {
+		pSym, _ := ps.Create("sym-rec", "shield", "teal", false)
+		vSymDir, _ := ps.VaultDir(pSym.ID)
+		sSym, _ := vault.NewStore(pSym.ID, vSymDir)
+		rSym, err := Restore(RestoreOptions{
+			BackupPath:             symBak,
+			TargetStore:            sSym,
+			Mode:                   ModeRecovery,
+			Username:               "admin",
+			Password:               goodPass,
+			SecondFactor:           initRes.RecoveryCodes[3],
+			UpdateBackupIfWritable: true,
+		})
+		if err != nil || rSym.BackupUpdated || len(rSym.Warnings) == 0 {
+			t.Fatalf("expected symlink backup restore to warn and leave symlink untouched, got %+v err=%v", rSym, err)
+		}
+	}
+}
+
+func TestCorruptBackupFilesRejected(t *testing.T) {
+	ps, s1, dataDir, _, initRes, freshTOTP := setupInitializedVault(t)
+	const goodPass = "MasterBackup#2026!"
+	dir := t.TempDir()
+	bakPath := filepath.Join(dir, "good.mygogpg")
+	if _, err := Export(ExportOptions{
+		Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: bakPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(bakPath)
+	pT, _ := ps.Create("corrupt-target", "shield", "gray", false)
+	vTDir, _ := ps.VaultDir(pT.ID)
+	sT, _ := vault.NewStore(pT.ID, vTDir)
+
+	// 1. Truncated header / payload.
+	truncPath := filepath.Join(dir, "trunc.mygogpg")
+	_ = os.WriteFile(truncPath, raw[:len(raw)/2], 0o600)
+	if _, err := Restore(RestoreOptions{BackupPath: truncPath, TargetStore: sT, Mode: ModeNormal, Password: goodPass, SecondFactor: freshTOTP()}); err == nil {
+		t.Fatal("expected truncated backup to fail")
+	}
+
+	// 2. Flipped ciphertext byte inside envelope.Payload.Ciphertext.
+	var env Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	ctBytes, _ := base64.StdEncoding.DecodeString(env.Payload.Ciphertext)
+	ctBytes[len(ctBytes)/2] ^= 0xFF
+	envFlipped := env
+	envFlipped.Payload.Ciphertext = base64.StdEncoding.EncodeToString(ctBytes)
+	flipJSON, _ := json.Marshal(envFlipped)
+	flipPath := filepath.Join(dir, "flip.mygogpg")
+	_ = os.WriteFile(flipPath, flipJSON, 0o600)
+	if _, err := Restore(RestoreOptions{BackupPath: flipPath, TargetStore: sT, Mode: ModeNormal, Password: goodPass, SecondFactor: freshTOTP()}); err == nil {
+		t.Fatal("expected flipped ciphertext byte to fail authentication")
+	}
+
+	// 3. Wrong format / magic / version.
+	for _, tc := range []struct {
+		name string
+		fmt  string
+		ver  int
+	}{
+		{"wrong_magic", "evil-backup", 1},
+		{"wrong_version", backupFormat, 2},
+		{"zero_version", backupFormat, 0},
+	} {
+		bad := env
+		bad.Format = tc.fmt
+		bad.Version = tc.ver
+		b, _ := json.Marshal(bad)
+		p := filepath.Join(dir, tc.name+".mygogpg")
+		_ = os.WriteFile(p, b, 0o600)
+		if _, err := Restore(RestoreOptions{BackupPath: p, TargetStore: sT, Mode: ModeNormal, Password: goodPass, SecondFactor: freshTOTP()}); err == nil {
+			t.Fatalf("expected %s to fail", tc.name)
+		}
+	}
+
+	// 4. Forged/invalid restore inputs: nil store, wrong username, short NewPassword, bad mode, missing offline key, wrong TOTP.
+	if _, err := Restore(RestoreOptions{BackupPath: bakPath}); err == nil {
+		t.Fatal("expected nil store error")
+	}
+	if _, err := Restore(RestoreOptions{BackupPath: bakPath, TargetStore: sT, Mode: ModeNormal, Username: "wrong", Password: goodPass, SecondFactor: freshTOTP()}); err == nil {
+		t.Fatal("expected wrong username error")
+	}
+	if _, err := Restore(RestoreOptions{BackupPath: bakPath, TargetStore: sT, Mode: ModeOfflineRoot, OfflineRecoveryKey: initRes.OfflineRecoveryKey, NewPassword: "short"}); err == nil {
+		t.Fatal("expected short NewPassword error")
+	}
+	if _, err := Restore(RestoreOptions{BackupPath: bakPath, TargetStore: sT, Mode: "bogus", Password: goodPass}); err == nil {
+		t.Fatal("expected bogus mode error")
+	}
+	if _, err := Restore(RestoreOptions{BackupPath: bakPath, TargetStore: sT, Mode: ModeOfflineRoot, NewPassword: "LongEnoughPassword#2026"}); err == nil {
+		t.Fatal("expected missing offline recovery key error")
+	}
+	badTOTP := "000000"
+	if badTOTP == freshTOTP() {
+		badTOTP = "999999"
+	}
+	if _, err := Restore(RestoreOptions{BackupPath: bakPath, TargetStore: sT, Mode: ModeNormal, Username: "admin", Password: goodPass, SecondFactor: badTOTP}); err == nil {
+		t.Fatal("expected wrong TOTP error")
+	}
+	if _, err := Restore(RestoreOptions{BackupPath: bakPath, TargetStore: sT, Mode: ModeRecovery, Username: "admin", Password: goodPass, SecondFactor: "INVALID-CODE"}); err == nil {
+		t.Fatal("expected invalid recovery code error")
+	}
+
+	// 5. Malformed AuditLogBase64 inside authenticated envelope emits non-fatal warning rather than failing restore.
+	dataKey, err := crypto.UnwrapKeyWithAAD(goodPass, env.DataKeyByPassword, envelopePasswordAAD(env.VaultID, env.KeyEpoch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	innerPlain, err := crypto.DecryptWithAAD(dataKey, env.Payload, envelopePayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inner InnerPayload
+	if err := json.Unmarshal(innerPlain, &inner); err != nil {
+		t.Fatal(err)
+	}
+	inner.AuditLogBase64 = "!!!not-base64!!!"
+	modInner, _ := json.Marshal(inner)
+	reSealed, err := crypto.EncryptWithAAD(dataKey, modInner, envelopePayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badAuditEnv := env
+	badAuditEnv.Payload = reSealed
+	badAuditPath := filepath.Join(dir, "bad-audit.mygogpg")
+	badAuditBytes, _ := json.Marshal(badAuditEnv)
+	_ = os.WriteFile(badAuditPath, badAuditBytes, 0o600)
+	pBA, _ := ps.Create("bad-audit-target", "shield", "pink", false)
+	vBADir, _ := ps.VaultDir(pBA.ID)
+	sBA, _ := vault.NewStore(pBA.ID, vBADir)
+	rBA, err := Restore(RestoreOptions{BackupPath: badAuditPath, TargetStore: sBA, Mode: ModeNormal, Username: "admin", Password: goodPass, SecondFactor: freshTOTP()})
+	if err != nil || len(rBA.Warnings) == 0 {
+		t.Fatalf("expected non-fatal warning for malformed AuditLogBase64, got %+v err=%v", rBA, err)
+	}
+
+	// 6. Export with non-existent audit.log succeeds cleanly.
+	_ = os.Remove(s1.AuditPath())
+	noAuditPath := filepath.Join(dir, "no-audit.mygogpg")
+	if _, err := Export(ExportOptions{
+		Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: noAuditPath,
+	}); err != nil {
+		t.Fatalf("Export without audit.log failed: %v", err)
+	}
+
+	// 7. Export when audit.log cannot be read (e.g. directory) emits non-fatal warning rather than failing export.
+	if err := os.MkdirAll(s1.AuditPath(), 0o700); err == nil {
+		warnAuditPath := filepath.Join(dir, "warn-audit.mygogpg")
+		expWarn, err := Export(ExportOptions{
+			Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+			OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: warnAuditPath,
+		})
+		if err != nil || len(expWarn.Warnings) == 0 {
+			t.Fatalf("expected non-fatal audit warning on Export, got %+v err=%v", expWarn, err)
+		}
+		_ = os.Remove(s1.AuditPath())
+	}
+
+	// 8. Export strips device-bound hardware slots & HighSecurityPerOp and emits explicit warning.
+	snap, box, err := s1.ReadSnapshotWithEncryptedVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk, err := crypto.UnwrapKeyWithAAD(goodPass, snap.State.PasswordSlot, vaultSlotAAD(snap.State.VaultID, "password", snap.State.KeyEpoch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainVault, err := crypto.DecryptWithAAD(rk, box, vault.PayloadAAD(snap.State, snap.Pointer.CommitSeq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vp vault.VaultPayload
+	_ = json.Unmarshal(plainVault, &vp)
+	hwState := snap.State
+	hwState.HardwareSlots = []hwunlock.HardwareSlot{{SlotID: "hw-1", Label: "Test TouchID", TrustTier: hwunlock.TrustTierHardware}}
+	hwState.Settings.HighSecurityPerOp = true
+	if _, err := s1.ReplaceFromRestore(hwState, vp, rk); err != nil {
+		t.Fatal(err)
+	}
+	hwBakPath := filepath.Join(dir, "hw-stripped.mygogpg")
+	expHW, err := Export(ExportOptions{
+		Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: hwBakPath,
+	})
+	if err != nil || len(expHW.Warnings) == 0 {
+		t.Fatalf("expected hardware slot warning on Export, got %+v err=%v", expHW, err)
+	}
+	crypto.ZeroBytes(rk)
+	crypto.ZeroBytes(plainVault)
 }

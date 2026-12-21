@@ -409,3 +409,940 @@ func TestSignatureSemanticsRevokedSubkeyAndExpiredSignatures(t *testing.T) {
 		t.Fatalf("BUG-002: expected cleartext expired signature to return EXPIRED, got %+v err=%v", vClr, err)
 	}
 }
+
+func makeCleartextWithCustomSig(t *testing.T, payload []byte, signer *packet.PrivateKey, creation time.Time, lifetimeSecs *uint32, hashAlgo crypto.Hash) []byte {
+	t.Helper()
+	norm := bytes.ReplaceAll(payload, []byte("\r\n"), []byte("\n"))
+	lines := bytes.Split(norm, []byte("\n"))
+	h := hashAlgo.New()
+	var buf bytes.Buffer
+	hashName := strings.ToUpper(strings.ReplaceAll(hashAlgo.String(), "-", ""))
+	buf.WriteString("-----BEGIN PGP SIGNED MESSAGE-----\nHash: " + hashName + "\n\n")
+	for i, line := range lines {
+		if i > 0 {
+			_, _ = h.Write([]byte("\r\n"))
+		}
+		_, _ = h.Write(bytes.TrimRight(line, " \t"))
+		if bytes.HasPrefix(line, []byte("-")) {
+			buf.WriteString("- ")
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	sig := &packet.Signature{
+		Version:           signer.Version,
+		SigType:           packet.SigTypeText,
+		PubKeyAlgo:        signer.PubKeyAlgo,
+		Hash:              hashAlgo,
+		CreationTime:      creation,
+		SigLifetimeSecs:   lifetimeSecs,
+		IssuerKeyId:       &signer.KeyId,
+		IssuerKeyVersion:  uint8(signer.Version),
+		IssuerFingerprint: signer.Fingerprint,
+	}
+	if err := sig.Sign(h, signer, signingPacketConfig(creation)); err != nil {
+		t.Fatal(err)
+	}
+	aw, err := armor.Encode(&buf, openpgp.SignatureType, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sig.Serialize(aw); err != nil {
+		t.Fatal(err)
+	}
+	_ = aw.Close()
+	buf.WriteByte('\n')
+	return buf.Bytes()
+}
+
+func TestSignatureSemanticsFullMatrix(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	past := now.Add(-48 * time.Hour)
+	payload := []byte("matrix signature semantics payload\n")
+
+	// Helper to encrypt a file & directory signed by a given entity.
+	encryptBoth := func(t *testing.T, recipient, signer *openpgp.Entity) (encFile, encDir string) {
+		t.Helper()
+		tmp := t.TempDir()
+		inFile := filepath.Join(tmp, "in.bin")
+		_ = os.WriteFile(inFile, payload, 0o600)
+		encFile = filepath.Join(tmp, "in.bin.gpg")
+		if _, err := EncryptFile(context.Background(), inFile, encFile, EncryptOptions{
+			Recipients: []*openpgp.Entity{recipient},
+			Signer:     signer,
+		}); err != nil {
+			t.Fatalf("EncryptFile: %v", err)
+		}
+		srcDir := filepath.Join(tmp, "dir")
+		_ = os.MkdirAll(srcDir, 0o700)
+		_ = os.WriteFile(filepath.Join(srcDir, "a.txt"), payload, 0o600)
+		encDir = filepath.Join(tmp, "dir.tar.gz.gpg")
+		if _, err := EncryptDirectory(context.Background(), srcDir, encDir, EncryptOptions{
+			Recipients: []*openpgp.Entity{recipient},
+			Signer:     signer,
+		}); err != nil {
+			t.Fatalf("EncryptDirectory: %v", err)
+		}
+		return encFile, encDir
+	}
+
+	// Subtest 1: Subkey lacking FlagSign (e.g., encryption subkey used directly in validateSignatureSemantics).
+	t.Run("subkey_lacking_flagsign", func(t *testing.T) {
+		rec, _, err := GenerateKey(GenerateOptions{Name: "NoSignSub", Email: "nosign@example.com", Preset: PresetEd25519})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ent, err := DecodeRecord(*rec, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var encSub *openpgp.Subkey
+		for i := range ent.Subkeys {
+			if ent.Subkeys[i].Sig != nil && !ent.Subkeys[i].Sig.FlagSign {
+				encSub = &ent.Subkeys[i]
+				break
+			}
+		}
+		if encSub == nil {
+			t.Fatal("missing encryption-only subkey")
+		}
+		// Craft a signature issued by the non-signing subkey's fingerprint.
+		sig := &packet.Signature{
+			CreationTime:      now,
+			IssuerKeyId:       &encSub.PublicKey.KeyId,
+			IssuerFingerprint: encSub.PublicKey.Fingerprint,
+		}
+		st, reason := validateSignatureSemantics(sig, ent, encSub.PublicKey, now)
+		if st != "FAILED" || !strings.Contains(strings.ToLower(reason), "signing capability") {
+			t.Fatalf("expected FAILED for non-signing subkey, got status=%s reason=%q", st, reason)
+		}
+	})
+
+	// Subtest 2: Expired signing subkey (while primary is still valid).
+	t.Run("expired_subkey", func(t *testing.T) {
+		primaryCfg, err := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ent, err := openpgp.NewEntity("ExpSub", "", "expsub@example.com", primaryCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subCfg, _ := baseV4Config(PresetEd25519, 3600*time.Second, past) // expired ~47h ago
+		if err := ent.AddSigningSubkey(subCfg); err != nil {
+			t.Fatal(err)
+		}
+		var signSub *packet.PrivateKey
+		for _, sk := range ent.Subkeys {
+			if sk.Sig != nil && sk.Sig.FlagSign {
+				signSub = sk.PrivateKey
+				break
+			}
+		}
+		kr := openpgp.EntityList{ent}
+		// Detached
+		detSig, err := SignDetached(bytes.NewReader(payload), signSub, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vDet, err := VerifyDetached(bytes.NewReader(payload), bytes.NewReader(detSig), kr)
+		if err != nil || vDet.Valid || vDet.Status != "EXPIRED" {
+			t.Fatalf("expected EXPIRED detached sig for expired subkey, got %+v err=%v", vDet, err)
+		}
+		// Cleartext
+		clrSig, err := SignCleartext(payload, signSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vClr, err := VerifyCleartext(clrSig, kr)
+		if err != nil || vClr.Valid || vClr.Status != "EXPIRED" {
+			t.Fatalf("expected EXPIRED clearsign for expired subkey, got %+v err=%v", vClr, err)
+		}
+		// Semantics check directly
+		st, _ := validateSignatureSemantics(nil, ent, &signSub.PublicKey, now)
+		if st != "EXPIRED" {
+			t.Fatalf("expected EXPIRED from validateSignatureSemantics, got %s", st)
+		}
+		// Decrypt file & directory using fresh recipient + expired signer entity
+		recipRec, _, _ := GenerateKey(GenerateOptions{Name: "Recip", Email: "recip@example.com", Preset: PresetEd25519})
+		recipEnt, _ := DecodeRecord(*recipRec, "")
+		encFile, encDir := encryptBoth(t, recipEnt, ent)
+		tmp := t.TempDir()
+		outFile := filepath.Join(tmp, "out.bin")
+		// Note: openpgp.Encrypt may skip expired signing subkey or sign with primary; check semantics if signed.
+		dRes, err := DecryptFileSafe(context.Background(), encFile, outFile, DecryptOptions{
+			KeyRing:               openpgp.EntityList{recipEnt},
+			VerifyKeyRing:         kr,
+			RequireValidSignature: false,
+		})
+		if err == nil && dRes.IsSigned && dRes.SignatureValid && dRes.SignerFpr == FingerprintHex(&signSub.PublicKey) {
+			t.Fatalf("expected expired signing subkey %s not to verify as valid: %+v", FingerprintHex(&signSub.PublicKey), dRes)
+		}
+		_ = encDir
+	})
+
+	// Subtest 3: Revoked signing subkey across file decrypt (req=true/false), dir decrypt (req=true/false), detached, clearsign.
+	t.Run("revoked_subkey", func(t *testing.T) {
+		rec, _, err := GenerateKey(GenerateOptions{Name: "RevSub", Email: "revsub@example.com", Preset: PresetEd25519})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ent, _ := DecodeRecord(*rec, "")
+		curNow := time.Now().UTC()
+		_, priv, _, err := SelectSigningKey([]StoredKeyRecord{*rec}, rec.Fingerprint, "", "", curNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signFpr := FingerprintHex(&priv.PublicKey)
+		detSig, _ := SignDetached(bytes.NewReader(payload), priv, true)
+		clrSig, _ := SignCleartext(payload, priv)
+		encFile, encDir := encryptBoth(t, ent, ent)
+
+		revRec, _, err := RevokeSubkey(*rec, signFpr, "compromised", "revoked in matrix test", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		revEnt, _ := DecodeRecord(*revRec, "")
+		revKR := openpgp.EntityList{revEnt}
+
+		if vDet, err := VerifyDetached(bytes.NewReader(payload), bytes.NewReader(detSig), revKR); err != nil || vDet.Valid || vDet.Status != "REVOKED" {
+			t.Fatalf("expected REVOKED detached, got %+v err=%v", vDet, err)
+		}
+		if vClr, err := VerifyCleartext(clrSig, revKR); err != nil || vClr.Valid || vClr.Status != "REVOKED" {
+			t.Fatalf("expected REVOKED clearsign, got %+v err=%v", vClr, err)
+		}
+
+		tmp := t.TempDir()
+		// File decrypt require=false -> succeeds with SignatureValid=false
+		resF, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "f1"), DecryptOptions{KeyRing: revKR, RequireValidSignature: false})
+		if err != nil || resF.SignatureValid || !strings.Contains(strings.ToLower(resF.SignatureError), "revoked") {
+			t.Fatalf("file decrypt req=false unexpected: %+v err=%v", resF, err)
+		}
+		// File decrypt require=true -> fails & leaves no output
+		reqOut := filepath.Join(tmp, "f2")
+		if _, err := DecryptFileSafe(context.Background(), encFile, reqOut, DecryptOptions{KeyRing: revKR, RequireValidSignature: true}); err == nil {
+			t.Fatalf("expected file decrypt req=true to fail for revoked subkey")
+		}
+		if _, err := os.Stat(reqOut); !os.IsNotExist(err) {
+			t.Fatalf("rejected file decrypt must not create output")
+		}
+		// Dir decrypt require=false & true -> BOTH refuse invalid signature on signed archive!
+		for _, req := range []bool{false, true} {
+			dOut := filepath.Join(tmp, "dir-"+map[bool]string{true: "req", false: "opt"}[req])
+			if _, err := DecryptDirectorySafe(context.Background(), encDir, dOut, DecryptOptions{KeyRing: revKR}, req); err == nil {
+				t.Fatalf("expected dir decrypt req=%v to refuse revoked subkey signature", req)
+			}
+			if _, err := os.Stat(dOut); !os.IsNotExist(err) {
+				t.Fatalf("rejected dir decrypt must not create targetDir")
+			}
+		}
+	})
+
+	// Subtest 4: Revoked primary key.
+	t.Run("revoked_primary", func(t *testing.T) {
+		rec, _, err := GenerateKey(GenerateOptions{Name: "RevPrim", Email: "revprim@example.com", Preset: PresetEd25519})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ent, _ := DecodeRecord(*rec, "")
+		curNow := time.Now().UTC()
+		_, priv, _, err := SelectSigningKey([]StoredKeyRecord{*rec}, rec.Fingerprint, "", "", curNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		detSig, err := SignDetached(bytes.NewReader(payload), priv, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clrSig, err := SignCleartext(payload, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encFile, encDir := encryptBoth(t, ent, ent)
+
+		if err := ent.RevokeKey(packet.KeyCompromised, "primary revoked", signingPacketConfig(curNow)); err != nil {
+			t.Fatal(err)
+		}
+		revKR := openpgp.EntityList{ent}
+
+		if vDet, err := VerifyDetached(bytes.NewReader(payload), bytes.NewReader(detSig), revKR); err != nil || vDet.Valid || vDet.Status != "REVOKED" {
+			t.Fatalf("expected REVOKED detached for revoked primary, got %+v err=%v", vDet, err)
+		}
+		if vClr, err := VerifyCleartext(clrSig, revKR); err != nil || vClr.Valid || vClr.Status != "REVOKED" {
+			t.Fatalf("expected REVOKED clearsign for revoked primary, got %+v err=%v", vClr, err)
+		}
+		tmp := t.TempDir()
+		if _, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "f-req"), DecryptOptions{KeyRing: revKR, RequireValidSignature: true}); err == nil {
+			t.Fatalf("expected file decrypt req=true to fail for revoked primary")
+		}
+		resOpt, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "f-opt"), DecryptOptions{KeyRing: revKR, RequireValidSignature: false})
+		if err != nil || resOpt.SignatureValid || !strings.Contains(strings.ToLower(resOpt.SignatureError), "revoked") {
+			t.Fatalf("expected file decrypt req=false to report revoked, got %+v err=%v", resOpt, err)
+		}
+		if _, err := DecryptDirectorySafe(context.Background(), encDir, filepath.Join(tmp, "d"), DecryptOptions{KeyRing: revKR}, true); err == nil {
+			t.Fatalf("expected dir decrypt to reject revoked primary")
+		}
+	})
+
+	// Subtest 5: Expired primary key & expired subkey binding signature.
+	t.Run("expired_primary_and_binding_sig", func(t *testing.T) {
+		pCfg, _ := baseV4Config(PresetEd25519, 3600*time.Second, past)
+		ent, err := openpgp.NewEntity("ExpPrim", "", "expprim@example.com", pCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sCfg, _ := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		if err := ent.AddSigningSubkey(sCfg); err != nil {
+			t.Fatal(err)
+		}
+		var signSub *packet.PrivateKey
+		for _, sk := range ent.Subkeys {
+			if sk.Sig != nil && sk.Sig.FlagSign {
+				signSub = sk.PrivateKey
+				break
+			}
+		}
+		detSig, _ := SignDetached(bytes.NewReader(payload), signSub, true)
+		clrSig, _ := SignCleartext(payload, signSub)
+		kr := openpgp.EntityList{ent}
+		if vDet, err := VerifyDetached(bytes.NewReader(payload), bytes.NewReader(detSig), kr); err != nil || vDet.Valid || vDet.Status != "EXPIRED" {
+			t.Fatalf("expected EXPIRED detached for expired primary, got %+v err=%v", vDet, err)
+		}
+		if vClr, err := VerifyCleartext(clrSig, kr); err != nil || vClr.Valid || vClr.Status != "EXPIRED" {
+			t.Fatalf("expected EXPIRED clearsign for expired primary, got %+v err=%v", vClr, err)
+		}
+
+		// Subkey binding signature expired (SigLifetimeSecs on sk.Sig expired).
+		pCfg2, _ := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		ent2, err := openpgp.NewEntity("ExpBind", "", "expbind@example.com", pCfg2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sCfg2, _ := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		if err := ent2.AddSigningSubkey(sCfg2); err != nil {
+			t.Fatal(err)
+		}
+		shortLife := uint32(60)
+		var signSub2 *openpgp.Subkey
+		for i := range ent2.Subkeys {
+			if ent2.Subkeys[i].Sig != nil && ent2.Subkeys[i].Sig.FlagSign {
+				signSub2 = &ent2.Subkeys[i]
+				break
+			}
+		}
+		signSub2.Sig.SigLifetimeSecs = &shortLife
+		signSub2.Sig.CreationTime = past
+		if err := signSub2.Sig.SignKey(signSub2.PublicKey, ent2.PrivateKey, sCfg2); err != nil {
+			t.Fatal(err)
+		}
+		st, reason := validateSignatureSemantics(nil, ent2, signSub2.PublicKey, now)
+		if st != "EXPIRED" || !strings.Contains(strings.ToLower(reason), "expired") {
+			t.Fatalf("expected EXPIRED for expired binding sig, got %s (%q)", st, reason)
+		}
+		// Primary key expired self-sig check via SelectSigningKey.
+		expArm, _ := SerializeEntityArmored(ent, true)
+		expRec := StoredKeyRecord{Fingerprint: FingerprintHex(ent.PrimaryKey), HasSecret: true, ArmoredMaterial: expArm, Trusted: true}
+		if _, _, _, err := SelectSigningKey([]StoredKeyRecord{expRec}, expRec.Fingerprint, "", "", now); err == nil {
+			t.Fatalf("expected SelectSigningKey to reject expired primary key")
+		}
+	})
+
+	// Subtest 6: Unknown signer & invalid signature across file/dir/detached/clearsign.
+	t.Run("unknown_and_invalid_signature", func(t *testing.T) {
+		aliceRec, _, _ := GenerateKey(GenerateOptions{Name: "Alice", Email: "alice@example.com", Preset: PresetEd25519})
+		bobRec, _, _ := GenerateKey(GenerateOptions{Name: "Bob", Email: "bob@example.com", Preset: PresetEd25519})
+		aliceEnt, _ := DecodeRecord(*aliceRec, "")
+		bobEnt, _ := DecodeRecord(*bobRec, "")
+		curNow := time.Now().UTC()
+		_, bobPriv, _, err := SelectSigningKey([]StoredKeyRecord{*bobRec}, bobRec.Fingerprint, "", "", curNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		aliceKR := openpgp.EntityList{aliceEnt}
+		bobDet, err := SignDetached(bytes.NewReader(payload), bobPriv, true)
+		if err != nil {
+			t.Fatalf("SignDetached(bob): %v", err)
+		}
+		bobClr, err := SignCleartext(payload, bobPriv)
+		if err != nil {
+			t.Fatalf("SignCleartext(bob): %v", err)
+		}
+
+		if vDet, err := VerifyDetached(bytes.NewReader(payload), bytes.NewReader(bobDet), aliceKR); err != nil || vDet.Valid || vDet.Status != "NOKEY" {
+			t.Fatalf("expected NOKEY detached for unknown signer, got %+v err=%v", vDet, err)
+		}
+		if vClr, err := VerifyCleartext(bobClr, aliceKR); err != nil || vClr.Valid || vClr.Status != "NOKEY" {
+			t.Fatalf("expected NOKEY clearsign for unknown signer, got %+v err=%v", vClr, err)
+		}
+
+		// File & dir encrypted for Alice, signed by Bob (Bob not in VerifyKeyRing).
+		encFile, encDir := encryptBoth(t, aliceEnt, bobEnt)
+		tmp := t.TempDir()
+		resF, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "unk-f"), DecryptOptions{KeyRing: aliceKR, RequireValidSignature: false})
+		if err != nil || !resF.IsSigned || resF.SignatureValid {
+			t.Fatalf("expected file decrypt with unknown signer to report SignatureValid=false, got %+v err=%v", resF, err)
+		}
+		if _, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "unk-f-req"), DecryptOptions{KeyRing: aliceKR, RequireValidSignature: true}); err == nil {
+			t.Fatalf("expected file decrypt req=true with unknown signer to fail")
+		}
+		if _, err := DecryptDirectorySafe(context.Background(), encDir, filepath.Join(tmp, "unk-d"), DecryptOptions{KeyRing: aliceKR}, false); err == nil {
+			t.Fatalf("expected dir decrypt to reject unknown signer on signed archive")
+		}
+
+		// Invalid detached signature (wrong payload).
+		bobKR := openpgp.EntityList{bobEnt}
+		if vBad, err := VerifyDetached(bytes.NewReader([]byte("tampered")), bytes.NewReader(bobDet), bobKR); err != nil || vBad.Valid || vBad.Status != "FAILED" {
+			t.Fatalf("expected FAILED detached on wrong payload, got %+v err=%v", vBad, err)
+		}
+		// Malformed armored detached sig.
+		if vMal, err := VerifyDetached(bytes.NewReader(payload), strings.NewReader("-----BEGIN PGP SIGNATURE-----\n\n!!!bad!!!\n-----END PGP SIGNATURE-----\n"), bobKR); err != nil || vMal.Valid || vMal.Status != "FAILED" {
+			t.Fatalf("expected FAILED on malformed armored sig, got %+v err=%v", vMal, err)
+		}
+		// Binary detached signature roundtrip.
+		binDet, err := SignDetached(bytes.NewReader(payload), bobPriv, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if vBin, err := VerifyDetached(bytes.NewReader(payload), bytes.NewReader(binDet), bobKR); err != nil || !vBin.Valid {
+			t.Fatalf("expected valid binary detached sig, got %+v err=%v", vBin, err)
+		}
+	})
+}
+
+func TestClearsignNormalizationAndGPGInterop(t *testing.T) {
+	rec, _, err := GenerateKey(GenerateOptions{Name: "Clear Test", Email: "clear@example.com", Preset: PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, _, err := SelectSigningKey([]StoredKeyRecord{*rec}, rec.Fingerprint, "", "", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := BuildPublicKeyRing([]StoredKeyRecord{*rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpgPath, _ := exec.LookPath("gpg")
+	var gpgHome string
+	if gpgPath != "" {
+		gpgHome = t.TempDir()
+		pubBin, err := ExportPublicKey(*rec, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pubPath := filepath.Join(gpgHome, "pub.gpg")
+		_ = os.WriteFile(pubPath, pubBin, 0o600)
+		imp := exec.Command(gpgPath, "--homedir", gpgHome, "--batch", "--yes", "--import", pubPath)
+		if out, err := imp.CombinedOutput(); err != nil {
+			t.Fatalf("gpg --import failed: %v\n%s", err, string(out))
+		}
+	}
+
+	cases := []struct {
+		name string
+		msg  string
+	}{
+		{"crlf", "line one\r\nline two\r\nline three"},
+		{"lf", "line one\nline two\nline three\n"},
+		{"trailing_spaces_tabs", "alpha   \t \nbeta\t\t\ngamma \n"},
+		{"dash_escaped", "- foo\n- - bar\n-- baz\nnormal\n"},
+		{"empty_message", ""},
+		{"utf8_emoji_zwj", "你好世界 🌍👨‍👩‍👧‍👦 café\u200bzero-width\nline 2 🚀\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			signed, err := SignCleartext([]byte(tc.msg), priv)
+			if err != nil {
+				t.Fatalf("SignCleartext failed: %v", err)
+			}
+			v, err := VerifyCleartext(signed, kr)
+			if err != nil || !v.Valid {
+				t.Fatalf("VerifyCleartext failed: %+v err=%v", v, err)
+			}
+			// Cross-verify with real gpg --verify if installed.
+			if gpgPath != "" {
+				msgFile := filepath.Join(t.TempDir(), "msg.asc")
+				_ = os.WriteFile(msgFile, signed, 0o600)
+				cmd := exec.Command(gpgPath, "--homedir", gpgHome, "--batch", "--verify", msgFile)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("real gpg --verify failed on %s: %v\n%s\nmsg:\n%s", tc.name, err, string(out), string(signed))
+				}
+			}
+			// Tamper a non-trailing byte (if message is non-empty) and ensure verification fails.
+			if tc.msg != "" {
+				headerEnd := bytes.Index(signed, []byte("\n\n"))
+				if headerEnd > 0 && headerEnd+3 < len(signed) {
+					tampered := append([]byte(nil), signed...)
+					idx := headerEnd + 2
+					for idx < len(tampered) && (tampered[idx] == ' ' || tampered[idx] == '\t' || tampered[idx] == '\n' || tampered[idx] == '\r') {
+						idx++
+					}
+					if idx < len(tampered) {
+						tampered[idx] ^= 0x01
+						vT, err := VerifyCleartext(tampered, kr)
+						if err != nil || vT.Valid {
+							t.Fatalf("expected tampered clearsign (%s) to fail, got %+v err=%v", tc.name, vT, err)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// Verify mismatched Hash header is rejected.
+	signedOK, err := SignCleartext([]byte("hash check\n"), priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badHdr := bytes.Replace(signedOK, []byte("Hash: SHA256"), []byte("Hash: SHA512"), 1)
+	if vBad, err := VerifyCleartext(badHdr, kr); err != nil || vBad.Valid {
+		t.Fatalf("expected mismatched Hash header to fail, got %+v err=%v", vBad, err)
+	}
+
+	// Weak hash (SHA-1) clearsign rejected.
+	weakClr := makeCleartextWithCustomSig(t, []byte("weak hash\n"), priv, time.Now().UTC().Truncate(time.Second), nil, crypto.SHA1)
+	if vWeak, err := VerifyCleartext(weakClr, kr); err != nil || vWeak.Valid {
+		t.Fatalf("expected SHA-1 clearsign to be rejected, got %+v err=%v", vWeak, err)
+	}
+}
+
+func TestMultiRecipientSymmetricAndEmptyFile(t *testing.T) {
+	edRec, _, err := GenerateKey(GenerateOptions{Name: "Ed", Email: "ed@example.com", Preset: PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsa3Rec, _, err := GenerateKey(GenerateOptions{Name: "RSA3", Email: "rsa3@example.com", Preset: PresetRSA3072})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsa4Rec, _, err := GenerateKey(GenerateOptions{Name: "RSA4", Email: "rsa4@example.com", Preset: PresetRSA4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRec, _, err := GenerateKey(GenerateOptions{Name: "Other", Email: "other@example.com", Preset: PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	edEnt, _ := DecodeRecord(*edRec, "")
+	rsa3Ent, _ := DecodeRecord(*rsa3Rec, "")
+	rsa4Ent, _ := DecodeRecord(*rsa4Rec, "")
+	otherEnt, _ := DecodeRecord(*otherRec, "")
+
+	const secret = "multi-recipient secret across Ed25519, RSA3072, RSA4096!"
+	ct, err := EncryptText(context.Background(), secret, EncryptOptions{
+		Recipients: []*openpgp.Entity{edEnt, rsa3Ent, rsa4Ent},
+		Signer:     edEnt,
+	})
+	if err != nil {
+		t.Fatalf("multi-recipient EncryptText failed: %v", err)
+	}
+	for name, ent := range map[string]*openpgp.Entity{"ed25519": edEnt, "rsa3072": rsa3Ent, "rsa4096": rsa4Ent} {
+		pt, res, err := DecryptText(context.Background(), []byte(ct), DecryptOptions{
+			KeyRing:       openpgp.EntityList{ent},
+			VerifyKeyRing: openpgp.EntityList{edEnt},
+		})
+		if err != nil || pt != secret || !res.SignatureValid {
+			t.Fatalf("recipient %s failed to decrypt: pt=%q res=%+v err=%v", name, pt, res, err)
+		}
+	}
+	if _, _, err := DecryptText(context.Background(), []byte(ct), DecryptOptions{KeyRing: openpgp.EntityList{otherEnt}}); err == nil {
+		t.Fatalf("unrelated recipient MUST fail to decrypt multi-recipient ciphertext")
+	}
+
+	// Symmetric encryption: valid, wrong passphrase, empty passphrase.
+	symCT, err := EncryptText(context.Background(), secret, EncryptOptions{SymmetricPassphrase: "Correct-Horse-Battery-Staple"})
+	if err != nil {
+		t.Fatalf("symmetric EncryptText failed: %v", err)
+	}
+	pt, res, err := DecryptText(context.Background(), []byte(symCT), DecryptOptions{SymmetricPassphrase: "Correct-Horse-Battery-Staple"})
+	if err != nil || pt != secret || res.IsSigned {
+		t.Fatalf("symmetric DecryptText failed: pt=%q res=%+v err=%v", pt, res, err)
+	}
+	if _, _, err := DecryptText(context.Background(), []byte(symCT), DecryptOptions{SymmetricPassphrase: "wrong-passphrase"}); err == nil {
+		t.Fatalf("expected wrong symmetric passphrase to fail")
+	}
+	if _, _, err := DecryptText(context.Background(), []byte(symCT), DecryptOptions{SymmetricPassphrase: ""}); err == nil {
+		t.Fatalf("expected empty symmetric passphrase to fail")
+	}
+	if _, err := EncryptText(context.Background(), secret, EncryptOptions{}); err == nil {
+		t.Fatalf("expected EncryptText with no recipients and empty passphrase to fail")
+	}
+
+	// 0-byte empty file encrypt & decrypt (public-key & symmetric).
+	tmp := t.TempDir()
+	emptyIn := filepath.Join(tmp, "empty.bin")
+	_ = os.WriteFile(emptyIn, nil, 0o600)
+	emptyEnc := filepath.Join(tmp, "empty.bin.gpg")
+	emptyDec := filepath.Join(tmp, "empty.dec")
+	if n, err := EncryptFile(context.Background(), emptyIn, emptyEnc, EncryptOptions{Recipients: []*openpgp.Entity{edEnt}}); err != nil || n != 0 {
+		t.Fatalf("EncryptFile(0-byte) failed: n=%d err=%v", n, err)
+	}
+	if dRes, err := DecryptFileSafe(context.Background(), emptyEnc, emptyDec, DecryptOptions{KeyRing: openpgp.EntityList{edEnt}}); err != nil || dRes.BytesWritten != 0 {
+		t.Fatalf("DecryptFileSafe(0-byte) failed: res=%+v err=%v", dRes, err)
+	}
+	gotEmpty, err := os.ReadFile(emptyDec)
+	if err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("expected 0-byte decrypted file, got len=%d err=%v", len(gotEmpty), err)
+	}
+}
+
+func TestKeyManagementRotateRevokeQueryExportEdgeCases(t *testing.T) {
+	// Invalid GenerateKey inputs.
+	if _, _, err := GenerateKey(GenerateOptions{Name: "", Email: "a@b.com"}); err == nil {
+		t.Fatal("expected empty name error")
+	}
+	if _, _, err := GenerateKey(GenerateOptions{Name: "A", Email: "invalid"}); err == nil {
+		t.Fatal("expected invalid email error")
+	}
+	if _, _, err := GenerateKey(GenerateOptions{Name: "A", Email: "a@b.com", Preset: "rsa1024"}); err == nil {
+		t.Fatal("expected invalid preset error")
+	}
+
+	// Generate passphrase-protected key.
+	rec, sum, err := GenerateKey(GenerateOptions{
+		Name:       "Protected User",
+		Email:      "prot@example.com",
+		Preset:     PresetEd25519,
+		Passphrase: "KeyPass#2026!",
+	})
+	if err != nil || !rec.PassphraseProtected || !sum.HasRevocationCert {
+		t.Fatalf("GenerateKey(protected) failed: err=%v sum=%+v", err, sum)
+	}
+	// Wrong / missing passphrase rejected.
+	if _, err := DecodeRecord(*rec, ""); err == nil {
+		t.Fatal("expected missing passphrase error")
+	}
+	if _, err := DecodeRecord(*rec, "wrong"); err == nil {
+		t.Fatal("expected wrong passphrase error")
+	}
+	// Rotate signing & encryption subkeys while passphrase-protected.
+	rotSign, sumSign, err := RotateSigningSubkey(*rec, "", 365*24*time.Hour, "KeyPass#2026!")
+	if err != nil || len(sumSign.Subkeys) != len(sum.Subkeys)+1 {
+		t.Fatalf("RotateSigningSubkey(protected) failed: err=%v", err)
+	}
+	rotEnc, sumEnc, err := RotateEncryptionSubkey(*rotSign, "", 365*24*time.Hour, "KeyPass#2026!")
+	if err != nil || len(sumEnc.Subkeys) != len(sumSign.Subkeys)+1 {
+		t.Fatalf("RotateEncryptionSubkey(protected) failed: err=%v", err)
+	}
+	// Export public (armored & binary) and private (with export passphrase & unencrypted forbidden).
+	pubAsc, err := ExportPublicKey(*rotEnc, true)
+	if err != nil || !bytes.Contains(pubAsc, []byte("BEGIN PGP PUBLIC KEY BLOCK")) {
+		t.Fatalf("ExportPublicKey(armored) failed: %v", err)
+	}
+	pubBin, err := ExportPublicKey(*rotEnc, false)
+	if err != nil || len(pubBin) == 0 {
+		t.Fatalf("ExportPublicKey(binary) failed: %v", err)
+	}
+	// Import/parse armored & binary public keys.
+	parsedAsc, err := ParseKeyMaterial(pubAsc, SourceImported, false)
+	if err != nil || len(parsedAsc) != 1 || parsedAsc[0].HasSecret {
+		t.Fatalf("ParseKeyMaterial(armored pub) failed: %+v err=%v", parsedAsc, err)
+	}
+	parsedBin, err := ParseKeyMaterial(pubBin, SourceImported, false)
+	if err != nil || len(parsedBin) != 1 || parsedBin[0].Fingerprint != rotEnc.Fingerprint {
+		t.Fatalf("ParseKeyMaterial(binary pub) failed: %+v err=%v", parsedBin, err)
+	}
+	if _, err := ParseKeyMaterial([]byte("   "), SourceImported, false); err == nil {
+		t.Fatal("expected empty key material error")
+	}
+	if _, err := ReadPublicEntityFromBytes(bytes.NewReader(pubBin)); err != nil {
+		t.Fatalf("ReadPublicEntityFromBytes(binary) failed: %v", err)
+	}
+	if _, err := ReadPublicEntityFromBytes(bytes.NewReader(pubAsc)); err != nil {
+		t.Fatalf("ReadPublicEntityFromBytes(armored) failed: %v", err)
+	}
+
+	// BuildTrustedPublicKeyRing skips untrusted records.
+	trustedKR, err := BuildTrustedPublicKeyRing([]StoredKeyRecord{*rotEnc, parsedAsc[0]})
+	if err != nil || len(trustedKR) != 1 {
+		t.Fatalf("expected only 1 trusted key in BuildTrustedPublicKeyRing, got %d err=%v", len(trustedKR), err)
+	}
+
+	// ExportPrivateKey error on public-only record & passphrase export roundtrip.
+	if _, err := ExportPrivateKey(parsedAsc[0], "", "pw", false); err == nil {
+		t.Fatal("expected error exporting private key from public-only record")
+	}
+	exportedPriv, err := ExportPrivateKey(*rotEnc, "KeyPass#2026!", "NewExport#2026!", false)
+	if err != nil {
+		t.Fatalf("ExportPrivateKey failed: %v", err)
+	}
+	reimported, err := ParseKeyMaterial(exportedPriv, SourceImported, true)
+	if err != nil || !reimported[0].PassphraseProtected {
+		t.Fatalf("ParseKeyMaterial(exported priv) failed: %+v err=%v", reimported, err)
+	}
+	if _, err := DecodeRecord(reimported[0], "NewExport#2026!"); err != nil {
+		t.Fatalf("DecodeRecord with new export passphrase failed: %v", err)
+	}
+
+	// FindKeyRecord exact, 0x keyID, suffix, empty single vs multi, missing.
+	if _, err := FindKeyRecord([]StoredKeyRecord{*rotEnc}, "", true); err != nil {
+		t.Fatalf("FindKeyRecord empty single failed: %v", err)
+	}
+	if _, err := FindKeyRecord([]StoredKeyRecord{*rotEnc}, "0x"+sumEnc.KeyID, true); err != nil {
+		t.Fatalf("FindKeyRecord 0x keyID failed: %v", err)
+	}
+	if _, err := FindKeyRecord([]StoredKeyRecord{*rotEnc}, rotEnc.Fingerprint[len(rotEnc.Fingerprint)-8:], true); err != nil {
+		t.Fatalf("FindKeyRecord suffix failed: %v", err)
+	}
+	if _, err := FindKeyRecord([]StoredKeyRecord{*rotEnc}, "DEADBEEFDEADBEEF", true); err == nil {
+		t.Fatal("expected not found error")
+	}
+	if _, err := FindKeyRecord([]StoredKeyRecord{parsedAsc[0]}, "", true); err == nil {
+		t.Fatal("expected no matching secret key error")
+	}
+	if _, err := FindKeyRecord([]StoredKeyRecord{*rotEnc, *rotEnc}, "", true); err == nil {
+		t.Fatal("expected ambiguous empty query error")
+	}
+
+	// ParseRevokeReason valid & invalid.
+	for _, r := range []string{"", "0", "unspecified", "1", "compromised", "2", "superseded", "3", "unused", "retired"} {
+		if _, _, err := ParseRevokeReason(r); err != nil {
+			t.Errorf("ParseRevokeReason(%q) failed: %v", r, err)
+		}
+	}
+	if _, _, err := ParseRevokeReason("bogus"); err == nil {
+		t.Error("expected invalid revoke reason error")
+	}
+
+	// RevokeSubkey validation errors + double revoke rejection.
+	subFpr := sumEnc.Subkeys[1].Fingerprint
+	if _, _, err := RevokeSubkey(*rotEnc, subFpr, "unused", "bad\nline", "KeyPass#2026!"); err == nil {
+		t.Fatal("expected newline description error")
+	}
+	revOnce, _, err := RevokeSubkey(*rotEnc, subFpr, "retired", "rotated", "KeyPass#2026!")
+	if err != nil {
+		t.Fatalf("RevokeSubkey failed: %v", err)
+	}
+	if _, _, err := RevokeSubkey(*revOnce, subFpr, "retired", "again", "KeyPass#2026!"); err == nil {
+		t.Fatal("expected already revoked error")
+	}
+	if _, _, err := RevokeSubkey(parsedAsc[0], subFpr, "unused", "no secret", ""); err == nil {
+		t.Fatal("expected cannot revoke without private key error")
+	}
+
+	// SelectSigningKey with explicit valid subkey and non-signing subkey.
+	if _, _, _, err := SelectSigningKey([]StoredKeyRecord{*rotEnc}, rotEnc.Fingerprint, subFpr, "KeyPass#2026!", time.Now().UTC()); err != nil {
+		t.Fatalf("SelectSigningKey explicit signing subkey failed: %v", err)
+	}
+	encSubFpr := sumEnc.Subkeys[0].Fingerprint
+	if _, _, _, err := SelectSigningKey([]StoredKeyRecord{*rotEnc}, rotEnc.Fingerprint, encSubFpr, "KeyPass#2026!", time.Now().UTC()); err == nil {
+		t.Fatal("expected error when selecting non-signing subkey")
+	}
+}
+
+func TestLargeStreamingTailByteTamperNoLeakedFiles(t *testing.T) {
+	sizeMB := 50
+	if testing.Short() {
+		sizeMB = 8
+	}
+	totalBytes := int64(sizeMB) << 20
+
+	rec, _, err := GenerateKey(GenerateOptions{Name: "Tail Tamper", Email: "tail@example.com", Preset: PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent, err := DecodeRecord(*rec, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	srcFile := filepath.Join(tmp, "big.bin")
+	chunk := bytes.Repeat([]byte("TAIL-TAMPER-CHECK-0123456789ABCD"), 32*1024)
+	f, err := os.Create(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written int64
+	for written < totalBytes {
+		toWrite := chunk
+		if rem := totalBytes - written; rem < int64(len(toWrite)) {
+			toWrite = toWrite[:rem]
+		}
+		nw, err := f.Write(toWrite)
+		if err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		written += int64(nw)
+	}
+	_ = f.Close()
+
+	// Helper: flip the VERY LAST byte of a file in place.
+	flipLastByte := func(path string) {
+		t.Helper()
+		fp, err := os.OpenFile(path, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = fp.Close() }()
+		st, err := fp.Stat()
+		if err != nil || st.Size() == 0 {
+			t.Fatalf("bad encrypted file: err=%v", err)
+		}
+		var b [1]byte
+		if _, err := fp.ReadAt(b[:], st.Size()-1); err != nil {
+			t.Fatal(err)
+		}
+		b[0] ^= 0xFF
+		if _, err := fp.WriteAt(b[:], st.Size()-1); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. File encrypt -> flip VERY LAST byte -> decrypt MUST fail and leave ZERO output or staging files!
+	encFile := filepath.Join(tmp, "big.bin.gpg")
+	if _, err := EncryptFile(context.Background(), srcFile, encFile, EncryptOptions{
+		Recipients: []*openpgp.Entity{ent},
+		Signer:     ent,
+		Compress:   false,
+	}); err != nil {
+		t.Fatalf("EncryptFile(%dMB): %v", sizeMB, err)
+	}
+	flipLastByte(encFile)
+
+	outFileDir := filepath.Join(tmp, "file-out")
+	_ = os.MkdirAll(outFileDir, 0o700)
+	targetFile := filepath.Join(outFileDir, "recovered.bin")
+	if _, err := DecryptFileSafe(context.Background(), encFile, targetFile, DecryptOptions{KeyRing: openpgp.EntityList{ent}}); err == nil {
+		t.Fatalf("expected tail-byte tampered %dMB file decrypt to fail", sizeMB)
+	}
+	entries, err := os.ReadDir(outFileDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected ZERO leftover output or staging files in %s, found %v", outFileDir, entries)
+	}
+
+	// 2. Directory encrypt -> flip VERY LAST byte -> decrypt MUST fail and leave ZERO target dir or staging files!
+	srcDir := filepath.Join(tmp, "src-dir")
+	_ = os.MkdirAll(srcDir, 0o700)
+	if err := os.Rename(srcFile, filepath.Join(srcDir, "big.bin")); err != nil {
+		t.Fatal(err)
+	}
+	encDir := filepath.Join(tmp, "big-dir.tar.gz.gpg")
+	if _, err := EncryptDirectory(context.Background(), srcDir, encDir, EncryptOptions{
+		Recipients: []*openpgp.Entity{ent},
+		Signer:     ent,
+	}); err != nil {
+		t.Fatalf("EncryptDirectory(%dMB): %v", sizeMB, err)
+	}
+	flipLastByte(encDir)
+
+	outDirParent := filepath.Join(tmp, "dir-out")
+	_ = os.MkdirAll(outDirParent, 0o700)
+	targetDir := filepath.Join(outDirParent, "extracted")
+	if _, err := DecryptDirectorySafe(context.Background(), encDir, targetDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}}, true); err == nil {
+		t.Fatalf("expected tail-byte tampered %dMB directory decrypt to fail", sizeMB)
+	}
+	dirEntries, err := os.ReadDir(outDirParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirEntries) != 0 {
+		t.Fatalf("expected ZERO leftover target or staging files in %s, found %v", outDirParent, dirEntries)
+	}
+}
+
+func TestKeyHelpersAndCancellationEdgeCases(t *testing.T) {
+	// inferPreset & AlgoName & nil FingerprintHex/KeyIDHex.
+	if inferPreset(nil) != PresetEd25519 {
+		t.Error("expected Ed25519 default for nil public key")
+	}
+	for _, tc := range []struct {
+		algo packet.PublicKeyAlgorithm
+		want string
+	}{
+		{packet.PubKeyAlgoRSA, "rsa"},
+		{packet.PubKeyAlgoEdDSA, "ed25519"},
+		{packet.PubKeyAlgoECDH, "cv25519"},
+		{packet.PubKeyAlgoECDSA, "ecdsa"},
+		{packet.PubKeyAlgoDSA, "dsa"},
+		{packet.PublicKeyAlgorithm(250), "algo-250"},
+	} {
+		if got := AlgoName(tc.algo); got != tc.want {
+			t.Errorf("AlgoName(%v) = %q, want %q", tc.algo, got, tc.want)
+		}
+	}
+	if FingerprintHex(nil) != "" || KeyIDHex(nil) != "" {
+		t.Error("expected empty strings for nil public key")
+	}
+
+	// SanitizeUIDDisplay OSC with ST (ESC \) and unknown escape sequence.
+	s := SanitizeUIDDisplay("A\x1b]0;title\x1b\\B\x1bXC\u200bD")
+	if s != "ABCD" {
+		t.Errorf("SanitizeUIDDisplay = %q, want %q", s, "ABCD")
+	}
+
+	// GenerateRevocationCertificate errors on nil & encrypted keys.
+	if _, err := GenerateRevocationCertificate(nil, packet.NoReason, "", time.Now()); err == nil {
+		t.Error("expected nil entity error")
+	}
+	rec, _, err := GenerateKey(GenerateOptions{Name: "LockTest", Email: "lock@example.com", Preset: PresetRSA3072, Passphrase: "pw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedEnt, err := DecodeRecordPublic(*rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inferPreset(lockedEnt.PrimaryKey) != PresetRSA3072 {
+		t.Errorf("expected inferPreset=rsa3072, got %s", inferPreset(lockedEnt.PrimaryKey))
+	}
+	if _, err := GenerateRevocationCertificate(lockedEnt, packet.NoReason, "", time.Now()); err == nil {
+		t.Error("expected encrypted key error")
+	}
+	// Rotate with empty preset infers RSA3072.
+	if _, _, err := RotateSigningSubkey(*rec, "", 0, "pw"); err != nil {
+		t.Fatalf("RotateSigningSubkey infer rsa3072 failed: %v", err)
+	}
+	// SignDetached & SignCleartext with nil / locked key.
+	if _, err := SignDetached(strings.NewReader("x"), nil, true); err == nil {
+		t.Error("expected nil key error")
+	}
+	if _, err := SignDetached(strings.NewReader("x"), lockedEnt.PrivateKey, true); err == nil {
+		t.Error("expected locked key error")
+	}
+	if _, err := SignCleartext([]byte("x"), nil); err == nil {
+		t.Error("expected nil key error")
+	}
+	if _, err := SignCleartext([]byte("x"), lockedEnt.PrivateKey); err == nil {
+		t.Error("expected locked key error")
+	}
+	// SummarizeEntity expiring_soon branch.
+	soonRec, _, err := GenerateKey(GenerateOptions{
+		Name:            "Soon",
+		Email:           "soon@example.com",
+		Preset:          PresetEd25519,
+		PrimaryLifetime: 2 * 24 * time.Hour,
+		SigningLifetime: 2 * 24 * time.Hour,
+		EncryptLifetime: 2 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	soonEnt, _ := DecodeRecord(*soonRec, "")
+	soonSum := SummarizeEntity(soonEnt, *soonRec, time.Now().UTC(), 30)
+	if !soonSum.ExpiringSoon || soonSum.Status != "active" {
+		t.Errorf("expected ExpiringSoon=true and active status, got %+v", soonSum)
+	}
+	// Cancelled context during EncryptFile.
+	tmp := t.TempDir()
+	inPath := filepath.Join(tmp, "in.txt")
+	_ = os.WriteFile(inPath, []byte("hello"), 0o600)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := EncryptFile(ctx, inPath, filepath.Join(tmp, "out.gpg"), EncryptOptions{Recipients: []*openpgp.Entity{soonEnt}}); err == nil {
+		t.Error("expected canceled context error in EncryptFile")
+	}
+	// findSubkeyIndex error paths.
+	if _, err := findSubkeyIndex(soonEnt, ""); err == nil {
+		t.Error("expected error for empty subkey query")
+	}
+	if _, err := findSubkeyIndex(soonEnt, "0000000000000000"); err == nil {
+		t.Error("expected error for missing subkey")
+	}
+}

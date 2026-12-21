@@ -159,6 +159,7 @@ func ExtractTarGzSafe(ctx context.Context, src io.Reader, targetDir string, limi
 	if limits.FileMode == 0 {
 		limits.FileMode = 0o600
 	}
+	targetDir = filepath.Clean(targetDir)
 	if info, lErr := os.Lstat(targetDir); lErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to extract into symlink directory %q", targetDir)

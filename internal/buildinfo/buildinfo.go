@@ -73,21 +73,27 @@ func CheckLatestRelease(ctx context.Context, currentVersion, repo string) (*Rele
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			if req.URL.Scheme != "https" {
-				return errors.New("blocked non-HTTPS redirect")
-			}
-			host := strings.ToLower(req.URL.Hostname())
-			if host != "api.github.com" && host != "github.com" {
-				return fmt.Errorf("blocked redirect to unexpected host %q", host)
-			}
-			return nil
-		},
+		CheckRedirect: releaseRedirectPolicy,
 	}
 	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+	return checkLatestReleaseWithClient(ctx, client, url, currentVersion)
+}
+
+func releaseRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 3 {
+		return errors.New("too many redirects")
+	}
+	if req.URL.Scheme != "https" {
+		return errors.New("blocked non-HTTPS redirect")
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if host != "api.github.com" && host != "github.com" {
+		return fmt.Errorf("blocked redirect to unexpected host %q", host)
+	}
+	return nil
+}
+
+func checkLatestReleaseWithClient(ctx context.Context, client *http.Client, url, currentVersion string) (*ReleaseInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err

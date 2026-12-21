@@ -9,8 +9,11 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/web-casa/mygo-gpg/internal/crypto"
@@ -530,6 +533,454 @@ func TestDefaultRegistryTrustTiers(t *testing.T) {
 			if c.TrustTier != TrustTierOSConvenience {
 				t.Errorf("%s must be TrustTierOSConvenience, got %s", c.Kind, c.TrustTier)
 			}
+		}
+	}
+}
+
+// scriptHIDDevice replays a scripted sequence of raw CTAPHID frames and records writes.
+type scriptHIDDevice struct {
+	reads   [][]byte
+	readErr error
+	readIdx int
+	writes  [][]byte
+	closed  bool
+}
+
+func (s *scriptHIDDevice) WritePacket(_ context.Context, pkt []byte) error {
+	cp := make([]byte, len(pkt))
+	copy(cp, pkt)
+	s.writes = append(s.writes, cp)
+	return nil
+}
+
+func (s *scriptHIDDevice) ReadPacket(_ context.Context) ([]byte, error) {
+	if s.readIdx < len(s.reads) {
+		p := s.reads[s.readIdx]
+		s.readIdx++
+		return p, nil
+	}
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	return nil, io.EOF
+}
+
+func (s *scriptHIDDevice) Close() error {
+	s.closed = true
+	return nil
+}
+
+func makeHIDFrame(cid uint32, cmd byte, payload []byte) []byte {
+	pkt := make([]byte, ctaphidPacketSize)
+	binary.BigEndian.PutUint32(pkt[0:4], cid)
+	pkt[4] = cmd
+	binary.BigEndian.PutUint16(pkt[5:7], uint16(len(payload)))
+	copy(pkt[7:], payload)
+	return pkt
+}
+
+func makeHIDCont(cid uint32, seq byte, payload []byte) []byte {
+	pkt := make([]byte, ctaphidPacketSize)
+	binary.BigEndian.PutUint32(pkt[0:4], cid)
+	pkt[4] = seq
+	copy(pkt[5:], payload)
+	return pkt
+}
+
+func TestCTAP2ErrorStatusMatrixAndPINRetryFlow(t *testing.T) {
+	// 1. Complete status code mapping matrix.
+	cases := []struct {
+		status byte
+		wantIs error
+		substr string
+	}{
+		{ctap2StatusOperationDenied, ErrUserCanceled, ""},
+		{ctap2StatusKeepaliveCancel, ErrUserCanceled, ""},
+		{ctap2StatusActionTimeout, ErrUserCanceled, ""},
+		{ctap2StatusPINInvalid, errCTAP2PINInvalid, "incorrect"},
+		{ctap2StatusPINBlocked, nil, "blocked"},
+		{ctap2StatusPINAuthInvalid, nil, "auth parameter"},
+		{ctap2StatusPINAuthBlocked, nil, "temporarily blocked"},
+		{ctap2StatusPINNotSet, nil, "not set"},
+		{ctap2StatusPINRequired, nil, "requires a PIN"},
+		{ctap2StatusNoCredentials, nil, "not recognized"},
+		{ctap2StatusUPRequired, nil, "presence touch"},
+		{ctap2StatusUVBlocked, nil, "locked/blocked"},
+		{0x7F, nil, "0x7f"},
+	}
+	for _, tc := range cases {
+		err := mapCTAP2Status(tc.status)
+		if err == nil {
+			t.Fatalf("status 0x%02x returned nil error", tc.status)
+		}
+		if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+			t.Fatalf("status 0x%02x: got %v, want errors.Is(%v)", tc.status, err, tc.wantIs)
+		}
+		if tc.substr != "" && !strings.Contains(err.Error(), tc.substr) {
+			t.Fatalf("status 0x%02x: %q missing substring %q", tc.status, err.Error(), tc.substr)
+		}
+	}
+
+	// 2. PIN_INVALID interactive retry flow: wrong PIN on attempt 1 -> right PIN on attempt 2 -> succeeds!
+	dev := newFakeCTAP2Device(t, 2)
+	dev.pinOnly = true
+	dev.expectedPIN = "246810"
+	attempts := 0
+	prov := NewFIDO2Provider(fakeOpener{dev: dev}).WithPINProvider(func(context.Context) (string, error) {
+		attempts++
+		if attempts == 1 {
+			return "000000", nil
+		}
+		return "246810", nil
+	})
+	rootKey, _ := crypto.RandomBytes(32)
+	slot, err := prov.Enroll(context.Background(), "v-retry", 1, "YubiKey Retry", rootKey)
+	if err != nil {
+		t.Fatalf("expected PIN retry to succeed, got %v", err)
+	}
+	// MakeCredential tries wrong PIN (1) -> corrected PIN (2), then GetAssertion fetches PIN (3).
+	if attempts != 3 {
+		t.Fatalf("expected 3 PIN calls on Enroll (1 wrong + 1 retry + 1 assertion), got %d", attempts)
+	}
+	got, err := prov.Unlock(context.Background(), "v-retry", 1, *slot, "Unlock")
+	if err != nil || !bytes.Equal(got, rootKey) {
+		t.Fatalf("Unlock after retry failed: err=%v", err)
+	}
+
+	// 3. Static wrong PIN MUST stop immediately on attempt 2 (same PIN guard) and NOT loop!
+	staticAttempts := 0
+	provBad := NewFIDO2Provider(fakeOpener{dev: dev}).WithPINProvider(func(context.Context) (string, error) {
+		staticAttempts++
+		return "999999", nil
+	})
+	if _, err := provBad.Enroll(context.Background(), "v-badpin", 1, "Bad PIN", rootKey); !errors.Is(err, errCTAP2PINInvalid) {
+		t.Fatalf("expected errCTAP2PINInvalid, got %v", err)
+	}
+	if staticAttempts != 2 {
+		t.Fatalf("expected same-PIN guard to stop after 2 attempts, got %d", staticAttempts)
+	}
+}
+
+func TestCTAP2MissingHMACSecretAndAllZeroOrShortSecretRejection(t *testing.T) {
+	// 1. Authenticator missing hmac-secret extension MUST be rejected.
+	dev := newFakeCTAP2Device(t, 2)
+	noHMACInfo, _ := cborEncode(map[any]any{
+		int64(1): []any{"FIDO_2_0"},
+		int64(2): []any{"credProtect"},
+		int64(4): map[any]any{"uv": true},
+		int64(6): []any{int64(2)},
+	})
+	// Serve INIT + GetInfo(without hmac-secret) using scriptHIDDevice wrapped via fakeGetInfoOpener.
+	initResp := make([]byte, 17)
+	binary.BigEndian.PutUint32(initResp[8:12], 0x11223344)
+	script := &noHMACDevice{infoPayload: append([]byte{ctap2StatusOK}, noHMACInfo...)}
+	prov := NewFIDO2Provider(noHMACOpener{dev: script})
+	rootKey, _ := crypto.RandomBytes(32)
+	if _, err := prov.Enroll(context.Background(), "v-nohmac", 1, "NoHMAC", rootKey); err == nil || !strings.Contains(err.Error(), "hmac-secret") {
+		t.Fatalf("expected missing hmac-secret error, got %v", err)
+	}
+	// Also test Unlock path with valid slot format against no-hmac-secret device.
+	fakeSlot := HardwareSlot{
+		SlotID:       "s1",
+		Kind:         SlotKindFIDO2HMACSecret,
+		TrustTier:    TrustTierHardware,
+		CredentialID: base64.RawURLEncoding.EncodeToString([]byte("cred")),
+		Salt:         base64.StdEncoding.EncodeToString(make([]byte, 32)),
+	}
+	if _, err := prov.Unlock(context.Background(), "v-nohmac", 1, fakeSlot, "Unlock"); err == nil || !strings.Contains(err.Error(), "hmac-secret") {
+		t.Fatalf("expected Unlock missing hmac-secret error, got %v", err)
+	}
+
+	// 2. All-zero decrypted hmac-secret MUST be rejected (Protocol 1 & Protocol 2)!
+	encKey, _ := crypto.RandomBytes(32)
+	block, _ := aes.NewCipher(encKey)
+	zeroPlain := make([]byte, 32)
+	for _, proto := range []int{1, 2} {
+		var iv, encOut []byte
+		ct := make([]byte, 32)
+		if proto == 2 {
+			iv, _ = crypto.RandomBytes(aes.BlockSize)
+			cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, zeroPlain)
+			encOut = append(iv, ct...)
+		} else {
+			iv = make([]byte, aes.BlockSize)
+			cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, zeroPlain)
+			encOut = ct
+		}
+		if _, err := decryptCTAP2Output(encKey, encOut, proto); err == nil || !strings.Contains(err.Error(), "all-zero") {
+			t.Fatalf("proto %d: expected all-zero hmac-secret rejection, got %v", proto, err)
+		}
+	}
+
+	// 3. Short hmac-secret ciphertext MUST be rejected (Protocol 1 & Protocol 2)!
+	if _, err := decryptCTAP2Output(encKey, make([]byte, 16), 1); err == nil {
+		t.Fatal("expected short proto 1 ciphertext rejection")
+	}
+	if _, err := decryptCTAP2Output(encKey, make([]byte, 32), 2); err == nil {
+		t.Fatal("expected short proto 2 ciphertext rejection")
+	}
+	// Short hmac-secret field inside authData MUST be rejected.
+	shortExt, _ := cborEncode(map[any]any{"hmac-secret": make([]byte, 16)})
+	ad := make([]byte, 0, 37+len(shortExt))
+	ad = append(ad, make([]byte, 32)...)
+	ad = append(ad, 0x85, 0, 0, 0, 1)
+	ad = append(ad, shortExt...)
+	if _, err := extractHMACSecretOutputFromAuthData(ad); err == nil {
+		t.Fatal("expected short hmac-secret authData rejection")
+	}
+
+	// 4. Abrupt disconnect (io.EOF) and ctx cancel timeout during Enroll/Unlock.
+	_ = dev
+	eofProv := NewFIDO2Provider(noHMACOpener{dev: &scriptHIDDevice{readErr: io.EOF}})
+	if _, err := eofProv.Enroll(context.Background(), "v-eof", 1, "EOF", rootKey); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF on abrupt disconnect, got %v", err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := eofProv.Enroll(cancelCtx, "v-cancel", 1, "Cancel", rootKey); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+type noHMACDevice struct {
+	infoPayload []byte
+	txQueue     [][]byte
+}
+
+func (d *noHMACDevice) WritePacket(_ context.Context, pkt []byte) error {
+	cmd := pkt[4]
+	if cmd == ctaphidCmdInit {
+		resp := make([]byte, 17)
+		copy(resp[0:8], pkt[7:15])
+		binary.BigEndian.PutUint32(resp[8:12], 0x11223344)
+		resp[12] = 2
+		d.txQueue = append(d.txQueue, makeHIDFrame(ctaphidBroadcast, ctaphidCmdInit, resp))
+		return nil
+	}
+	if cmd == ctaphidCmdCBOR {
+		d.txQueue = append(d.txQueue, makeHIDFrame(0x11223344, ctaphidCmdCBOR, d.infoPayload))
+	}
+	return nil
+}
+
+func (d *noHMACDevice) ReadPacket(_ context.Context) ([]byte, error) {
+	if len(d.txQueue) == 0 {
+		return nil, io.EOF
+	}
+	p := d.txQueue[0]
+	d.txQueue = d.txQueue[1:]
+	return p, nil
+}
+
+func (d *noHMACDevice) Close() error { return nil }
+
+type noHMACOpener struct{ dev HIDDevice }
+
+func (o noHMACOpener) Probe() (bool, string)                   { return true, "mock" }
+func (o noHMACOpener) Open(context.Context) (HIDDevice, error) { return o.dev, nil }
+
+func TestCTAPHIDFramingEdgeCases(t *testing.T) {
+	const cid = uint32(0x0A0B0C0D)
+
+	// 1. Multi-packet continuation frames with repeated KEEPALIVE (UP_NEEDED), mismatched CID, and truncated packet interspersed.
+	payload := bytes.Repeat([]byte{0x42, 0x99}, 70) // 140 bytes -> INIT (57) + CONT0 (59) + CONT1 (24)
+	dev := &scriptHIDDevice{
+		reads: [][]byte{
+			{0x01, 0x02},                                         // truncated first packet (<7 bytes) -> ignored
+			makeHIDFrame(0xDEADBEEF, ctaphidCmdCBOR, []byte{1}),  // mismatched CID -> ignored
+			makeHIDFrame(cid, ctaphidCmdKeepalive, []byte{0x02}), // KEEPALIVE UP_NEEDED -> ignored
+			makeHIDFrame(cid, ctaphidCmdKeepalive, []byte{0x02}), // repeated KEEPALIVE UP_NEEDED -> ignored
+			makeHIDFrame(cid, ctaphidCmdCBOR, payload),           // INIT with first 57 bytes
+			{0x01, 0x02, 0x03},                                   // truncated cont packet (<5 bytes) -> ignored
+			makeHIDFrame(0xDEADBEEF, 0x00, payload[57:116]),      // mismatched CID cont -> ignored
+			makeHIDFrame(cid, ctaphidCmdKeepalive, []byte{0x02}), // mid-transfer KEEPALIVE -> ignored
+			makeHIDCont(cid, 0, payload[57:116]),                 // CONT seq 0
+			makeHIDCont(cid, 1, payload[116:]),                   // CONT seq 1
+		},
+	}
+	got, err := ctaphidExchange(context.Background(), dev, cid, ctaphidCmdCBOR, []byte{ctap2CmdGetInfo})
+	if err != nil {
+		t.Fatalf("expected multi-packet exchange to succeed, got %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("reassembled payload mismatch: got len=%d want len=%d", len(got), len(payload))
+	}
+
+	// 2. Out-of-order SEQ in continuation packet MUST fail!
+	oooDev := &scriptHIDDevice{
+		reads: [][]byte{
+			makeHIDFrame(cid, ctaphidCmdCBOR, payload),
+			makeHIDCont(cid, 2, payload[57:116]), // wrong SEQ (want 0, got 2)
+		},
+	}
+	if _, err := ctaphidExchange(context.Background(), oooDev, cid, ctaphidCmdCBOR, []byte{ctap2CmdGetInfo}); err == nil || !strings.Contains(err.Error(), "out-of-order") {
+		t.Fatalf("expected out-of-order sequence error, got %v", err)
+	}
+
+	// 3. Oversized request payload (>7609) & oversized response length (>7609) MUST fail!
+	if _, err := ctaphidExchange(context.Background(), &scriptHIDDevice{}, cid, ctaphidCmdCBOR, make([]byte, 7610)); err == nil {
+		t.Fatal("expected oversized request payload rejection")
+	}
+	oversizeResp := make([]byte, ctaphidPacketSize)
+	binary.BigEndian.PutUint32(oversizeResp[0:4], cid)
+	oversizeResp[4] = ctaphidCmdCBOR
+	binary.BigEndian.PutUint16(oversizeResp[5:7], 7610)
+	if _, err := ctaphidExchange(context.Background(), &scriptHIDDevice{reads: [][]byte{oversizeResp}}, cid, ctaphidCmdCBOR, []byte{0x04}); err == nil || !strings.Contains(err.Error(), "exceeds max length") {
+		t.Fatalf("expected oversized response length rejection, got %v", err)
+	}
+
+	// 4. CTAPHID transport error frame (0xBF).
+	errFrame := makeHIDFrame(cid, ctaphidCmdError, []byte{0x04})
+	if _, err := ctaphidExchange(context.Background(), &scriptHIDDevice{reads: [][]byte{errFrame}}, cid, ctaphidCmdCBOR, []byte{0x04}); err == nil || !strings.Contains(err.Error(), "transport error") {
+		t.Fatalf("expected CTAPHID transport error, got %v", err)
+	}
+
+	// 5. Abrupt EOF mid-continuation frame.
+	eofContDev := &scriptHIDDevice{
+		reads:   [][]byte{makeHIDFrame(cid, ctaphidCmdCBOR, payload)},
+		readErr: io.EOF,
+	}
+	if _, err := ctaphidExchange(context.Background(), eofContDev, cid, ctaphidCmdCBOR, []byte{0x04}); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF mid-continuation, got %v", err)
+	}
+
+	// 6. Canceled context sends CTAPHID_CANCEL and returns ErrUserCanceled.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelDev := &scriptHIDDevice{}
+	if _, err := ctaphidExchange(cancelCtx, cancelDev, cid, ctaphidCmdCBOR, []byte{0x04}); !errors.Is(err, ErrUserCanceled) {
+		t.Fatalf("expected ErrUserCanceled on canceled ctx, got %v", err)
+	}
+	if len(cancelDev.writes) < 2 || cancelDev.writes[len(cancelDev.writes)-1][4] != ctaphidCmdCancel {
+		t.Fatal("expected CTAPHID_CANCEL packet to be sent on cancellation")
+	}
+
+	// 7. Invalid CTAPHID_INIT response (nonce mismatch & invalid CID 0 / broadcast).
+	badNonce := &scriptHIDDevice{reads: [][]byte{makeHIDFrame(ctaphidBroadcast, ctaphidCmdInit, make([]byte, 17))}}
+	if _, err := ctaphidInit(context.Background(), badNonce); err == nil {
+		t.Fatal("expected CTAPHID_INIT nonce mismatch error")
+	}
+}
+
+func TestCTAP2AdditionalProtocolAndCBORCoverage(t *testing.T) {
+	// Protocol 1 PIN-only full roundtrip.
+	dev1 := newFakeCTAP2Device(t, 1)
+	dev1.pinOnly = true
+	dev1.expectedPIN = "112233"
+	prov1 := NewFIDO2Provider(fakeOpener{dev: dev1}).WithPINProvider(func(context.Context) (string, error) {
+		return "112233", nil
+	})
+	rootKey, _ := crypto.RandomBytes(32)
+	slot1, err := prov1.Enroll(context.Background(), "v-p1", 1, "P1 PIN", rootKey)
+	if err != nil {
+		t.Fatalf("proto 1 PIN-only Enroll: %v", err)
+	}
+	if got, err := prov1.Unlock(context.Background(), "v-p1", 1, *slot1, "Unlock"); err != nil || !bytes.Equal(got, rootKey) {
+		t.Fatalf("proto 1 PIN-only Unlock failed: %v", err)
+	}
+
+	// Empty PIN and provider error stop immediately.
+	if _, err := ctap2ObtainPinToken(context.Background(), dev1, 1, 2, func(context.Context) (string, error) {
+		return "", nil
+	}); err == nil {
+		t.Fatal("expected empty PIN error")
+	}
+	provErr := errors.New("prompt canceled")
+	if _, err := ctap2ObtainPinToken(context.Background(), dev1, 1, 2, func(context.Context) (string, error) {
+		return "", provErr
+	}); !errors.Is(err, provErr) {
+		t.Fatalf("expected provider error %v, got %v", provErr, err)
+	}
+
+	// decryptCTAP2PinToken invalid lengths for Proto 1 & 2.
+	encKey, _ := crypto.RandomBytes(32)
+	if _, err := decryptCTAP2PinToken(encKey, make([]byte, 15), 1); err == nil {
+		t.Fatal("expected proto 1 invalid pinToken length error")
+	}
+	if _, err := decryptCTAP2PinToken(encKey, make([]byte, 16), 2); err == nil {
+		t.Fatal("expected proto 2 invalid pinToken length error")
+	}
+
+	// extractCredentialIDFromAuthData edge cases.
+	if _, err := extractCredentialIDFromAuthData(make([]byte, 10)); err == nil {
+		t.Fatal("expected short authData error")
+	}
+	noAT := make([]byte, 60)
+	if _, err := extractCredentialIDFromAuthData(noAT); err == nil {
+		t.Fatal("expected missing AT flag error")
+	}
+	badLen := make([]byte, 60)
+	badLen[32] = 0x40
+	badLen[53] = 0x00
+	badLen[54] = 0xFF
+	if _, err := extractCredentialIDFromAuthData(badLen); err == nil {
+		t.Fatal("expected invalid credID len error")
+	}
+
+	// extractHMACSecretOutputFromAuthData with AT flag set (0x40 | 0x05 | 0x80 = 0xC5).
+	pubCBOR, _ := cborEncode(ecdhPublicKeyToCOSE(dev1.authKey.PublicKey()))
+	extCBOR, _ := cborEncode(map[any]any{"hmac-secret": bytes.Repeat([]byte{0xAA}, 32)})
+	ad := make([]byte, 0, 55+4+len(pubCBOR)+len(extCBOR))
+	ad = append(ad, make([]byte, 32)...)
+	ad = append(ad, 0xC5, 0, 0, 0, 1)
+	ad = append(ad, make([]byte, 16)...)
+	ad = append(ad, 0, 4, 'c', 'r', 'e', 'd')
+	ad = append(ad, pubCBOR...)
+	ad = append(ad, extCBOR...)
+	if out, err := extractHMACSecretOutputFromAuthData(ad); err != nil || len(out) != 32 {
+		t.Fatalf("expected AT+ED assertion parsing to succeed, got len=%d err=%v", len(out), err)
+	}
+
+	// coseToECDHPublicKey invalid coordinates.
+	if _, err := coseToECDHPublicKey(map[any]any{}); err == nil {
+		t.Fatal("expected invalid COSE key error")
+	}
+
+	// CBOR coverage: uint64, int, 1/2/4/8-byte sizes, null/simple, depth overflow, oversized array/map, unsupported type.
+	cborObj := map[any]any{
+		int64(1):     int(42),
+		int64(2):     uint64(1 << 40),
+		int64(3):     uint64(0x123456),
+		int64(4):     uint64(0x1234),
+		int64(5):     uint64(0xAB),
+		int64(6):     int64(-100000),
+		"bool_true":  true,
+		"bool_false": false,
+	}
+	raw, err := cborEncode(cborObj)
+	if err != nil {
+		t.Fatalf("cborEncode extended types: %v", err)
+	}
+	if _, err := cborDecode(raw); err != nil {
+		t.Fatalf("cborDecode extended types: %v", err)
+	}
+	if _, err := cborEncode(struct{}{}); err == nil {
+		t.Fatal("expected unsupported CBOR encode type error")
+	}
+	if _, err := cborDecode([]byte{0xF6}); err != nil { // null
+		t.Fatalf("expected CBOR null decode ok, got %v", err)
+	}
+	if _, err := cborDecode([]byte{0xFE}); err == nil { // unsupported simple
+		t.Fatal("expected unsupported simple value error")
+	}
+	if _, err := cborDecode([]byte{0x9A, 0x00, 0x00, 0x20, 0x00}); err == nil { // array len 8192
+		t.Fatal("expected oversized CBOR array error")
+	}
+	if _, err := cborDecode([]byte{0xBA, 0x00, 0x00, 0x20, 0x00}); err == nil { // map len 8192
+		t.Fatal("expected oversized CBOR map error")
+	}
+	if _, err := cborDecode([]byte{0xC0, 0x01}); err == nil { // unsupported major type 6 (tag)
+		t.Fatal("expected unsupported major type error")
+	}
+	// Deeply nested arrays (>32).
+	deep := append(bytes.Repeat([]byte{0x81}, 35), 0x00)
+	if _, err := cborDecode(deep); err == nil {
+		t.Fatal("expected CBOR nesting depth error")
+	}
+	// Truncated 1/2/4/8-byte integer args.
+	for _, trunc := range [][]byte{{0x18}, {0x19, 0x01}, {0x1A, 0x01, 0x02}, {0x1B, 0x01, 0x02, 0x03}} {
+		if _, err := cborDecode(trunc); err == nil {
+			t.Fatalf("expected truncated CBOR arg error for %x", trunc)
 		}
 	}
 }

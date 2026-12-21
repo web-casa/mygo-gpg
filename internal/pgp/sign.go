@@ -12,6 +12,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
+	pgperrors "github.com/ProtonMail/go-crypto/openpgp/errors"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
 )
@@ -264,17 +265,17 @@ func classifySigVerify(sig *packet.Signature, signer *openpgp.Entity, err error,
 	if err != nil {
 		msg := err.Error()
 		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "unknown issuer") {
+		if errors.Is(err, pgperrors.ErrUnknownIssuer) || strings.Contains(lower, "unknown entity") || strings.Contains(lower, "unknown issuer") {
 			res.Status = "NOKEY"
 			res.Error = msg
 			return res
 		}
-		if strings.Contains(lower, "revoked") {
+		if errors.Is(err, pgperrors.ErrKeyRevoked) || strings.Contains(lower, "revoked") {
 			res.Status = "REVOKED"
 			res.Error = msg
 			return res
 		}
-		if strings.Contains(lower, "expired") {
+		if errors.Is(err, pgperrors.ErrSignatureExpired) || errors.Is(err, pgperrors.ErrKeyExpired) || strings.Contains(lower, "expired") {
 			res.Status = "EXPIRED"
 			res.Error = msg
 			return res

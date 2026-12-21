@@ -41,15 +41,24 @@ const (
 	ctap2StatusOK                = byte(0x00)
 	ctap2StatusOperationDenied   = byte(0x27)
 	ctap2StatusKeepaliveCancel   = byte(0x2D)
+	ctap2StatusNoCredentials     = byte(0x2E)
+	ctap2StatusPINInvalid        = byte(0x31)
+	ctap2StatusPINBlocked        = byte(0x32)
+	ctap2StatusPINAuthInvalid    = byte(0x33)
+	ctap2StatusPINAuthBlocked    = byte(0x34)
+	ctap2StatusPINNotSet         = byte(0x35)
+	ctap2StatusPINRequired       = byte(0x36)
 	ctap2StatusActionTimeout     = byte(0x3A)
 	ctap2StatusUPRequired        = byte(0x3B)
 	ctap2StatusUVBlocked         = byte(0x3C)
-	ctap2StatusNoCredentials     = byte(0x2E)
-	ctap2StatusPINRequired       = byte(0x36)
+
+	maxCTAP2PINAttempts = 3
 
 	fido2RPID   = "mygo-gpg.local"
 	fido2RPName = "mygo-gpg"
 )
+
+var errCTAP2PINInvalid = errors.New("FIDO2 ClientPIN is incorrect")
 
 // HIDDevice represents an open raw 64-byte CTAPHID transport (real /dev/hidraw or test simulator).
 type HIDDevice interface {
@@ -400,6 +409,16 @@ func mapCTAP2Status(status byte) error {
 	switch status {
 	case ctap2StatusOperationDenied, ctap2StatusKeepaliveCancel, ctap2StatusActionTimeout:
 		return ErrUserCanceled
+	case ctap2StatusPINInvalid:
+		return errCTAP2PINInvalid
+	case ctap2StatusPINBlocked:
+		return errors.New("FIDO2 ClientPIN is blocked (too many failed attempts; reset required)")
+	case ctap2StatusPINAuthInvalid:
+		return errors.New("FIDO2 PIN/UV auth parameter is invalid")
+	case ctap2StatusPINAuthBlocked:
+		return errors.New("FIDO2 ClientPIN authentication is temporarily blocked (remove and reinsert security key)")
+	case ctap2StatusPINNotSet:
+		return errors.New("FIDO2 ClientPIN is not set on this security key")
 	case ctap2StatusPINRequired:
 		return errors.New("FIDO2 authenticator requires a PIN or built-in user verification")
 	case ctap2StatusNoCredentials:
@@ -467,14 +486,35 @@ func ctap2ObtainPinToken(ctx context.Context, dev HIDDevice, cid uint32, pinProt
 	if pinProvider == nil {
 		return nil, errors.New("FIDO2 security key requires a ClientPIN (no built-in biometric UV and no PIN provider configured)")
 	}
-	pin, err := pinProvider(ctx)
-	if err != nil {
-		return nil, err
+	var lastPIN string
+	for attempt := range maxCTAP2PINAttempts {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ErrUserCanceled
+		}
+		pin, err := pinProvider(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if pin == "" {
+			return nil, errors.New("FIDO2 ClientPIN cannot be empty")
+		}
+		// Prevent silent lockout loops when a non-interactive provider keeps returning the same wrong PIN.
+		if attempt > 0 && pin == lastPIN {
+			return nil, fmt.Errorf("CTAP2 getPinToken failed: %w", errCTAP2PINInvalid)
+		}
+		lastPIN = pin
+		token, err := attemptCTAP2PinToken(ctx, dev, cid, pinProto, pin)
+		if err == nil {
+			return token, nil
+		}
+		if !errors.Is(err, errCTAP2PINInvalid) || attempt == maxCTAP2PINAttempts-1 {
+			return nil, err
+		}
 	}
-	if pin == "" {
-		return nil, errors.New("FIDO2 ClientPIN cannot be empty")
-	}
+	return nil, fmt.Errorf("CTAP2 getPinToken failed: %w", errCTAP2PINInvalid)
+}
 
+func attemptCTAP2PinToken(ctx context.Context, dev HIDDevice, cid uint32, pinProto int, pin string) ([]byte, error) {
 	peerPub, err := ctap2GetKeyAgreement(ctx, dev, cid, pinProto)
 	if err != nil {
 		return nil, err
@@ -885,7 +925,20 @@ func decryptCTAP2Output(encKey, encOutput []byte, pinProto int) ([]byte, error) 
 	}
 	plain := make([]byte, len(ct))
 	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, ct)
-	return plain[:32], nil
+	secret := plain[:32]
+	if isAllZero(secret) {
+		crypto.ZeroBytes(plain)
+		return nil, errors.New("authenticator returned invalid all-zero hmac-secret output")
+	}
+	return secret, nil
+}
+
+func isAllZero(b []byte) bool {
+	var acc byte
+	for _, v := range b {
+		acc |= v
+	}
+	return acc == 0
 }
 
 func coseToECDHPublicKey(cose map[any]any) (*ecdh.PublicKey, error) {

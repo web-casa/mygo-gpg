@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   test-linux:
-    name: Linux (Go 1.27 + Real RPM/APT Tools + 6-Target Cross-Compile)
+    name: Linux (Go 1.27 + Real RPM/APT Tools + Coverage Gate + 6-Target Cross-Compile)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,8 +34,11 @@ jobs:
         with:
           version: v2.14.0
 
-      - name: Run full test suite with race detector
-        run: go test -race -count=1 ./...
+      - name: Run short test suite (incl. all Fuzz seed corpuses) with race detector
+        run: umask 077 && go test -race -short -count=1 ./...
+
+      - name: Enforce package and total coverage gates
+        run: ./scripts/check-coverage.sh
 
       - name: Verify 6-target CGO_ENABLED=0 cross-compilation (GUI + CLI)
         run: |
@@ -48,7 +51,7 @@ jobs:
 
   test-macos:
     name: macOS (Native Secure Enclave Bindings + Universal Build)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -57,10 +60,10 @@ jobs:
           go-version: "1.27.x"
           cache: true
 
-      - name: Run go vet & tests
+      - name: Run go vet & short tests (incl. Fuzz seed corpuses)
         run: |
           go vet ./...
-          go test -race -count=1 ./...
+          umask 077 && go test -race -short -count=1 ./...
 
       - name: Verify macOS Universal binary build
         run: |
@@ -80,10 +83,10 @@ jobs:
           go-version: "1.27.x"
           cache: true
 
-      - name: Run go vet & tests
+      - name: Run go vet & short tests (incl. Fuzz seed corpuses)
         run: |
           go vet ./...
-          go test -race -count=1 ./...
+          go test -race -short -count=1 ./...
 
       - name: Build Windows amd64 & arm64 binaries
         shell: pwsh

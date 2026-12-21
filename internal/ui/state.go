@@ -706,7 +706,9 @@ func (a *App) isOpCurrent(gen uint64) bool {
 
 // scrubSensitiveUIState clears all in-memory UI plaintexts, passphrases, open modals, and owned clipboard.
 func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
+	a.clip.Cancel()
 	a.clip.ClearNowIfOwned()
+	a.clip.SyncRemaining()
 
 	a.busy.Set(false)
 	a.busyLabel.Set("")
@@ -790,7 +792,7 @@ func (a *App) LockNow() {
 func (a *App) LockNowSafe() {
 	a.invalidateInFlightOps()
 	a.svc.Lock()
-	a.clip.ClearNowIfOwned()
+	a.clip.ClearNowIfOwnedAsync()
 	a.postUI(func() {
 		a.scrubSensitiveUIState(false)
 		a.RefreshAll()

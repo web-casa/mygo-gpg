@@ -47,11 +47,12 @@ type SecureClipboard struct {
 	schedule  TimerScheduler
 	onCleared func()
 
-	armed     bool
-	savedHash [32]byte
-	gen       uint64
-	cancel    func()
-	remaining *mui.Signal[int]
+	armed        bool
+	savedHash    [32]byte
+	gen          uint64
+	cancel       func()
+	remainingVal int
+	remaining    *mui.Signal[int]
 }
 
 // NewSecureClipboard constructs a SecureClipboard backed by backend (defaults to MyGoClipboard).
@@ -99,10 +100,16 @@ func (sc *SecureClipboard) CopySensitive(text string, ttlSeconds int) error {
 	sc.mu.Unlock()
 
 	if ttlSeconds <= 0 {
+		sc.mu.Lock()
+		sc.remainingVal = 0
+		sc.mu.Unlock()
 		sc.remaining.Set(0)
 		return nil
 	}
 
+	sc.mu.Lock()
+	sc.remainingVal = ttlSeconds
+	sc.mu.Unlock()
 	sc.remaining.Set(ttlSeconds)
 	if sched != nil {
 		sc.scheduleTick(gen, ttlSeconds)
@@ -128,6 +135,7 @@ func (sc *SecureClipboard) scheduleTick(gen uint64, secsLeft int) {
 		sc.cancel = nil
 		next := secsLeft - 1
 		if next > 0 {
+			sc.remainingVal = next
 			sc.mu.Unlock()
 			sc.remaining.Set(next)
 			sc.scheduleTick(gen, next)
@@ -135,7 +143,8 @@ func (sc *SecureClipboard) scheduleTick(gen uint64, secsLeft int) {
 		}
 		// Expired: verify current clipboard still matches savedHash before clearing!
 		expected := sc.savedHash
-		sc.disarmLocked()
+		sc.disarmLocked(true)
+		sc.remainingVal = 0
 		cb := sc.onCleared
 		sc.mu.Unlock()
 
@@ -155,33 +164,61 @@ func (sc *SecureClipboard) scheduleTick(gen uint64, secsLeft int) {
 }
 
 // ClearNowIfOwned immediately clears the system clipboard ONLY if its current content matches
-// the last sensitive text we copied (called on Vault Lock, Clear button, and App Quit).
+// the last sensitive text we copied (called on Vault Lock, Clear button, and App Quit on the UI thread).
 func (sc *SecureClipboard) ClearNowIfOwned() bool {
+	return sc.clearNowIfOwned(true)
+}
+
+// ClearNowIfOwnedAsync immediately clears the system clipboard if its current content matches
+// the last sensitive text we copied, without mutating reactive UI signals. Safe to call from
+// any thread (e.g. OS power/tray/quit callbacks). Call SyncRemaining on the UI thread afterwards.
+func (sc *SecureClipboard) ClearNowIfOwnedAsync() bool {
+	return sc.clearNowIfOwned(false)
+}
+
+// SyncRemaining pushes the latest internal countdown value into the reactive Remaining signal.
+// Must be called on the UI thread.
+func (sc *SecureClipboard) SyncRemaining() {
+	sc.mu.Lock()
+	val := sc.remainingVal
+	sc.mu.Unlock()
+	sc.remaining.Set(val)
+}
+
+func (sc *SecureClipboard) clearNowIfOwned(onUIThread bool) bool {
 	sc.mu.Lock()
 	if !sc.armed {
 		sc.mu.Unlock()
 		return false
 	}
 	expected := sc.savedHash
-	sc.disarmLocked()
+	sc.disarmLocked(onUIThread)
+	sc.remainingVal = 0
 	sc.mu.Unlock()
 
-	sc.remaining.Set(0)
+	if onUIThread {
+		sc.remaining.Set(0)
+	}
 	return sc.clearIfHashMatches(expected)
 }
 
 // Cancel stops any running countdown timer without touching the clipboard (used on view teardown).
+// Must be called on the UI thread because the underlying timer cancel hook belongs to the UI loop.
 func (sc *SecureClipboard) Cancel() {
 	sc.mu.Lock()
 	if sc.cancel != nil {
-		sc.cancel()
+		cancel := sc.cancel
 		sc.cancel = nil
+		sc.mu.Unlock()
+		cancel()
+		return
 	}
 	sc.mu.Unlock()
 }
 
-func (sc *SecureClipboard) disarmLocked() {
-	if sc.cancel != nil {
+func (sc *SecureClipboard) disarmLocked(cancelTimer bool) {
+	sc.gen++
+	if cancelTimer && sc.cancel != nil {
 		sc.cancel()
 		sc.cancel = nil
 	}

@@ -626,18 +626,28 @@ func (s *Store) verifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
 		return fmt.Errorf("inspect vault high-water mark: %w", hwErr)
 	}
 	var hw highWaterMark
-	if err := json.Unmarshal(hwRaw, &hw); err != nil || hw.VaultID != s.vaultID {
-		return nil
+	if err := json.Unmarshal(hwRaw, &hw); err != nil {
+		return fmt.Errorf("vault high-water mark corrupted or tampered: %w", err)
+	}
+	if hw.VaultID != s.vaultID {
+		return fmt.Errorf("vault high-water mark vault_id mismatch: got %q want %q", hw.VaultID, s.vaultID)
+	}
+	if hw.KeyEpoch == 0 {
+		return errors.New("vault high-water mark contains invalid key_epoch 0")
 	}
 	expectedTag, err := computeHighWaterTag(rootKey, hw.VaultID, hw.KeyEpoch, hw.CommitSeq)
 	if err != nil {
-		return nil
+		return fmt.Errorf("compute high-water mark tag: %w", err)
 	}
 	gotBytes, err1 := base64.StdEncoding.DecodeString(hw.Tag)
 	expBytes, err2 := base64.StdEncoding.DecodeString(expectedTag)
 	if err1 != nil || err2 != nil || !hmac.Equal(gotBytes, expBytes) {
-		// Different epoch rootKey (or invalid tag): allow higher epochs to advance.
-		return nil
+		// Allow a stale lower-epoch high-water mark strictly when CURRENT has already advanced to a
+		// newer key_epoch (crash window between committing CURRENT and updating highwater.json).
+		if hw.KeyEpoch < snap.State.KeyEpoch {
+			return nil
+		}
+		return fmt.Errorf("vault high-water mark integrity verification failed (epoch=%d seq=%d)", hw.KeyEpoch, hw.CommitSeq)
 	}
 	if snap.State.KeyEpoch < hw.KeyEpoch || (snap.State.KeyEpoch == hw.KeyEpoch && snap.Pointer.CommitSeq < hw.CommitSeq) {
 		return fmt.Errorf("vault rollback detected: epoch=%d seq=%d is behind high-water mark epoch=%d seq=%d",
