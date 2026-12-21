@@ -67,8 +67,8 @@ func TestWriteFileAtomicPermissionsAndErrorCleanup(t *testing.T) {
 		}
 	}
 
-	// Error path: read-only parent directory (skipped when running as root).
-	if os.Geteuid() != 0 {
+	// Error path: read-only parent directory (POSIX directory mode bits do not apply on Windows; skipped when root).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		roDir := filepath.Join(dir, "ro")
 		if err := os.Mkdir(roDir, 0o500); err != nil {
 			t.Fatal(err)
