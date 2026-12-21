@@ -418,20 +418,18 @@ func TestRPMv6OpenPGPSignVerifyAndTamper(t *testing.T) {
 
 	payload := []byte("rpm-v6-compressed-payload-bytes")
 	payloadSum := sha256.Sum256(payload)
-	var algoBuf [4]byte
-	binary.BigEndian.PutUint32(algoBuf[:], rpmHashSHA256)
 
 	lead := make([]byte, rpmLeadSize)
 	copy(lead[:4], rpmLeadMagic[:])
 	lead[4] = 4 // RPM v6 lead major version
 
+	// Real RPM 6.0 packages omit legacy tag 5093 (PAYLOADDIGESTALGO) and store SHA-256 directly in tag 5092.
 	mainRaw := serializeMainHeaderForTest(t, map[int]headerEntry{
-		mainTagName:              makeStringEntry("rpmv6-pkg"),
-		mainTagVersion:           makeStringEntry("2.0.0"),
-		mainTagRelease:           makeStringEntry("1"),
-		mainTagArch:              makeStringEntry("noarch"),
-		mainTagPayloadDigest:     makeStringEntry(hex.EncodeToString(payloadSum[:])),
-		mainTagPayloadDigestAlgo: {DataType: rpmTypeInt32, Count: 1, Contents: algoBuf[:]},
+		mainTagName:          makeStringEntry("rpmv6-pkg"),
+		mainTagVersion:       makeStringEntry("2.0.0"),
+		mainTagRelease:       makeStringEntry("1"),
+		mainTagArch:          makeStringEntry("noarch"),
+		mainTagPayloadDigest: makeStringEntry(hex.EncodeToString(payloadSum[:])),
 	})
 	hdrDigest := sha256.Sum256(mainRaw)
 	sigRaw, err := serializeSignatureHeader(map[int]headerEntry{

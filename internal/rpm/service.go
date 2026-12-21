@@ -8,6 +8,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha3"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -72,8 +73,10 @@ const (
 	mainTagVersion           = 1001
 	mainTagRelease           = 1002
 	mainTagArch              = 1022
-	mainTagPayloadDigest     = 5092
-	mainTagPayloadDigestAlgo = 5093
+	mainTagPayloadDigest     = 5092 // RPM v4 PAYLOADDIGEST / RPM v6 PAYLOADSHA256
+	mainTagPayloadDigestAlgo = 5093 // RPM v4 PAYLOADDIGESTALGO (obsolete in RPM v6)
+	mainTagPayloadSHA512     = 5121 // RPM v6 PAYLOADSHA512
+	mainTagPayloadSHA3_256   = 5123 // RPM v6 PAYLOADSHA3_256
 
 	// RPM PGP hash algo IDs (RFC 4880)
 	rpmHashMD5    = 1
@@ -229,23 +232,21 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 		}
 	}
 
-	payloadDigestExpected, payloadDigestAlgo := getMainPayloadDigest(mainHdr)
-	var payloadHasher hash.Hash
+	payloadChecks := getMainPayloadDigestChecks(mainHdr)
 	payloadPass1Hash := sha256.New()
 	writers := []io.Writer{combHash, md5Hash, payloadPass1Hash}
-	if payloadDigestAlgo != 0 {
-		payloadHasher = payloadDigestAlgo.New()
-		writers = append(writers, payloadHasher)
+	for i := range payloadChecks {
+		writers = append(writers, payloadChecks[i].hasher)
 	}
 	payloadLen, err := copyWithCtx(ctx, io.MultiWriter(writers...), in)
 	if err != nil {
 		return nil, fmt.Errorf("read RPM payload: %w", err)
 	}
 	payloadPass1Sum := payloadPass1Hash.Sum(nil)
-	if payloadHasher != nil {
-		got := hex.EncodeToString(payloadHasher.Sum(nil))
-		if !strings.EqualFold(got, payloadDigestExpected) {
-			return nil, fmt.Errorf("input RPM payload %s digest mismatch", payloadDigestAlgo)
+	for _, pc := range payloadChecks {
+		got := hex.EncodeToString(pc.hasher.Sum(nil))
+		if !strings.EqualFold(got, pc.expected) {
+			return nil, fmt.Errorf("input RPM payload %s digest mismatch", pc.name)
 		}
 	}
 
@@ -549,12 +550,10 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 		}
 	}
 
-	// 3. Prepare payload integrity hashers.
-	payloadDigestExpected, payloadDigestAlgo := getMainPayloadDigest(mainHdr)
-	var payloadHasher hash.Hash
-	if payloadDigestAlgo != 0 && payloadDigestAlgo.Available() {
-		payloadHasher = payloadDigestAlgo.New()
-		payloadWriters = append(payloadWriters, payloadHasher)
+	// 3. Prepare payload integrity hashers (RPM v4 PAYLOADDIGEST/ALGO + RPM v6 PAYLOADSHA256/512/SHA3_256).
+	payloadChecks := getMainPayloadDigestChecks(mainHdr)
+	for i := range payloadChecks {
+		payloadWriters = append(payloadWriters, payloadChecks[i].hasher)
 	}
 	legacyMD5Expected, hasLegacyMD5 := sigHdr.getBytes(sigTagMD5)
 	var legacyMD5Hasher hash.Hash
@@ -574,12 +573,21 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 	}
 
 	strongPayloadDigestOK := false
-	if payloadHasher != nil {
-		if strings.EqualFold(hex.EncodeToString(payloadHasher.Sum(nil)), payloadDigestExpected) {
-			res.Digests.PayloadDigest = "OK"
-			if pgp.IsStrongSignatureHash(payloadDigestAlgo) {
-				strongPayloadDigestOK = true
+	if len(payloadChecks) > 0 {
+		allPayloadOK := true
+		anyStrong := false
+		for _, pc := range payloadChecks {
+			if strings.EqualFold(hex.EncodeToString(pc.hasher.Sum(nil)), pc.expected) {
+				if pc.strong {
+					anyStrong = true
+				}
+			} else {
+				allPayloadOK = false
 			}
+		}
+		if allPayloadOK {
+			res.Digests.PayloadDigest = "OK"
+			strongPayloadDigestOK = anyStrong
 		} else {
 			res.Digests.PayloadDigest = "FAILED"
 			digestsOK = false
@@ -1142,31 +1150,71 @@ func makeStringArrayEntry(vals []string) headerEntry {
 	}
 }
 
-func getMainPayloadDigest(mainHdr *parsedHeader) (string, crypto.Hash) {
-	digest, ok := mainHdr.getString(mainTagPayloadDigest)
-	if !ok || digest == "" {
-		return "", 0
+type payloadDigestCheck struct {
+	name     string
+	expected string
+	hasher   hash.Hash
+	strong   bool
+}
+
+func getMainPayloadDigestChecks(mainHdr *parsedHeader) []payloadDigestCheck {
+	var checks []payloadDigestCheck
+
+	if digest, ok := mainHdr.getString(mainTagPayloadDigest); ok && digest != "" {
+		if algo, hasAlgo := mainHdr.getUint32(mainTagPayloadDigestAlgo); hasAlgo {
+			var h crypto.Hash
+			switch algo {
+			case rpmHashMD5:
+				h = crypto.MD5
+			case rpmHashSHA1:
+				h = crypto.SHA1
+			case rpmHashSHA256:
+				h = crypto.SHA256
+			case rpmHashSHA384:
+				h = crypto.SHA384
+			case rpmHashSHA512:
+				h = crypto.SHA512
+			case rpmHashSHA224:
+				h = crypto.SHA224
+			}
+			if h != 0 && h.Available() {
+				checks = append(checks, payloadDigestCheck{
+					name:     h.String(),
+					expected: digest,
+					hasher:   h.New(),
+					strong:   pgp.IsStrongSignatureHash(h),
+				})
+			}
+		} else if len(digest) == sha256.Size*2 {
+			// RPM v6 obsoleted tag 5093 (PAYLOADDIGESTALGO) and defines tag 5092 directly as PAYLOADSHA256.
+			checks = append(checks, payloadDigestCheck{
+				name:     "SHA-256",
+				expected: digest,
+				hasher:   sha256.New(),
+				strong:   true,
+			})
+		}
 	}
-	algo, ok := mainHdr.getUint32(mainTagPayloadDigestAlgo)
-	if !ok {
-		return "", 0
+
+	if digest, ok := mainHdr.getString(mainTagPayloadSHA512); ok && digest != "" {
+		checks = append(checks, payloadDigestCheck{
+			name:     "SHA-512",
+			expected: digest,
+			hasher:   sha512.New(),
+			strong:   true,
+		})
 	}
-	switch algo {
-	case rpmHashMD5:
-		return digest, crypto.MD5
-	case rpmHashSHA1:
-		return digest, crypto.SHA1
-	case rpmHashSHA256:
-		return digest, crypto.SHA256
-	case rpmHashSHA384:
-		return digest, crypto.SHA384
-	case rpmHashSHA512:
-		return digest, crypto.SHA512
-	case rpmHashSHA224:
-		return digest, crypto.SHA224
-	default:
-		return "", 0
+
+	if digest, ok := mainHdr.getString(mainTagPayloadSHA3_256); ok && digest != "" {
+		checks = append(checks, payloadDigestCheck{
+			name:     "SHA3-256",
+			expected: digest,
+			hasher:   sha3.New256(),
+			strong:   true,
+		})
 	}
+
+	return checks
 }
 
 func extractPackageInfo(mainHdr *parsedHeader) PackageInfo {
