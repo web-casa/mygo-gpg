@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
@@ -38,12 +39,18 @@ func TestHeadlessCICLIJSONAndPermissionEnforcement(t *testing.T) {
 	_ = os.WriteFile(pubPath, pubBytes, 0o644)
 	_ = os.WriteFile(sampleFile, []byte("release binary bytes"), 0o644)
 
-	// 1. 0644 private key file MUST be rejected with clean JSON envelope + SilentExitError(1).
+	// 1. Restricted key file enforcement MUST fail with clean JSON envelope + SilentExitError(1).
+	// On Unix we enforce 0600 mode bits; on Windows (where POSIX 0644/0600 bits do not exist)
+	// we enforce rejecting directories / reparse points via CreateFile + GetFileInformationByHandle.
 	var out, errOut bytes.Buffer
-	err = Execute([]string{"ci", "sign", "--json", "--key-file", keyPath, "--passphrase-file", passPath, "-o", sigPath, sampleFile}, &out, &errOut, hwunlock.NewRegistry())
 	var silent *SilentExitError
+	badKeyArg := keyPath
+	if runtime.GOOS == "windows" {
+		badKeyArg = tmp // directory must be rejected by OpenRestrictedSecretFile
+	}
+	err = Execute([]string{"ci", "sign", "--json", "--key-file", badKeyArg, "--passphrase-file", passPath, "-o", sigPath, sampleFile}, &out, &errOut, hwunlock.NewRegistry())
 	if !errors.As(err, &silent) || silent.ExitCode != 1 {
-		t.Fatalf("expected SilentExitError(1) for 0644 key file, got %v", err)
+		t.Fatalf("expected SilentExitError(1) for restricted key check (%s), got %v", runtime.GOOS, err)
 	}
 	var env jsonEnvelope
 	if jErr := json.Unmarshal(out.Bytes(), &env); jErr != nil {

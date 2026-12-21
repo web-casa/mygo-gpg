@@ -120,8 +120,12 @@ func TestPureGoRPMSignAndVerifyBidirectionalWithRealRPM(t *testing.T) {
 			if err != nil || vRes.OverallStatus != "OK" {
 				t.Fatalf("VerifyFile(%s) failed: %+v err=%v", preset, vRes, err)
 			}
-			if len(vRes.Signatures) != 2 {
-				t.Fatalf("expected 2 RPM signatures (header + header+payload), got %d", len(vRes.Signatures))
+			wantSigs := 2
+			if sRes.HeaderSigTag == "OPENPGP" {
+				wantSigs = 1 // RPM v6 uses header-only RPMSIGTAG_OPENPGP bound to SHA-256 PAYLOADDIGEST
+			}
+			if len(vRes.Signatures) != wantSigs {
+				t.Fatalf("expected %d RPM signature(s) for tag %s, got %d", wantSigs, sRes.HeaderSigTag, len(vRes.Signatures))
 			}
 
 			// 3. Cross-verify our pure-Go signed RPM with REAL host `rpm --checksig -v`!
@@ -389,6 +393,92 @@ func TestVerifyFileRejectsExpiredPrimaryKeyWithActiveSubkey(t *testing.T) {
 	}
 	if res.OverallStatus != "EXPIRED" {
 		t.Fatalf("CRITICAL Pi P0-1: expected EXPIRED for expired primary key, got %+v", res)
+	}
+}
+
+// TestRPMv6OpenPGPSignVerifyAndTamper verifies pure Go signing & verification of RPM v6 packages
+// (lead major version 4 + RPMSIGTAG_OPENPGP tag 278 + SHA-256 PAYLOADDIGEST) on all hosts.
+func TestRPMv6OpenPGPSignVerifyAndTamper(t *testing.T) {
+	rec, _, err := pgp.GenerateKey(pgp.GenerateOptions{
+		Name:   "RPM v6 Signer",
+		Email:  "rpmv6@example.com",
+		Preset: pgp.PresetEd25519,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, _, err := pgp.SelectSigningKey([]pgp.StoredKeyRecord{*rec}, rec.Fingerprint, "", "", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := pgp.BuildPublicKeyRing([]pgp.StoredKeyRecord{*rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte("rpm-v6-compressed-payload-bytes")
+	payloadSum := sha256.Sum256(payload)
+	var algoBuf [4]byte
+	binary.BigEndian.PutUint32(algoBuf[:], rpmHashSHA256)
+
+	lead := make([]byte, rpmLeadSize)
+	copy(lead[:4], rpmLeadMagic[:])
+	lead[4] = 4 // RPM v6 lead major version
+
+	mainRaw := serializeMainHeaderForTest(t, map[int]headerEntry{
+		mainTagName:              makeStringEntry("rpmv6-pkg"),
+		mainTagVersion:           makeStringEntry("2.0.0"),
+		mainTagRelease:           makeStringEntry("1"),
+		mainTagArch:              makeStringEntry("noarch"),
+		mainTagPayloadDigest:     makeStringEntry(hex.EncodeToString(payloadSum[:])),
+		mainTagPayloadDigestAlgo: {DataType: rpmTypeInt32, Count: 1, Contents: algoBuf[:]},
+	})
+	hdrDigest := sha256.Sum256(mainRaw)
+	sigRaw, err := serializeSignatureHeader(map[int]headerEntry{
+		sigTagSHA256: makeStringEntry(hex.EncodeToString(hdrDigest[:])),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := t.TempDir()
+	unsignedPath := filepath.Join(workDir, "unsigned-v6.rpm")
+	var buf bytes.Buffer
+	buf.Write(lead)
+	buf.Write(sigRaw)
+	buf.Write(mainRaw)
+	buf.Write(payload)
+	if err := os.WriteFile(unsignedPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	vUnsig, err := VerifyFile(context.Background(), unsignedPath, nil)
+	if err != nil || !vUnsig.Supported || vUnsig.OverallStatus != "UNSIGNED" {
+		t.Fatalf("expected UNSIGNED for fresh RPM v6, got %+v err=%v", vUnsig, err)
+	}
+
+	signedPath := filepath.Join(workDir, "signed-v6.rpm")
+	sRes, err := SignFile(context.Background(), unsignedPath, signedPath, priv)
+	if err != nil {
+		t.Fatalf("SignFile(v6) failed: %v", err)
+	}
+	if sRes.HeaderSigTag != "OPENPGP" {
+		t.Fatalf("expected HeaderSigTag=OPENPGP for RPM v6, got %q", sRes.HeaderSigTag)
+	}
+
+	vOK, err := VerifyFile(context.Background(), signedPath, kr)
+	if err != nil || vOK.OverallStatus != "OK" || len(vOK.Signatures) != 1 || vOK.Signatures[0].Tag != "OPENPGP" {
+		t.Fatalf("VerifyFile(v6) failed: %+v err=%v", vOK, err)
+	}
+
+	// Tamper payload -> must fail via PAYLOADDIGEST bound by signed header!
+	rawSigned, _ := os.ReadFile(signedPath)
+	rawSigned[len(rawSigned)-1] ^= 0xFF
+	tamperedPath := filepath.Join(workDir, "tampered-v6.rpm")
+	_ = os.WriteFile(tamperedPath, rawSigned, 0o644)
+	vTamper, err := VerifyFile(context.Background(), tamperedPath, kr)
+	if err != nil || vTamper.OverallStatus != "FAILED" {
+		t.Fatalf("expected FAILED for tampered RPM v6 payload, got %+v err=%v", vTamper, err)
 	}
 }
 

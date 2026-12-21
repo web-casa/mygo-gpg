@@ -1357,9 +1357,12 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 
 	var syncWarnStr string
 	if syncWarn != nil {
-		// Defer pruning old generations if parent directory fsync did not confirm durability.
 		syncWarnStr = syncWarn.Error()
-	} else {
+	}
+	// Always purge prior key_epoch generations on epoch rotation (security requirement),
+	// and prune normally when directory fsync succeeded or is natively unsupported on the host OS
+	// (e.g. unprivileged Windows NTFS where ReplaceFileAtomic already uses MOVEFILE_WRITE_THROUGH).
+	if syncWarn == nil || errors.Is(syncWarn, platform.ErrDirSyncUnsupported) || purgePriorEpochs {
 		s.pruneOldGenerationsUnlocked(genName, purgePriorEpochs)
 	}
 

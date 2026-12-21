@@ -91,11 +91,15 @@ func TestGenerateRotateRevokeAndCrossVerifyGPGV(t *testing.T) {
 				_ = os.WriteFile(sigPath, detSig, 0o600)
 				_ = os.WriteFile(clrPath, clearSig, 0o600)
 
-				cmd := exec.Command(gpgvPath, "--keyring", krPath, sigPath, dataPath)
+				// Run gpgv with cmd.Dir = tmp and relative paths so MSYS2/Git-for-Windows gpgv.exe
+				// does not misinterpret Windows drive letters (C:\...) as a key resource URL scheme.
+				cmd := exec.Command(gpgvPath, "--keyring", "./pub.gpg", "data.txt.asc", "data.txt")
+				cmd.Dir = tmp
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("real gpgv failed on %s detached sig: %v\n%s", preset, err, string(out))
 				}
-				cmd2 := exec.Command(gpgvPath, "--keyring", krPath, clrPath)
+				cmd2 := exec.Command(gpgvPath, "--keyring", "./pub.gpg", "clear.asc")
+				cmd2.Dir = tmp
 				if out, err := cmd2.CombinedOutput(); err != nil {
 					t.Fatalf("real gpgv failed on %s cleartext sig: %v\n%s", preset, err, string(out))
 				}

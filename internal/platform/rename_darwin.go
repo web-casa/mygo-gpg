@@ -5,6 +5,7 @@ package platform
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,4 +20,9 @@ func RenameNoReplace(src, dst string) error {
 		return fmt.Errorf("%w: %v", ErrAtomicNoReplaceUnsupported, err)
 	}
 	return err
+}
+
+// ReplaceFileAtomic atomically replaces dst with src via POSIX rename(2).
+func ReplaceFileAtomic(src, dst string) error {
+	return os.Rename(src, dst)
 }

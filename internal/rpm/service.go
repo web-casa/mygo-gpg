@@ -7,6 +7,8 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha3"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -56,6 +58,8 @@ const (
 	sigTagLongSize        = 270 // uint64 header + compressed payload size
 	sigTagLongArchiveSize = 271 // uint64 uncompressed payload size
 	sigTagSHA256          = 273 // SHA-256 hex digest of main header
+	sigTagOpenPGP         = 278 // RPM v6 STRING_ARRAY of base64-encoded OpenPGP header signature packets
+	sigTagSHA3_256        = 279 // RPM v6 SHA3-256 hex digest of main header
 	sigTagSize            = 1000
 	sigTagPGP             = 1002 // RSA header+payload signature
 	sigTagMD5             = 1004 // MD5 raw 16 bytes of header+payload
@@ -171,9 +175,9 @@ type SignResult struct {
 	SignedAt          time.Time   `json:"signed_at"`
 }
 
-// SignFile signs an RPM v4 package in pure Go, preserving the original Lead, Main Header bytes,
-// and Compressed Payload bytes verbatim. It selects RSA tags (SIG_RSA+SIG_PGP) for RSA keys and
-// DSA/EdDSA tags (SIG_DSA+SIG_GPG) for Ed25519/ECDSA/DSA keys, and commits atomically via temp+rename.
+// SignFile signs an RPM v4 or v6 package in pure Go, preserving the original Lead, Main Header bytes,
+// and Compressed Payload bytes verbatim. For RPM v3/v4 (lead major 3), it writes RSA+PGP or DSA+GPG
+// tags; for RPM v6 (lead major 4), it writes RPMSIGTAG_OPENPGP (tag 278) header signatures.
 func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *packet.PrivateKey) (*SignResult, error) {
 	if signerKey == nil {
 		return nil, errors.New("signing private key is required")
@@ -204,6 +208,7 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 
 	headerSHA1 := sha1.Sum(mainHdr.Raw)
 	headerSHA256 := sha256.Sum256(mainHdr.Raw)
+	headerSHA3_256 := sha3.Sum256(mainHdr.Raw)
 	md5Hash := md5.New()
 	md5Hash.Write(mainHdr.Raw)
 
@@ -211,6 +216,11 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 	if expected, ok := sigHdr.getString(sigTagSHA256); ok && expected != "" {
 		if !strings.EqualFold(expected, hex.EncodeToString(headerSHA256[:])) {
 			return nil, errors.New("input RPM main header SHA-256 digest mismatch")
+		}
+	}
+	if expected, ok := sigHdr.getString(sigTagSHA3_256); ok && expected != "" {
+		if !strings.EqualFold(expected, hex.EncodeToString(headerSHA3_256[:])) {
+			return nil, errors.New("input RPM main header SHA3-256 digest mismatch")
 		}
 	}
 	if expected, ok := sigHdr.getString(sigTagSHA1); ok && expected != "" {
@@ -239,14 +249,18 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 		}
 	}
 
+	isRPMv6 := lead[4] == 4
 	now := time.Now().UTC().Truncate(time.Second)
 	hdrSigBytes, err := createRPMPGPSignature(hdrHash, signerKey, now)
 	if err != nil {
 		return nil, fmt.Errorf("create RPM header signature: %w", err)
 	}
-	combSigBytes, err := createRPMPGPSignature(combHash, signerKey, now)
-	if err != nil {
-		return nil, fmt.Errorf("create RPM header+payload signature: %w", err)
+	var combSigBytes []byte
+	if !isRPMv6 {
+		combSigBytes, err = createRPMPGPSignature(combHash, signerKey, now)
+		if err != nil {
+			return nil, fmt.Errorf("create RPM header+payload signature: %w", err)
+		}
 	}
 
 	// Build updated signature header entries.
@@ -259,39 +273,51 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 	}
 
 	// Ensure integrity digests are up-to-date.
-	updatedEntries[sigTagSHA1] = makeStringEntry(hex.EncodeToString(headerSHA1[:]))
 	updatedEntries[sigTagSHA256] = makeStringEntry(hex.EncodeToString(headerSHA256[:]))
-	updatedEntries[sigTagMD5] = headerEntry{DataType: rpmTypeBin, Count: 16, Contents: md5Hash.Sum(nil)}
+	if _, hasSHA3 := updatedEntries[sigTagSHA3_256]; hasSHA3 {
+		updatedEntries[sigTagSHA3_256] = makeStringEntry(hex.EncodeToString(headerSHA3_256[:]))
+	}
+	if !isRPMv6 {
+		updatedEntries[sigTagSHA1] = makeStringEntry(hex.EncodeToString(headerSHA1[:]))
+		updatedEntries[sigTagMD5] = headerEntry{DataType: rpmTypeBin, Count: 16, Contents: md5Hash.Sum(nil)}
+	}
 
 	totalHeaderPayload := uint64(len(mainHdr.Raw)) + uint64(payloadLen)
-	if totalHeaderPayload <= 0xffffffff {
+	if !isRPMv6 && totalHeaderPayload <= 0xffffffff {
 		var szBuf [4]byte
 		binary.BigEndian.PutUint32(szBuf[:], uint32(totalHeaderPayload))
 		updatedEntries[sigTagSize] = headerEntry{DataType: rpmTypeInt32, Count: 1, Contents: szBuf[:]}
 	}
-	if _, hasLong := updatedEntries[sigTagLongSize]; hasLong || totalHeaderPayload > 0xffffffff {
+	if _, hasLong := updatedEntries[sigTagLongSize]; hasLong || isRPMv6 || totalHeaderPayload > 0xffffffff {
 		var lszBuf [8]byte
 		binary.BigEndian.PutUint64(lszBuf[:], totalHeaderPayload)
 		updatedEntries[sigTagLongSize] = headerEntry{DataType: rpmTypeInt64, Count: 1, Contents: lszBuf[:]}
 	}
 
-	// Clear old signature tags and write algorithm-matched RPM signature tags.
+	// Clear old signature tags and write format/algorithm-matched RPM signature tags.
 	delete(updatedEntries, sigTagRSA)
 	delete(updatedEntries, sigTagDSA)
 	delete(updatedEntries, sigTagPGP)
 	delete(updatedEntries, sigTagGPG)
+	delete(updatedEntries, sigTagOpenPGP)
 
-	headerTagName, payloadTagName := "RSA", "PGP"
-	switch signerKey.PubKeyAlgo {
-	case packet.PubKeyAlgoRSA, packet.PubKeyAlgoRSASignOnly:
-		updatedEntries[sigTagRSA] = headerEntry{DataType: rpmTypeBin, Count: int32(len(hdrSigBytes)), Contents: hdrSigBytes}
-		updatedEntries[sigTagPGP] = headerEntry{DataType: rpmTypeBin, Count: int32(len(combSigBytes)), Contents: combSigBytes}
-	case packet.PubKeyAlgoEdDSA, packet.PubKeyAlgoECDSA, packet.PubKeyAlgoDSA:
-		headerTagName, payloadTagName = "DSA", "GPG"
-		updatedEntries[sigTagDSA] = headerEntry{DataType: rpmTypeBin, Count: int32(len(hdrSigBytes)), Contents: hdrSigBytes}
-		updatedEntries[sigTagGPG] = headerEntry{DataType: rpmTypeBin, Count: int32(len(combSigBytes)), Contents: combSigBytes}
-	default:
-		return nil, fmt.Errorf("unsupported OpenPGP signing algorithm for RPM: %v", signerKey.PubKeyAlgo)
+	var headerTagName, payloadTagName string
+	if isRPMv6 {
+		headerTagName = "OPENPGP"
+		updatedEntries[sigTagOpenPGP] = makeStringArrayEntry([]string{base64.StdEncoding.EncodeToString(hdrSigBytes)})
+	} else {
+		headerTagName, payloadTagName = "RSA", "PGP"
+		switch signerKey.PubKeyAlgo {
+		case packet.PubKeyAlgoRSA, packet.PubKeyAlgoRSASignOnly:
+			updatedEntries[sigTagRSA] = headerEntry{DataType: rpmTypeBin, Count: int32(len(hdrSigBytes)), Contents: hdrSigBytes}
+			updatedEntries[sigTagPGP] = headerEntry{DataType: rpmTypeBin, Count: int32(len(combSigBytes)), Contents: combSigBytes}
+		case packet.PubKeyAlgoEdDSA, packet.PubKeyAlgoECDSA, packet.PubKeyAlgoDSA:
+			headerTagName, payloadTagName = "DSA", "GPG"
+			updatedEntries[sigTagDSA] = headerEntry{DataType: rpmTypeBin, Count: int32(len(hdrSigBytes)), Contents: hdrSigBytes}
+			updatedEntries[sigTagGPG] = headerEntry{DataType: rpmTypeBin, Count: int32(len(combSigBytes)), Contents: combSigBytes}
+		default:
+			return nil, fmt.Errorf("unsupported OpenPGP signing algorithm for RPM: %v", signerKey.PubKeyAlgo)
+		}
 	}
 
 	newSigHeaderBytes, err := serializeSignatureHeader(updatedEntries)
@@ -358,7 +384,7 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 	if err := tmp.Close(); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmpName, outputPath); err != nil {
+	if err := platform.ReplaceFileAtomic(tmpName, outputPath); err != nil {
 		return nil, err
 	}
 	committed = true
@@ -432,6 +458,13 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 		res.Digests.HeaderSHA1 = "ABSENT"
 	}
 
+	if exp, ok := sigHdr.getString(sigTagSHA3_256); ok && exp != "" {
+		hdrSHA3 := sha3.Sum256(mainHdr.Raw)
+		if !strings.EqualFold(exp, hex.EncodeToString(hdrSHA3[:])) {
+			digestsOK = false
+		}
+	}
+
 	// 2. Collect signature packets and prepare streaming hashes.
 	type pendingSig struct {
 		tagName  string
@@ -483,6 +516,37 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 			payloadWriters = append(payloadWriters, h)
 		}
 		pending = append(pending, pendingSig{tagName: sp.name, coverage: sp.coverage, pkt: pkt, hasher: h})
+	}
+
+	// RPM v6 RPMSIGTAG_OPENPGP (tag 278): STRING_ARRAY of base64-encoded header-only OpenPGP signatures.
+	if openPGPSigs, ok := sigHdr.getStringArray(sigTagOpenPGP); ok {
+		for _, b64Sig := range openPGPSigs {
+			rawSig, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(b64Sig))
+			if decErr != nil || len(rawSig) == 0 {
+				pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", parseErr: fmt.Sprintf("invalid base64 OPENPGP signature: %v", decErr)})
+				continue
+			}
+			pkt, pErr := parseSinglePGPSignature(rawSig)
+			if pErr != nil {
+				pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", parseErr: pErr.Error()})
+				continue
+			}
+			if !pkt.Hash.Available() || !pgp.IsStrongSignatureHash(pkt.Hash) {
+				pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", pkt: pkt, parseErr: fmt.Sprintf("weak or unsupported signature hash %v", pkt.Hash)})
+				continue
+			}
+			if pkt.SigType != packet.SigTypeBinary {
+				pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", pkt: pkt, parseErr: fmt.Sprintf("unexpected RPM signature type 0x%02x", pkt.SigType)})
+				continue
+			}
+			if hasCriticalNotation(pkt) {
+				pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", pkt: pkt, parseErr: "signature contains unsupported critical notation"})
+				continue
+			}
+			h := pkt.Hash.New()
+			h.Write(mainHdr.Raw)
+			pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", pkt: pkt, hasher: h})
+		}
 	}
 
 	// 3. Prepare payload integrity hashers.
@@ -717,9 +781,9 @@ func parseRPMHeaders(r io.ReadSeeker) (lead []byte, sigHdr, mainHdr *parsedHeade
 	if !bytes.Equal(lead[:4], rpmLeadMagic[:]) {
 		return nil, nil, nil, 0, fmt.Errorf("%w: invalid RPM magic bytes", ErrUnsupportedRPM)
 	}
-	// RPM v3/v4 lead major version is 3; RPM v6+ uses major version >= 6.
-	if lead[4] != 3 {
-		return nil, nil, nil, 0, fmt.Errorf("%w: RPM lead major version %d (only RPM v3/v4 supported)", ErrUnsupportedRPM, lead[4])
+	// RPM v3/v4 lead major version is 3; RPM v6 uses lead major version 4.
+	if lead[4] != 3 && lead[4] != 4 {
+		return nil, nil, nil, 0, fmt.Errorf("%w: RPM lead major version %d (only RPM v3/v4/v6 supported)", ErrUnsupportedRPM, lead[4])
 	}
 	sigHdr, err = readParsedHeader(r, true)
 	if err != nil {
@@ -1031,6 +1095,23 @@ func (h *parsedHeader) getString(tag int) (string, bool) {
 	return string(parts[0]), true
 }
 
+func (h *parsedHeader) getStringArray(tag int) ([]string, bool) {
+	ent, ok := h.Entries[tag]
+	if !ok || (ent.DataType != rpmTypeStringArray && ent.DataType != rpmTypeString) || ent.Count <= 0 {
+		return nil, false
+	}
+	parts := bytes.Split(ent.Contents, []byte{0})
+	n := int(ent.Count)
+	if n > len(parts) {
+		n = len(parts)
+	}
+	out := make([]string, 0, n)
+	for i := range n {
+		out = append(out, string(parts[i]))
+	}
+	return out, true
+}
+
 func (h *parsedHeader) getUint32(tag int) (uint32, bool) {
 	ent, ok := h.Entries[tag]
 	if !ok || ent.DataType != rpmTypeInt32 || len(ent.Contents) < 4 {
@@ -1045,6 +1126,19 @@ func makeStringEntry(s string) headerEntry {
 		DataType: rpmTypeString,
 		Count:    1,
 		Contents: b,
+	}
+}
+
+func makeStringArrayEntry(vals []string) headerEntry {
+	var buf bytes.Buffer
+	for _, v := range vals {
+		buf.WriteString(v)
+		buf.WriteByte(0)
+	}
+	return headerEntry{
+		DataType: rpmTypeStringArray,
+		Count:    int32(len(vals)),
+		Contents: buf.Bytes(),
 	}
 }
 

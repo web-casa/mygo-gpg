@@ -57,7 +57,7 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) (syncWarn error
 	if err := temp.Close(); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tempName, path); err != nil {
+	if err := platform.ReplaceFileAtomic(tempName, path); err != nil {
 		return nil, fmt.Errorf("persist %s: %w", path, err)
 	}
 	committed = true

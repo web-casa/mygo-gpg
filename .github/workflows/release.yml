@@ -74,14 +74,21 @@ jobs:
       - name: Import Apple Developer ID certificate and optional provisioning profile
         id: cert
         env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_PROVISION_PROFILE_BASE64: ${{ secrets.MACOS_PROVISION_PROFILE_BASE64 }}
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_PROVISION_PROFILE: ${{ secrets.APPLE_PROVISION_PROFILE }}
         run: |
-          if [[ -z "${APPLE_CERTIFICATE_P12:-}" || -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+          CERT_P12_B64="${MACOS_CERTIFICATE_P12_BASE64:-${APPLE_CERTIFICATE_P12:-}}"
+          CERT_P12_PASS="${MACOS_CERTIFICATE_PASSWORD:-${APPLE_CERTIFICATE_PASSWORD:-}}"
+          PROFILE_B64="${MACOS_PROVISION_PROFILE_BASE64:-${APPLE_PROVISION_PROFILE:-}}"
+
+          if [[ -z "${CERT_P12_B64:-}" ]]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "Apple signing secrets not configured; building ad-hoc preview artifacts."
+            echo "Apple signing certificate secret not configured; building ad-hoc preview artifacts."
             exit 0
           fi
           KEYCHAIN_PATH="$RUNNER_TEMP/mygo-gpg-signing.keychain-db"
@@ -89,17 +96,27 @@ jobs:
           CERT_PATH="$RUNNER_TEMP/cert.p12"
           trap 'rm -f "$CERT_PATH"' EXIT
 
-          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "${CERT_P12_PASS:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
-          if [[ -n "${APPLE_PROVISION_PROFILE:-}" ]]; then
+          IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+          if [[ -z "$IDENTITY" ]]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -nE 's/.*"((Developer ID Application|Apple Distribution|Apple Development):[^"]+)".*/\1/p' | head -n 1)"
+          fi
+          if [[ -z "$IDENTITY" ]]; then
+            echo "ERROR: Imported certificate contains no usable macOS codesigning identity." >&2
+            exit 1
+          fi
+          printf 'signing_identity=%s\n' "$IDENTITY" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "${PROFILE_B64:-}" ]]; then
             PROFILE_PATH="$RUNNER_TEMP/embedded.provisionprofile"
-            printf '%s' "$APPLE_PROVISION_PROFILE" | base64 --decode > "$PROFILE_PATH"
+            printf '%s' "$PROFILE_B64" | base64 --decode > "$PROFILE_PATH"
             printf 'profile_path=%s\n' "$PROFILE_PATH" >> "$GITHUB_OUTPUT"
           fi
           echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -109,7 +126,7 @@ jobs:
           ARCH: universal
           VERSION: ${{ needs.validate-tag.outputs.tag }}
           COMMIT: ${{ steps.meta.outputs.commit }}
-          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          CODESIGN_IDENTITY: ${{ steps.cert.outputs.signing_identity }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROVISION_PROFILE_PATH: ${{ steps.cert.outputs.profile_path }}
         run: |
@@ -121,7 +138,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.cert.outputs.signing_identity }}
           SIGNED: ${{ steps.cert.outputs.signed }}
           TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
