@@ -47,9 +47,13 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 	}
 	defer crypto.ZeroBytes(initRes.RootKey)
 
-	code, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
-	if err != nil {
-		t.Fatal(err)
+	freshTOTP := func() string {
+		t.Helper()
+		c, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
 	}
 
 	// Exporting INSIDE dataDir or vaultDir MUST be rejected!
@@ -58,7 +62,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		DataRootDir:        dataDir,
 		ProfileName:        p1.Name,
 		Password:           "MasterBackup#2026!",
-		TOTPCode:           code,
+		TOTPCode:           freshTOTP(),
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
 		OutputPath:         filepath.Join(v1Dir, "evil.mygogpg"),
 	}); err == nil {
@@ -72,7 +76,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		DataRootDir:        dataDir,
 		ProfileName:        p1.Name,
 		Password:           "MasterBackup#2026!",
-		TOTPCode:           code,
+		TOTPCode:           freshTOTP(),
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
 		OutputPath:         backupPath,
 	})
@@ -93,7 +97,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		Mode:         ModeNormal,
 		Username:     "admin",
 		Password:     "MasterBackup#2026!",
-		SecondFactor: code,
+		SecondFactor: freshTOTP(),
 	})
 	if err != nil || r1.KeyCount != 1 || r1.NewOfflineKey == "" {
 		t.Fatalf("Restore(normal) into new profile failed: %+v err=%v", r1, err)
@@ -154,7 +158,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		Mode:         ModeNormal,
 		Username:     "admin",
 		Password:     "MasterBackup#2026!",
-		SecondFactor: code,
+		SecondFactor: freshTOTP(),
 	}); err == nil {
 		t.Fatalf("BUG-004: expected Restore over initialized vault without ForceOverwrite to fail")
 	}
@@ -171,7 +175,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		DataRootDir:        dataDir,
 		ProfileName:        p1.Name,
 		Password:           "MasterBackup#2026!",
-		TOTPCode:           code,
+		TOTPCode:           freshTOTP(),
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
 		OutputPath:         backupWithAuditPath,
 	}); err != nil {
@@ -184,7 +188,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		Mode:           ModeNormal,
 		Username:       "admin",
 		Password:       "MasterBackup#2026!",
-		SecondFactor:   code,
+		SecondFactor:   freshTOTP(),
 		ForceOverwrite: true,
 	})
 	if err != nil {
