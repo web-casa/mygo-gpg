@@ -52,6 +52,7 @@ else
 fi
 
 sed "s/__VERSION__/${CLEAN_VERSION}/g" "$ROOT_DIR/packaging/macos/Info.plist" > "$APP_BUNDLE/Contents/Info.plist"
+cp "$ROOT_DIR/packaging/macos/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 # Auto-detect Developer ID Application or Apple Development identity if not explicitly set.
 if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then

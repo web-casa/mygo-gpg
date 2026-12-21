@@ -436,6 +436,7 @@ func (s *Service) DecryptDirectory(ctx context.Context, inputPath, targetDir, ke
 		if err != nil {
 			return err
 		}
+		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
 		r, err := pgp.DecryptDirectorySafe(ctx, inputPath, targetDir, opts, requireValidSig)
 		if err != nil {

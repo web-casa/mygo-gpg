@@ -144,16 +144,31 @@ func (a *App) renderSidebar(vibrant mui.Reader[bool]) {
 				return ids
 			}, nil)
 
-			mui.SelectNamed(a.activeProfileID, profOpts, func(id string) string {
-				if p := a.profiles.Get(); p != nil {
-					for _, item := range p.Profiles {
-						if item.ID == id {
-							return item.Name
+			mui.Show(func() bool {
+				p := a.profiles.Get()
+				return p != nil && len(p.Profiles) > 0 && a.activeProfileID.Get() != ""
+			}, func() {
+				mui.SelectNamed(a.activeProfileID, profOpts, func(id string) string {
+					if p := a.profiles.Get(); p != nil {
+						for _, item := range p.Profiles {
+							if item.ID == id {
+								return item.Name
+							}
 						}
 					}
-				}
-				return id
-			}).Disabled(a.busy).Label(a.tr("sidebar.profiles")).Style(s.Grow(1), s.MinWidth(0))
+					return id
+				}).Disabled(a.busy).Label(a.tr("sidebar.profiles")).Style(s.Grow(1), s.MinWidth(0))
+			}, func() {
+				mui.Row().Style(
+					s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6),
+					s.Padding(6, 10), s.Radius(7),
+					s.Background(s.Palette.Surface),
+					s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+				).Children(func() {
+					mui.Icon(lucide.Shield()).Style(stIcon16, s.TextColor(s.Palette.TextMuted))
+					mui.Text(a.tr("sidebar.default_profile")).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+				})
+			})
 
 			mui.Button("").Label(a.tr("sidebar.new_profile")).Tooltip(a.tr("sidebar.new_profile")).
 				Disabled(a.busy).

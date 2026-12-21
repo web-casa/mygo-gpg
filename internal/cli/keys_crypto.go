@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -11,10 +12,67 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/app"
 	"github.com/web-casa/mygo-gpg/internal/apt"
 	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/prompt"
+	"golang.org/x/term"
 )
+
+func resolveKeyPassphrase(keyPassFile string, promptKeyPass bool) (string, error) {
+	keyPassFile = strings.TrimSpace(keyPassFile)
+	if keyPassFile != "" && promptKeyPass {
+		return "", errors.New("--key-passphrase-file and --key-passphrase are mutually exclusive")
+	}
+	if keyPassFile != "" {
+		raw, err := app.ReadRestrictedSecretFile(keyPassFile, 4096)
+		if err != nil {
+			return "", fmt.Errorf("read key passphrase file: %w", err)
+		}
+		defer crypto.ZeroBytes(raw)
+		return strings.TrimRight(string(raw), "\r\n"), nil
+	}
+	if promptKeyPass {
+		return prompt.ReadSecret("Private key passphrase")
+	}
+	return "", nil
+}
+
+func isKeyPassphraseRequired(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "requires its independent passphrase") ||
+		strings.Contains(msg, "private key is encrypted")
+}
+
+func canPromptKeyPassphrase(keyPassFile string, promptKeyPass bool) bool {
+	return strings.TrimSpace(keyPassFile) == "" && !promptKeyPass && term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+func callWithKeyPassphraseRetry[T any](keyPassFile string, promptKeyPass bool, fn func(keyPass string) (T, error)) (T, error) {
+	keyPass, err := resolveKeyPassphrase(keyPassFile, promptKeyPass)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	res, err := fn(keyPass)
+	if err != nil && isKeyPassphraseRequired(err) && canPromptKeyPassphrase(keyPassFile, promptKeyPass) {
+		keyPass, promptErr := prompt.ReadSecret("Private key passphrase")
+		if promptErr != nil {
+			var zero T
+			return zero, promptErr
+		}
+		return fn(keyPass)
+	}
+	return res, err
+}
+
+func addKeyPassphraseFlags(cmd *cobra.Command, keyPassFile *string, promptKeyPass *bool) {
+	cmd.Flags().StringVar(keyPassFile, "key-passphrase-file", "", "0600 file containing the private key's independent passphrase")
+	cmd.Flags().BoolVar(promptKeyPass, "key-passphrase", false, "Prompt interactively for the private key's independent passphrase")
+}
 
 // ---- key ----
 
@@ -177,7 +235,8 @@ func (rc *rootContext) newKeyCmd() *cobra.Command {
 	}
 
 	{
-		var exportOut string
+		var exportOut, keyPassFile string
+		var promptKeyPass bool
 		expPrivCmd := &cobra.Command{
 			Use:   "export-priv [key-id]",
 			Short: "Export a private key (requires mandatory export passphrase)",
@@ -202,20 +261,78 @@ func (rc *rootContext) newKeyCmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-				data, fpr, err := svc.ExportPrivateKey(cmd.Context(), q, "", exportPass, false)
+				type exportResult struct {
+					data []byte
+					fpr  string
+				}
+				res, err := callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (exportResult, error) {
+					d, f, e := svc.ExportPrivateKey(cmd.Context(), q, keyPass, exportPass, false)
+					return exportResult{data: d, fpr: f}, e
+				})
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-				if _, err := fsutil.WriteFileAtomic(exportOut, data, 0o600); err != nil {
+				if _, err := fsutil.WriteFileAtomic(exportOut, res.data, 0o600); err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-				return rc.emitOK(map[string]any{"fingerprint": fpr, "output": exportOut}, func(w io.Writer) {
-					writef(w, "Exported passphrase-protected private key %s to %s (0600)\n", fpr, exportOut)
+				return rc.emitOK(map[string]any{"fingerprint": res.fpr, "output": exportOut}, func(w io.Writer) {
+					writef(w, "Exported passphrase-protected private key %s to %s (0600)\n", res.fpr, exportOut)
 				})
 			},
 		}
 		expPrivCmd.Flags().StringVarP(&exportOut, "output", "o", "", "Output file path (0600)")
+		addKeyPassphraseFlags(expPrivCmd, &keyPassFile, &promptKeyPass)
 		keyCmd.AddCommand(expPrivCmd)
+	}
+
+	{
+		var role, subPreset, keyPassFile string
+		var expireDays int
+		var promptKeyPass bool
+		rotSubCmd := &cobra.Command{
+			Use:   "rotate-subkey [fingerprint-or-query]",
+			Short: "Rotate a signing or encryption subkey for an existing OpenPGP key",
+			Args:  cobra.MaximumNArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				roleNorm := strings.ToLower(strings.TrimSpace(role))
+				if roleNorm != "sign" && roleNorm != "encrypt" {
+					return rc.emitFail(nil, fmt.Errorf("invalid --role %q (expected sign or encrypt)", role), nil)
+				}
+				if expireDays < 0 {
+					return rc.emitFail(nil, errors.New("--expire-days must be >= 0"), nil)
+				}
+				lifetime := time.Duration(expireDays) * 24 * time.Hour
+				q := ""
+				if len(args) == 1 {
+					q = args[0]
+				}
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				sum, err := callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (*pgp.KeySummary, error) {
+					if roleNorm == "encrypt" {
+						return svc.RotateEncryptionSubkey(cmd.Context(), q, pgp.KeyPreset(subPreset), lifetime, keyPass)
+					}
+					return svc.RotateSigningSubkey(cmd.Context(), q, pgp.KeyPreset(subPreset), lifetime, keyPass)
+				})
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(sum, func(w io.Writer) {
+					writef(w, "Rotated %s subkey for %s (%s, subkeys=%d)\n", roleNorm, sum.Fingerprint, sum.UserID, len(sum.Subkeys))
+				})
+			},
+		}
+		rotSubCmd.Flags().StringVar(&role, "role", "sign", "Subkey role to rotate: sign or encrypt")
+		rotSubCmd.Flags().StringVar(&subPreset, "preset", string(pgp.PresetEd25519), "Subkey algorithm preset: ed25519, rsa3072, rsa4096")
+		rotSubCmd.Flags().IntVar(&expireDays, "expire-days", 365, "Subkey lifetime in days (0 for no expiry)")
+		addKeyPassphraseFlags(rotSubCmd, &keyPassFile, &promptKeyPass)
+		keyCmd.AddCommand(rotSubCmd)
 	}
 
 	keyCmd.AddCommand(&cobra.Command{
@@ -254,155 +371,211 @@ func (rc *rootContext) newPGPCmd() *cobra.Command {
 	var recipients []string
 	var signerKey, outPath string
 	var armorOut, compressOut, symmetric bool
-	encCmd := &cobra.Command{
-		Use:   "encrypt <input-file>",
-		Short: "Stream-encrypt a file using recipient public key(s) or symmetric passphrase",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			var symPass string
-			if symmetric {
-				symPass, err = prompt.ReadConfirmedSecret("Symmetric encryption passphrase", "Confirm passphrase")
+	{
+		var keyPassFile string
+		var promptKeyPass bool
+		encCmd := &cobra.Command{
+			Use:   "encrypt <input-file>",
+			Short: "Stream-encrypt a file using recipient public key(s) or symmetric passphrase",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if strings.TrimSpace(signerKey) == "" && (strings.TrimSpace(keyPassFile) != "" || promptKeyPass) {
+					return rc.emitFail(nil, errors.New("--key-passphrase-file/--key-passphrase require --sign-as"), nil)
+				}
+				svc, err := rc.openService()
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-			}
-			dst := outPath
-			if dst == "" {
-				if armorOut {
-					dst = args[0] + ".asc"
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				var symPass string
+				if symmetric {
+					symPass, err = prompt.ReadConfirmedSecret("Symmetric encryption passphrase", "Confirm passphrase")
+					if err != nil {
+						return rc.emitFail(nil, err, nil)
+					}
+				}
+				dst := outPath
+				if dst == "" {
+					if armorOut {
+						dst = args[0] + ".asc"
+					} else {
+						dst = args[0] + ".gpg"
+					}
+				}
+				var n int64
+				if strings.TrimSpace(signerKey) != "" {
+					n, err = callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (int64, error) {
+						return svc.EncryptFile(cmd.Context(), args[0], dst, app.EncryptRequest{
+							Recipients:          recipients,
+							SignerKey:           signerKey,
+							SignerPassphrase:    keyPass,
+							SymmetricPassphrase: symPass,
+							Armor:               armorOut,
+							Compress:            compressOut,
+						}, nil)
+					})
 				} else {
-					dst = args[0] + ".gpg"
+					n, err = svc.EncryptFile(cmd.Context(), args[0], dst, app.EncryptRequest{
+						Recipients:          recipients,
+						SymmetricPassphrase: symPass,
+						Armor:               armorOut,
+						Compress:            compressOut,
+					}, nil)
 				}
-			}
-			n, err := svc.EncryptFile(cmd.Context(), args[0], dst, app.EncryptRequest{
-				Recipients:          recipients,
-				SignerKey:           signerKey,
-				SymmetricPassphrase: symPass,
-				Armor:               armorOut,
-				Compress:            compressOut,
-			}, nil)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(map[string]any{"output": dst, "bytes": n}, func(w io.Writer) {
-				writef(w, "Encrypted %s -> %s (%d bytes)\n", args[0], dst, n)
-			})
-		},
-	}
-	encCmd.Flags().StringArrayVarP(&recipients, "recipient", "r", nil, "Recipient key fingerprint/ID (repeatable)")
-	encCmd.Flags().StringVar(&signerKey, "sign-as", "", "Optionally sign while encrypting")
-	encCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output file path")
-	encCmd.Flags().BoolVar(&armorOut, "armor", false, "ASCII-armored output (.asc)")
-	encCmd.Flags().BoolVar(&compressOut, "compress", true, "Compress plaintext before encrypting")
-	encCmd.Flags().BoolVar(&symmetric, "symmetric", false, "Encrypt symmetrically with a passphrase")
-	pgpCmd.AddCommand(encCmd)
-
-	decCmd := &cobra.Command{
-		Use:   "decrypt <input-file>",
-		Short: "Safely decrypt a file (staging first until full MDC/AEAD auth passes)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if outPath == "" {
-				return rc.emitFail(nil, errors.New("--output is required"), nil)
-			}
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			var symPass string
-			if symmetric {
-				symPass, err = prompt.ReadSecret("Symmetric decryption passphrase")
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-			}
-			res, err := svc.DecryptFile(cmd.Context(), args[0], outPath, "", symPass, nil)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(res, func(w io.Writer) {
-				writef(w, "Decrypted -> %s (%d bytes, signed=%t valid=%t)\n", outPath, res.BytesWritten, res.IsSigned, res.SignatureValid)
-			})
-		},
+				return rc.emitOK(map[string]any{"output": dst, "bytes": n}, func(w io.Writer) {
+					writef(w, "Encrypted %s -> %s (%d bytes)\n", args[0], dst, n)
+				})
+			},
+		}
+		encCmd.Flags().StringArrayVarP(&recipients, "recipient", "r", nil, "Recipient key fingerprint/ID (repeatable)")
+		encCmd.Flags().StringVar(&signerKey, "sign-as", "", "Optionally sign while encrypting")
+		encCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output file path")
+		encCmd.Flags().BoolVar(&armorOut, "armor", false, "ASCII-armored output (.asc)")
+		encCmd.Flags().BoolVar(&compressOut, "compress", true, "Compress plaintext before encrypting")
+		encCmd.Flags().BoolVar(&symmetric, "symmetric", false, "Encrypt symmetrically with a passphrase")
+		addKeyPassphraseFlags(encCmd, &keyPassFile, &promptKeyPass)
+		pgpCmd.AddCommand(encCmd)
 	}
-	decCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output file path")
-	decCmd.Flags().BoolVar(&symmetric, "symmetric", false, "Prompt for symmetric decryption passphrase")
-	pgpCmd.AddCommand(decCmd)
 
-	encDirCmd := &cobra.Command{
-		Use:   "encrypt-dir <src-dir>",
-		Short: "Archive a directory to tar.gz and encrypt it in a single streaming pipeline",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if outPath == "" {
-				outPath = strings.TrimRight(args[0], "/\\") + ".tar.gz.gpg"
-			}
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			n, err := svc.EncryptDirectory(cmd.Context(), args[0], outPath, app.EncryptRequest{
-				Recipients: recipients,
-				SignerKey:  signerKey,
-				Armor:      armorOut,
-			}, nil)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(map[string]any{"output": outPath, "bytes": n}, func(w io.Writer) {
-				writef(w, "Encrypted directory %s -> %s\n", args[0], outPath)
-			})
-		},
+	{
+		var requireValidSig, promptKeyPass bool
+		var keyPassFile string
+		decCmd := &cobra.Command{
+			Use:   "decrypt <input-file>",
+			Short: "Safely decrypt a file (staging first until full MDC/AEAD auth passes)",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if outPath == "" {
+					return rc.emitFail(nil, errors.New("--output is required"), nil)
+				}
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				var symPass string
+				if symmetric {
+					symPass, err = prompt.ReadSecret("Symmetric decryption passphrase")
+					if err != nil {
+						return rc.emitFail(nil, err, nil)
+					}
+				}
+				res, err := callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (*pgp.DecryptResult, error) {
+					return svc.DecryptFileWithOptions(cmd.Context(), args[0], outPath, keyPass, symPass, requireValidSig, nil)
+				})
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(res, func(w io.Writer) {
+					writef(w, "Decrypted -> %s (%d bytes, signed=%t valid=%t)\n", outPath, res.BytesWritten, res.IsSigned, res.SignatureValid)
+				})
+			},
+		}
+		decCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output file path")
+		decCmd.Flags().BoolVar(&symmetric, "symmetric", false, "Prompt for symmetric decryption passphrase")
+		decCmd.Flags().BoolVar(&requireValidSig, "require-valid-sig", false, "Reject unsigned or invalidly signed payloads")
+		addKeyPassphraseFlags(decCmd, &keyPassFile, &promptKeyPass)
+		pgpCmd.AddCommand(decCmd)
 	}
-	encDirCmd.Flags().StringArrayVarP(&recipients, "recipient", "r", nil, "Recipient key fingerprint/ID")
-	encDirCmd.Flags().StringVar(&signerKey, "sign-as", "", "Optionally sign archive")
-	encDirCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output archive path")
-	encDirCmd.Flags().BoolVar(&armorOut, "armor", false, "ASCII-armored output")
-	pgpCmd.AddCommand(encDirCmd)
 
-	decDirCmd := &cobra.Command{
-		Use:   "decrypt-dir <encrypted-archive>",
-		Short: "Safely decrypt, authenticate, and extract an encrypted directory archive",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if outPath == "" {
-				return rc.emitFail(nil, errors.New("--output target directory is required"), nil)
-			}
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			res, err := svc.DecryptDirectory(cmd.Context(), args[0], outPath, "", "", true, nil)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(res, func(w io.Writer) {
-				writef(w, "Decrypted and extracted -> %s (%d archive bytes)\n", outPath, res.BytesWritten)
-			})
-		},
+	{
+		var keyPassFile string
+		var promptKeyPass bool
+		encDirCmd := &cobra.Command{
+			Use:   "encrypt-dir <src-dir>",
+			Short: "Archive a directory to tar.gz and encrypt it in a single streaming pipeline",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if strings.TrimSpace(signerKey) == "" && (strings.TrimSpace(keyPassFile) != "" || promptKeyPass) {
+					return rc.emitFail(nil, errors.New("--key-passphrase-file/--key-passphrase require --sign-as"), nil)
+				}
+				if outPath == "" {
+					outPath = strings.TrimRight(args[0], "/\\") + ".tar.gz.gpg"
+				}
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				var n int64
+				if strings.TrimSpace(signerKey) != "" {
+					n, err = callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (int64, error) {
+						return svc.EncryptDirectory(cmd.Context(), args[0], outPath, app.EncryptRequest{
+							Recipients:       recipients,
+							SignerKey:        signerKey,
+							SignerPassphrase: keyPass,
+							Armor:            armorOut,
+						}, nil)
+					})
+				} else {
+					n, err = svc.EncryptDirectory(cmd.Context(), args[0], outPath, app.EncryptRequest{
+						Recipients: recipients,
+						Armor:      armorOut,
+					}, nil)
+				}
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(map[string]any{"output": outPath, "bytes": n}, func(w io.Writer) {
+					writef(w, "Encrypted directory %s -> %s\n", args[0], outPath)
+				})
+			},
+		}
+		encDirCmd.Flags().StringArrayVarP(&recipients, "recipient", "r", nil, "Recipient key fingerprint/ID")
+		encDirCmd.Flags().StringVar(&signerKey, "sign-as", "", "Optionally sign archive")
+		encDirCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output archive path")
+		encDirCmd.Flags().BoolVar(&armorOut, "armor", false, "ASCII-armored output")
+		addKeyPassphraseFlags(encDirCmd, &keyPassFile, &promptKeyPass)
+		pgpCmd.AddCommand(encDirCmd)
 	}
-	decDirCmd.Flags().StringVarP(&outPath, "output", "o", "", "Target directory path (must not already exist)")
-	pgpCmd.AddCommand(decDirCmd)
+
+	{
+		var requireValidSig, promptKeyPass bool
+		var keyPassFile string
+		decDirCmd := &cobra.Command{
+			Use:   "decrypt-dir <encrypted-archive>",
+			Short: "Safely decrypt, authenticate, and extract an encrypted directory archive",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if outPath == "" {
+					return rc.emitFail(nil, errors.New("--output target directory is required"), nil)
+				}
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				res, err := callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (*pgp.DecryptResult, error) {
+					return svc.DecryptDirectory(cmd.Context(), args[0], outPath, keyPass, "", requireValidSig, nil)
+				})
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(res, func(w io.Writer) {
+					writef(w, "Decrypted and extracted -> %s (%d archive bytes)\n", outPath, res.BytesWritten)
+				})
+			},
+		}
+		decDirCmd.Flags().StringVarP(&outPath, "output", "o", "", "Target directory path (must not already exist)")
+		decDirCmd.Flags().BoolVar(&requireValidSig, "require-valid-sig", false, "Reject unsigned or invalidly signed archives")
+		addKeyPassphraseFlags(decDirCmd, &keyPassFile, &promptKeyPass)
+		pgpCmd.AddCommand(decDirCmd)
+	}
 
 	return pgpCmd
 }
@@ -416,39 +589,58 @@ func (rc *rootContext) newRPMCmd() *cobra.Command {
 	}
 
 	var keyID, subkeyID, outPath string
-	signCmd := &cobra.Command{
-		Use:   "sign <package.rpm>...",
-		Short: "Sign one or more RPM packages in pure Go",
-		Args:  cobra.MinimumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			if len(args) > 1 && outPath != "" {
-				return rc.emitFail(nil, errors.New("--output can only be used with a single RPM file"), nil)
-			}
-			results := make([]any, 0, len(args))
-			for _, f := range args {
-				res, err := svc.SignRPM(cmd.Context(), f, outPath, keyID, subkeyID, "")
+	{
+		var keyPassFile string
+		var promptKeyPass bool
+		signCmd := &cobra.Command{
+			Use:   "sign <package.rpm>...",
+			Short: "Sign one or more RPM packages in pure Go",
+			Args:  cobra.MinimumNArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				svc, err := rc.openService()
 				if err != nil {
-					return rc.emitFail(results, err, nil)
+					return rc.emitFail(nil, err, nil)
 				}
-				results = append(results, res)
-			}
-			return rc.emitOK(results, func(w io.Writer) {
-				writef(w, "Signed %d RPM package(s) cleanly.\n", len(results))
-			})
-		},
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				if len(args) > 1 && outPath != "" {
+					return rc.emitFail(nil, errors.New("--output can only be used with a single RPM file"), nil)
+				}
+				keyPass, err := resolveKeyPassphrase(keyPassFile, promptKeyPass)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				promptedFallback := false
+				results := make([]any, 0, len(args))
+				for _, f := range args {
+					res, err := svc.SignRPM(cmd.Context(), f, outPath, keyID, subkeyID, keyPass)
+					if err != nil && !promptedFallback && isKeyPassphraseRequired(err) && canPromptKeyPassphrase(keyPassFile, promptKeyPass) {
+						promptedFallback = true
+						var pErr error
+						keyPass, pErr = prompt.ReadSecret("Private key passphrase")
+						if pErr != nil {
+							return rc.emitFail(results, pErr, nil)
+						}
+						res, err = svc.SignRPM(cmd.Context(), f, outPath, keyID, subkeyID, keyPass)
+					}
+					if err != nil {
+						return rc.emitFail(results, err, nil)
+					}
+					results = append(results, res)
+				}
+				return rc.emitOK(results, func(w io.Writer) {
+					writef(w, "Signed %d RPM package(s) cleanly.\n", len(results))
+				})
+			},
+		}
+		signCmd.Flags().StringVar(&keyID, "key", "", "Signing key fingerprint/ID (defaults to Vault default)")
+		signCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional explicit signing subkey")
+		signCmd.Flags().StringVarP(&outPath, "output", "o", "", "Optional output RPM path (single file only)")
+		addKeyPassphraseFlags(signCmd, &keyPassFile, &promptKeyPass)
+		rpmCmd.AddCommand(signCmd)
 	}
-	signCmd.Flags().StringVar(&keyID, "key", "", "Signing key fingerprint/ID (defaults to Vault default)")
-	signCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional explicit signing subkey")
-	signCmd.Flags().StringVarP(&outPath, "output", "o", "", "Optional output RPM path (single file only)")
-	rpmCmd.AddCommand(signCmd)
 
 	verifyCmd := &cobra.Command{
 		Use:   "verify <package.rpm>...",
@@ -485,32 +677,39 @@ func (rc *rootContext) newRPMCmd() *cobra.Command {
 	}
 	rpmCmd.AddCommand(verifyCmd)
 
-	signRepomdCmd := &cobra.Command{
-		Use:   "sign-repomd <repomd.xml>",
-		Short: "Create repomd.xml.asc detached signature",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			sigPath, err := svc.SignRepomd(cmd.Context(), args[0], outPath, keyID, subkeyID, "")
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(map[string]any{"signature": sigPath}, func(w io.Writer) {
-				writef(w, "Signed repomd -> %s\n", sigPath)
-			})
-		},
+	{
+		var keyPassFile string
+		var promptKeyPass bool
+		signRepomdCmd := &cobra.Command{
+			Use:   "sign-repomd <repomd.xml>",
+			Short: "Create repomd.xml.asc detached signature",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				sigPath, err := callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (string, error) {
+					return svc.SignRepomd(cmd.Context(), args[0], outPath, keyID, subkeyID, keyPass)
+				})
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(map[string]any{"signature": sigPath}, func(w io.Writer) {
+					writef(w, "Signed repomd -> %s\n", sigPath)
+				})
+			},
+		}
+		signRepomdCmd.Flags().StringVar(&keyID, "key", "", "Signing key fingerprint/ID")
+		signRepomdCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional explicit signing subkey")
+		signRepomdCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output signature path (default <file>.asc)")
+		addKeyPassphraseFlags(signRepomdCmd, &keyPassFile, &promptKeyPass)
+		rpmCmd.AddCommand(signRepomdCmd)
 	}
-	signRepomdCmd.Flags().StringVar(&keyID, "key", "", "Signing key fingerprint/ID")
-	signRepomdCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional explicit signing subkey")
-	signRepomdCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output signature path (default <file>.asc)")
-	rpmCmd.AddCommand(signRepomdCmd)
 
 	return rpmCmd
 }
@@ -538,9 +737,9 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 		},
 	})
 
-	var layout, suite, codename, component, origin, label, desc, keyID, subkeyID, pubAsc, pubGpg string
+	var layout, suite, codename, component, origin, label, desc, keyID, subkeyID, pubAsc, pubGpg, keyPassFile string
 	var debSources []string
-	var copyDebs bool
+	var copyDebs, promptKeyPass bool
 	var validDays int
 	buildCmd := &cobra.Command{
 		Use:   "build-repo <repo-root>",
@@ -559,21 +758,23 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 			if validDays > 0 {
 				validFor = time.Duration(validDays) * 24 * time.Hour
 			}
-			res, err := svc.BuildAndSignAPTRepo(cmd.Context(), apt.BuildRepoOptions{
-				RepoRoot:        args[0],
-				DebSources:      debSources,
-				Layout:          apt.RepoLayout(layout),
-				Suite:           suite,
-				Codename:        codename,
-				Component:       component,
-				Origin:          origin,
-				Label:           label,
-				Description:     desc,
-				ValidFor:        validFor,
-				CopyDebsToPool:  copyDebs,
-				PubKeyArmorName: pubAsc,
-				PubKeyBinName:   pubGpg,
-			}, keyID, subkeyID, "")
+			res, err := callWithKeyPassphraseRetry(keyPassFile, promptKeyPass, func(keyPass string) (*apt.BuildRepoResult, error) {
+				return svc.BuildAndSignAPTRepo(cmd.Context(), apt.BuildRepoOptions{
+					RepoRoot:        args[0],
+					DebSources:      debSources,
+					Layout:          apt.RepoLayout(layout),
+					Suite:           suite,
+					Codename:        codename,
+					Component:       component,
+					Origin:          origin,
+					Label:           label,
+					Description:     desc,
+					ValidFor:        validFor,
+					CopyDebsToPool:  copyDebs,
+					PubKeyArmorName: pubAsc,
+					PubKeyBinName:   pubGpg,
+				}, keyID, subkeyID, keyPass)
+			})
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -596,6 +797,7 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 	buildCmd.Flags().StringVar(&pubGpg, "export-gpg", "", "Optional binary repo pubkey filename (e.g. repo.gpg)")
 	buildCmd.Flags().StringVar(&keyID, "key", "", "Signing key fingerprint/ID")
 	buildCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional explicit signing subkey")
+	addKeyPassphraseFlags(buildCmd, &keyPassFile, &promptKeyPass)
 	aptCmd.AddCommand(buildCmd)
 
 	var verifySuite string
@@ -678,7 +880,7 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 	backupCmd.AddCommand(expBakCmd)
 
 	var mode string
-	var rotateRec, resetTOTP bool
+	var rotateRec, resetTOTP, forceOverwrite bool
 	restoreCmd := &cobra.Command{
 		Use:   "restore <backup.mygogpg>",
 		Short: "Restore a Vault from a .mygogpg backup (normal, recovery_code, or offline_recovery_key)",
@@ -694,6 +896,7 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 				RotateRecoveryKey:      rotateRec,
 				ResetTOTP:              resetTOTP,
 				UpdateBackupIfWritable: true,
+				ForceOverwrite:         forceOverwrite,
 			}
 			switch opts.Mode {
 			case backup.ModeOfflineRoot:
@@ -733,6 +936,7 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 	restoreCmd.Flags().StringVar(&mode, "mode", string(backup.ModeNormal), "Restore mode: normal, recovery_code, offline_recovery_key")
 	restoreCmd.Flags().BoolVar(&rotateRec, "rotate-recovery-key", true, "Rotate offline recovery key on offline restore")
 	restoreCmd.Flags().BoolVar(&resetTOTP, "reset-totp", false, "Reset TOTP on offline restore")
+	restoreCmd.Flags().BoolVar(&forceOverwrite, "force", false, "Allow overwriting an already-initialized target vault")
 	backupCmd.AddCommand(restoreCmd)
 
 	return backupCmd

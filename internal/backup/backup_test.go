@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,6 +136,68 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 	})
 	if err != nil || r3.NewOfflineKey == "" || r3.NewTOTPSecret == "" || len(r3.NewRecoveryCodes) != 8 {
 		t.Fatalf("Restore(offline) failed: %+v err=%v", r3, err)
+	}
+
+	// Regression BUG-004: restoring over an already-initialized vault with ForceOverwrite=false MUST fail
+	// and leave the existing vault intact; ForceOverwrite=true succeeds and preserves timestamped audit.log!
+	existingAuditPath := s2.AuditPath()
+	if err := os.WriteFile(existingAuditPath, []byte("{\"action\":\"existing\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origSnap, err := s2.ReadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(RestoreOptions{
+		BackupPath:   backupPath,
+		TargetStore:  s2,
+		Mode:         ModeNormal,
+		Username:     "admin",
+		Password:     "MasterBackup#2026!",
+		SecondFactor: code,
+	}); err == nil {
+		t.Fatalf("BUG-004: expected Restore over initialized vault without ForceOverwrite to fail")
+	}
+	afterFailSnap, err := s2.ReadSnapshot()
+	if err != nil || afterFailSnap.Pointer.CommitSeq != origSnap.Pointer.CommitSeq {
+		t.Fatalf("BUG-004: rejected Restore mutated existing vault: %+v vs %+v", afterFailSnap, origSnap)
+	}
+
+	// Put a dummy audit log in a fresh export so inner.AuditLogBase64 is non-empty.
+	_ = os.WriteFile(s1.AuditPath(), []byte("{\"action\":\"from-backup\"}\n"), 0o600)
+	backupWithAuditPath := filepath.Join(backupDir, "vault-audit.mygogpg")
+	if _, err := Export(ExportOptions{
+		Store:              s1,
+		DataRootDir:        dataDir,
+		ProfileName:        p1.Name,
+		Password:           "MasterBackup#2026!",
+		TOTPCode:           code,
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
+		OutputPath:         backupWithAuditPath,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rForce, err := Restore(RestoreOptions{
+		BackupPath:     backupWithAuditPath,
+		TargetStore:    s2,
+		Mode:           ModeNormal,
+		Username:       "admin",
+		Password:       "MasterBackup#2026!",
+		SecondFactor:   code,
+		ForceOverwrite: true,
+	})
+	if err != nil {
+		t.Fatalf("Restore with ForceOverwrite=true failed: %v", err)
+	}
+	_ = rForce
+	matches, err := filepath.Glob(filepath.Join(v2Dir, "audit.log.pre-restore-*"))
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("BUG-004: expected timestamped audit.log.pre-restore-* file, got matches=%v err=%v", matches, err)
+	}
+	prevAudit, _ := os.ReadFile(matches[0])
+	if !strings.Contains(string(prevAudit), "existing") {
+		t.Fatalf("unexpected preserved audit log content: %q", string(prevAudit))
 	}
 }
 

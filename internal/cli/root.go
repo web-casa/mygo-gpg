@@ -44,6 +44,60 @@ type jsonEnvelope struct {
 	Error         string `json:"error,omitempty"`
 }
 
+type vaultInitResponse struct {
+	VaultID            string   `json:"vault_id"`
+	Username           string   `json:"username"`
+	KeyEpoch           uint64   `json:"key_epoch"`
+	CommitSeq          uint64   `json:"commit_seq"`
+	TOTPSecret         string   `json:"totp_secret"`
+	TOTPProvisionURL   string   `json:"totp_provision_url"`
+	RecoveryCodes      []string `json:"recovery_codes"`
+	OfflineRecoveryKey string   `json:"offline_recovery_key"`
+}
+
+func newVaultInitResponse(res *vault.InitResult) vaultInitResponse {
+	return vaultInitResponse{
+		VaultID:            res.Snapshot.Pointer.VaultID,
+		Username:           res.Snapshot.State.Username,
+		KeyEpoch:           res.Snapshot.State.KeyEpoch,
+		CommitSeq:          res.Snapshot.Pointer.CommitSeq,
+		TOTPSecret:         res.TOTPSecret,
+		TOTPProvisionURL:   res.TOTPProvisionURL,
+		RecoveryCodes:      res.RecoveryCodes,
+		OfflineRecoveryKey: res.OfflineRecoveryKey,
+	}
+}
+
+type vaultRecoverResponse struct {
+	VaultID               string   `json:"vault_id"`
+	Username              string   `json:"username"`
+	KeyEpoch              uint64   `json:"key_epoch"`
+	CommitSeq             uint64   `json:"commit_seq"`
+	InvalidatedHWSlots    []string `json:"invalidated_hw_slots"`
+	NewOfflineRecoveryKey string   `json:"new_offline_recovery_key,omitempty"`
+	NewTOTPSecret         string   `json:"new_totp_secret,omitempty"`
+	NewTOTPURL            string   `json:"new_totp_url,omitempty"`
+	NewRecoveryCodes      []string `json:"new_recovery_codes,omitempty"`
+}
+
+func newVaultRecoverResponse(res *vault.OfflineRecoveryResult) vaultRecoverResponse {
+	invSlots := res.InvalidatedHWSlots
+	if invSlots == nil {
+		invSlots = []string{}
+	}
+	return vaultRecoverResponse{
+		VaultID:               res.Snapshot.Pointer.VaultID,
+		Username:              res.Snapshot.State.Username,
+		KeyEpoch:              res.Snapshot.State.KeyEpoch,
+		CommitSeq:             res.Snapshot.Pointer.CommitSeq,
+		InvalidatedHWSlots:    invSlots,
+		NewOfflineRecoveryKey: res.NewRecoveryKey,
+		NewTOTPSecret:         res.NewTOTPSecret,
+		NewTOTPURL:            res.NewTOTPURL,
+		NewRecoveryCodes:      res.NewRecoveryCodes,
+	}
+}
+
 type rootContext struct {
 	dataDir    string
 	profile    string
@@ -450,7 +504,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			return rc.emitOK(res, func(w io.Writer) {
+			return rc.emitOK(newVaultInitResponse(res), func(w io.Writer) {
 				writef(w, "Initialized vault %s for %s\n", res.Snapshot.Pointer.VaultID, res.Snapshot.State.Username)
 				writef(w, "TOTP Secret:          %s\n", res.TOTPSecret)
 				writef(w, "TOTP URL:             %s\n", res.TOTPProvisionURL)
@@ -531,7 +585,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			return rc.emitOK(res, func(w io.Writer) {
+			return rc.emitOK(newVaultRecoverResponse(res), func(w io.Writer) {
 				writef(w, "Vault recovered (new key_epoch=%d).\n", res.Snapshot.State.KeyEpoch)
 				if res.NewRecoveryKey != "" {
 					writef(w, "New Offline Recovery Key: %s\n", res.NewRecoveryKey)

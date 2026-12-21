@@ -308,8 +308,8 @@ func (a *App) renderAPTTab() {
 			})
 		})
 
-		mui.Row().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
-			mui.Column().Style(s.Grow(1), s.Gap(5)).Children(func() {
+		mui.Row().Style(s.Gap(12), s.Width(s.Fill), s.Align(s.End)).Children(func() {
+			mui.Column().Style(s.Width(270), s.NoShrink(true), s.Gap(5)).Children(func() {
 				mui.Text(a.tr("pkg.apt.layout")).Style(stLabel)
 				mui.SelectNamed(a.aptLayout, []string{string(apt.LayoutStandard), string(apt.LayoutFlat)}, func(v string) string {
 					if v == string(apt.LayoutFlat) {
@@ -318,9 +318,10 @@ func (a *App) renderAPTTab() {
 					return i18n.T(a.lang.Get(), "pkg.apt.layout.standard")
 				}).Label(a.tr("pkg.apt.layout")).Style(s.Width(s.Fill))
 			})
-			uiFormField(a.tr("pkg.apt.out_dir"), func() {
+			mui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
+				mui.Text(a.tr("pkg.apt.out_dir")).Style(stLabel)
 				mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-					mui.TextInput(a.aptOutDir).Label(a.tr("pkg.apt.out_dir")).Style(s.Grow(1))
+					mui.TextInput(a.aptOutDir).Label(a.tr("pkg.apt.out_dir")).Style(s.Grow(1), s.MinWidth(0))
 					mui.Button(a.tr("common.browse_dir")).OnClick(func() {
 						a.openFileDialog(mygo.OpenDialogOptions{Title: a.t("pkg.apt.out_dir"), Directory: true}, func(paths []string) {
 							a.aptOutDir.Set(paths[0])

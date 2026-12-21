@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -127,6 +128,17 @@ func TestHighSecurityPerOpNeverCachesRootKeyInRAM(t *testing.T) {
 		t.Fatalf("CRITICAL P1-5: untrusted imported public key validated signature as OK!")
 	}
 
+	// Regression BUG-009: ExportBackup in HighSecurityPerOp mode MUST trigger hardware confirmation!
+	callsBeforeExp := mockHW.UnlockCalls
+	bakCode, _ := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
+	outBak := filepath.Join(t.TempDir(), "hs.mygogpg")
+	if _, err := svc.ExportBackup("StrongMasterPass#2026!", bakCode, initRes.OfflineRecoveryKey, outBak, false); err != nil {
+		t.Fatalf("ExportBackup with hardware confirmation failed: %v", err)
+	}
+	if mockHW.UnlockCalls != callsBeforeExp+1 {
+		t.Fatalf("BUG-009: ExportBackup in HighSecurityPerOp mode bypassed hardware confirmation! got %d want %d", mockHW.UnlockCalls-callsBeforeExp, 1)
+	}
+
 	// Regression Pi Shard3 P1-1: ChangePassword(rotateRootKey=true) in HighSecurityPerOp MUST prompt hardware first!
 	callsBeforePw := mockHW.UnlockCalls
 	if _, _, err := svc.ChangePassword(context.Background(), "StrongMasterPass#2026!", "RotatedMasterPass#2026!", true, ""); err != nil {
@@ -135,4 +147,7 @@ func TestHighSecurityPerOpNeverCachesRootKeyInRAM(t *testing.T) {
 	if mockHW.UnlockCalls != callsBeforePw+1 {
 		t.Fatalf("CRITICAL Pi P1-1: ChangePassword(rotateRootKey=true) bypassed hardware confirmation!")
 	}
+
+	// SetFIDO2PINProvider smoke check (must not panic with or without a FIDO2Provider registered).
+	svc.SetFIDO2PINProvider(func(ctx context.Context) (string, error) { return "1234", nil })
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/auth"
 	"github.com/web-casa/mygo-gpg/internal/backup"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/i18n"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/vault"
@@ -29,6 +30,7 @@ func (a *App) renderModals() {
 	a.renderRotateSubkeyModal()
 	a.renderRevokeSubkeyModal()
 	a.renderRemoveHWSlotModal()
+	a.renderFIDO2PINModal()
 	a.renderChangePasswordModal()
 	a.renderRotateTOTPModal()
 	a.renderRecoveryOutputModal()
@@ -652,6 +654,39 @@ func (a *App) renderRemoveHWSlotModal() {
 					}
 				})
 			})
+		})
+	})
+}
+
+func (a *App) renderFIDO2PINModal() {
+	mui.Dialog(a.modalFIDO2PINOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.fido2_pin.title")).Style(s.Width(420), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		mui.OnCleanup(func() {
+			a.fido2PINInput.Set("")
+			a.resolveFIDO2PIN("", hwunlock.ErrUserCanceled)
+		})
+
+		mui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+			mui.Icon(lucide.KeyRound()).Style(stIcon18, s.TextColor(s.Palette.Accent))
+			mui.Text(a.tr("modal.fido2_pin.title")).Style(stTitleLG)
+		})
+		mui.Text(a.tr("modal.fido2_pin.desc")).Style(stMuted)
+
+		uiFormField(a.tr("modal.fido2_pin.label"), func() {
+			mui.TextInput(a.fido2PINInput).
+				Password(true).
+				Placeholder(a.tr("modal.fido2_pin.placeholder")).
+				OnSubmit(func() { a.submitFIDO2PIN() }).
+				Label(a.tr("modal.fido2_pin.label")).
+				Style(s.Width(s.Fill))
+		})
+
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).OnClick(func() { a.cancelFIDO2PIN() })
+			mui.PrimaryButton(a.tr("modal.fido2_pin.submit")).
+				Disabled(func() bool { return len(a.fido2PINInput.Get()) == 0 }).
+				OnClick(func() { a.submitFIDO2PIN() })
 		})
 	})
 }

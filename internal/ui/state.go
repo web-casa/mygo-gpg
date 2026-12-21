@@ -18,6 +18,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/audit"
 	"github.com/web-casa/mygo-gpg/internal/backup"
 	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/i18n"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/rpm"
@@ -68,6 +69,9 @@ type App struct {
 	opMu     sync.Mutex
 	opGen    uint64 // Monotonic generation incremented on LockNow() / SwitchProfile() to reject stale async results
 	opCancel context.CancelFunc
+
+	pinMu     sync.Mutex
+	pinRespCh chan pinPromptResult
 
 	// Core navigation & chrome state
 	lang             *mui.Signal[i18n.Lang]
@@ -165,6 +169,7 @@ type App struct {
 	backupRestoreTOTP     *mui.Signal[string]
 	backupRestoreOffKey   *mui.Signal[string]
 	backupRestoreNewPwd   *mui.Signal[string]
+	restoreForceOverwrite *mui.Signal[bool]
 	backupStatusMsg       *mui.Signal[string]
 
 	// Audit & Settings Tab + Editable Settings Form
@@ -187,6 +192,8 @@ type App struct {
 	modalRotateSubMode   *mui.Signal[string] // "", "sign", "encrypt"
 	modalRevokeSubFpr    *mui.Signal[string]
 	modalRemoveHWSlotID  *mui.Signal[string]
+	modalFIDO2PINOpen    *mui.Signal[bool]
+	fido2PINInput        *mui.Signal[string]
 	modalChangePassOpen  *mui.Signal[bool]
 	modalRotateTOTPOpen  *mui.Signal[bool]
 	pendingTOTP          *mui.Signal[*app.PendingTOTPRotation]
@@ -303,6 +310,7 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		backupRestoreTOTP:     mui.NewSignal(""),
 		backupRestoreOffKey:   mui.NewSignal(""),
 		backupRestoreNewPwd:   mui.NewSignal(""),
+		restoreForceOverwrite: mui.NewSignal(false),
 		backupStatusMsg:       mui.NewSignal(""),
 
 		auditTab:        mui.NewSignal(0),
@@ -323,6 +331,8 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		modalRotateSubMode:   mui.NewSignal(""),
 		modalRevokeSubFpr:    mui.NewSignal(""),
 		modalRemoveHWSlotID:  mui.NewSignal(""),
+		modalFIDO2PINOpen:    mui.NewSignal(false),
+		fido2PINInput:        mui.NewSignal(""),
 		modalChangePassOpen:  mui.NewSignal(false),
 		modalRotateTOTPOpen:  mui.NewSignal(false),
 		pendingTOTP:          mui.NewSignal[*app.PendingTOTPRotation](nil),
@@ -342,10 +352,14 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		alertDeleteProfID:    mui.NewSignal(""),
 		alertDeleteProfName:  mui.NewSignal(""),
 	}
+	a.pal.Height = 368
 	a.syncPaletteLocale(lang)
 	a.clip = NewSecureClipboard(hooks.Clipboard, func() {
 		a.toastInfo(a.t("common.clipboard_cleared"))
 	})
+	if svc != nil {
+		svc.SetFIDO2PINProvider(a.PromptFIDO2PIN)
+	}
 	a.RefreshAll()
 	return a
 }
@@ -582,6 +596,7 @@ func (a *App) scheduleAutoLockTick(gen uint64) {
 }
 
 func (a *App) invalidateInFlightOps() {
+	a.resolveFIDO2PIN("", hwunlock.ErrUserCanceled)
 	a.opMu.Lock()
 	a.opGen++
 	cancel := a.opCancel
@@ -589,6 +604,97 @@ func (a *App) invalidateInFlightOps() {
 	a.opMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+type pinPromptResult struct {
+	pin string
+	err error
+}
+
+// resolveFIDO2PIN delivers the user's PIN response (or cancellation error) to the
+// waiting PromptFIDO2PIN caller, if any. Safe to call from any thread.
+func (a *App) resolveFIDO2PIN(pin string, err error) {
+	a.pinMu.Lock()
+	ch := a.pinRespCh
+	a.pinRespCh = nil
+	a.pinMu.Unlock()
+
+	if ch != nil {
+		select {
+		case ch <- pinPromptResult{pin: pin, err: err}:
+		default:
+		}
+	}
+}
+
+// submitFIDO2PIN submits the current masked PIN input, scrubs it, and closes the modal.
+// Must run on the UI main thread.
+func (a *App) submitFIDO2PIN() {
+	pin := a.fido2PINInput.Peek()
+	if len(pin) == 0 {
+		return
+	}
+	a.fido2PINInput.Set("")
+	a.modalFIDO2PINOpen.Set(false)
+	a.resolveFIDO2PIN(pin, nil)
+}
+
+// cancelFIDO2PIN cancels any pending FIDO2 PIN prompt, scrubs input, and closes the modal.
+// Must run on the UI main thread.
+func (a *App) cancelFIDO2PIN() {
+	a.fido2PINInput.Set("")
+	a.modalFIDO2PINOpen.Set(false)
+	a.resolveFIDO2PIN("", hwunlock.ErrUserCanceled)
+}
+
+// PromptFIDO2PIN opens the masked FIDO2 ClientPIN dialog on the UI thread and waits
+// for submission, cancellation, or context expiry without deadlocking the UI thread.
+func (a *App) PromptFIDO2PIN(ctx context.Context) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	respCh := make(chan pinPromptResult, 1)
+	a.pinMu.Lock()
+	if a.pinRespCh != nil {
+		a.pinMu.Unlock()
+		return "", errors.New("another FIDO2 PIN prompt is already active")
+	}
+	a.pinRespCh = respCh
+	a.pinMu.Unlock()
+
+	a.postUI(func() {
+		a.pinMu.Lock()
+		active := a.pinRespCh == respCh
+		a.pinMu.Unlock()
+		if !active {
+			return
+		}
+		a.fido2PINInput.Set("")
+		a.modalFIDO2PINOpen.Set(true)
+	})
+
+	select {
+	case res := <-respCh:
+		return res.pin, res.err
+	case <-ctx.Done():
+		a.pinMu.Lock()
+		stillActive := a.pinRespCh == respCh
+		if stillActive {
+			a.pinRespCh = nil
+		}
+		a.pinMu.Unlock()
+		if stillActive {
+			a.postUI(func() {
+				a.fido2PINInput.Set("")
+				a.modalFIDO2PINOpen.Set(false)
+			})
+		}
+		return "", ctx.Err()
 	}
 }
 
@@ -614,6 +720,7 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 	a.modalRotateSubMode.Set("")
 	a.modalRevokeSubFpr.Set("")
 	a.modalRemoveHWSlotID.Set("")
+	a.cancelFIDO2PIN()
 	a.modalChangePassOpen.Set(false)
 	a.modalRotateTOTPOpen.Set(false)
 	a.modalOfflineRecOpen.Set(false)
@@ -646,6 +753,7 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 	a.backupRestoreTOTP.Set("")
 	a.backupRestoreOffKey.Set("")
 	a.backupRestoreNewPwd.Set("")
+	a.restoreForceOverwrite.Set(false)
 	a.backupStatusMsg.Set("")
 	a.wkdResult.Set(nil)
 	a.pendingTOTP.Set(nil)

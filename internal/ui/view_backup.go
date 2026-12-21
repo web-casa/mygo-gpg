@@ -150,6 +150,8 @@ func (a *App) renderBackupView() {
 					})
 				})
 
+				uiCheckboxRow(a.restoreForceOverwrite, a.tr("backup.restore.force"))
+
 				mui.Button(a.tr("backup.restore.btn")).
 					Disabled(a.busy).
 					OnClick(func() {
@@ -169,6 +171,7 @@ func (a *App) renderBackupView() {
 							NewPassword:            a.backupRestoreNewPwd.Peek(),
 							ResetTOTP:              mode == backup.ModeOfflineRoot,
 							UpdateBackupIfWritable: true,
+							ForceOverwrite:         a.restoreForceOverwrite.Peek(),
 						}
 						a.runAsync("backup.restore.btn", func(ctx context.Context, post func(func())) error {
 							res, err := a.svc.RestoreBackup(ctx, opts)

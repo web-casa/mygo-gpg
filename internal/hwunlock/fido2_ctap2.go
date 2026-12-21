@@ -16,6 +16,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/web-casa/mygo-gpg/internal/crypto"
@@ -69,6 +70,7 @@ type FIDO2PINProvider func(ctx context.Context) (string, error)
 // FIDO2Provider implements cross-platform CTAP2 hmac-secret hardware unlock (TrustTierHardware).
 type FIDO2Provider struct {
 	opener      HIDOpener
+	pinMu       sync.RWMutex
 	pinProvider FIDO2PINProvider
 }
 
@@ -78,8 +80,22 @@ func NewFIDO2Provider(opener HIDOpener) *FIDO2Provider {
 
 // WithPINProvider configures an optional PIN callback for PIN-only FIDO2 security keys.
 func (p *FIDO2Provider) WithPINProvider(fn FIDO2PINProvider) *FIDO2Provider {
-	p.pinProvider = fn
+	p.SetPINProvider(fn)
 	return p
+}
+
+// SetPINProvider replaces the PIN callback safely for concurrent callers.
+func (p *FIDO2Provider) SetPINProvider(fn FIDO2PINProvider) {
+	p.pinMu.Lock()
+	p.pinProvider = fn
+	p.pinMu.Unlock()
+}
+
+func (p *FIDO2Provider) getPINProvider() FIDO2PINProvider {
+	p.pinMu.RLock()
+	fn := p.pinProvider
+	p.pinMu.RUnlock()
+	return fn
 }
 
 func (p *FIDO2Provider) Kind() SlotKind       { return SlotKindFIDO2HMACSecret }
@@ -140,12 +156,13 @@ func (p *FIDO2Provider) Enroll(ctx context.Context, vaultID string, keyEpoch uin
 		label = "FIDO2 Security Key (" + slotID[:8] + ")"
 	}
 
-	credID, err := ctap2MakeHMACSecretCredential(ctx, dev, cid, slotID, label, info, p.pinProvider)
+	pinProvider := p.getPINProvider()
+	credID, err := ctap2MakeHMACSecretCredential(ctx, dev, cid, slotID, label, info, pinProvider)
 	if err != nil {
 		return nil, err
 	}
 
-	hwSecret, err := ctap2GetHMACSecret(ctx, dev, cid, credID, salt, info, p.pinProvider)
+	hwSecret, err := ctap2GetHMACSecret(ctx, dev, cid, credID, salt, info, pinProvider)
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +229,7 @@ func (p *FIDO2Provider) Unlock(ctx context.Context, vaultID string, keyEpoch uin
 		return nil, errors.New("FIDO2 security key lacks user verification (UV) and ClientPIN")
 	}
 
-	hwSecret, err := ctap2GetHMACSecret(ctx, dev, cid, credID, salt, info, p.pinProvider)
+	hwSecret, err := ctap2GetHMACSecret(ctx, dev, cid, credID, salt, info, p.getPINProvider())
 	if err != nil {
 		return nil, err
 	}

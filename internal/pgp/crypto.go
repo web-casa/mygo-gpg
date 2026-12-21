@@ -324,8 +324,13 @@ func EncryptDirectory(ctx context.Context, srcDir, outputPath string, opts Encry
 
 // DecryptDirectorySafe first decrypts and fully authenticates the encrypted tar.gz into a private
 // staging file, then extracts it safely into a staging directory before atomic non-replacing commit.
-// If the message was signed and signature verification fails, auto-extraction is refused.
-func DecryptDirectorySafe(ctx context.Context, inputPath, targetDir string, opts DecryptOptions, requireValidSigIfSigned bool) (*DecryptResult, error) {
+// When requireValidSig is true, unsigned or invalid-signature archives are rejected during staging
+// before any extraction. Even when requireValidSig is false, signed archives with invalid/untrusted
+// signatures are refused.
+func DecryptDirectorySafe(ctx context.Context, inputPath, targetDir string, opts DecryptOptions, requireValidSig bool) (*DecryptResult, error) {
+	if requireValidSig {
+		opts.RequireValidSignature = true
+	}
 	parent := filepath.Dir(targetDir)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return nil, err
@@ -342,8 +347,8 @@ func DecryptDirectorySafe(ctx context.Context, inputPath, targetDir string, opts
 	if err != nil {
 		return nil, err
 	}
-	if requireValidSigIfSigned && res.IsSigned && !res.SignatureValid {
-		return res, fmt.Errorf("refusing to extract directory archive with invalid/untrusted signature: %s", res.SignatureError)
+	if (requireValidSig && !res.SignatureValid) || (res.IsSigned && !res.SignatureValid) {
+		return res, fmt.Errorf("refusing to extract directory archive with invalid/untrusted or missing signature: %s", res.SignatureError)
 	}
 
 	stageDir, err := os.MkdirTemp(parent, ".pgp-dirextract-*")
@@ -443,12 +448,9 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 			res.SignatureError = fmt.Sprintf("weak or disallowed signature hash algorithm: %s", md.Signature.Hash)
 		} else if md.SignedBy != nil && md.SignedBy.Entity != nil {
 			now := time.Now().UTC()
-			if md.SignedBy.Entity.Revoked(now) {
+			if status, reason := validateSignatureSemantics(md.Signature, md.SignedBy.Entity, md.SignedBy.PublicKey, now); status != "OK" {
 				res.SignatureValid = false
-				res.SignatureError = "signing key is revoked"
-			} else if primaryExpired(md.SignedBy.Entity, now) {
-				res.SignatureValid = false
-				res.SignatureError = "signing primary key is expired"
+				res.SignatureError = reason
 			} else {
 				res.SignatureValid = true
 			}

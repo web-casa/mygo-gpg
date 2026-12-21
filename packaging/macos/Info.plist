@@ -8,6 +8,8 @@
     <string>mygo-gpg</string>
     <key>CFBundleExecutable</key>
     <string>mygo-gpg</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.web-casa.mygo-gpg</string>
     <key>CFBundleInfoDictionaryVersion</key>

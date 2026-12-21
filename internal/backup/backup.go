@@ -88,6 +88,7 @@ type RestoreOptions struct {
 	RotateRecoveryKey       bool   // Optional for ModeOfflineRoot
 	ResetTOTP               bool   // Optional for ModeOfflineRoot
 	UpdateBackupIfWritable  bool   // When true and ModeRecovery, tries to mark recovery code used in regular writable backup file
+	ForceOverwrite          bool   // Required to overwrite an already-initialized target vault
 }
 
 type RestoreResult struct {
@@ -418,6 +419,10 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	if err != nil {
 		return nil, errors.New("failed to decrypt inner vault.enc")
 	}
+	if int64(len(plainVault)) > maxPayloadBytes {
+		crypto.ZeroBytes(plainVault)
+		return nil, fmt.Errorf("restored vault payload exceeds maximum allowed size (%d bytes)", maxPayloadBytes)
+	}
 	var payload vault.VaultPayload
 	unmarshalErr := json.Unmarshal(plainVault, &payload)
 	crypto.ZeroBytes(plainVault)
@@ -461,6 +466,9 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		targetAlreadyInit = true
 	} else if !errors.Is(sErr, vault.ErrVaultNotInitialized) {
 		return nil, fmt.Errorf("cannot safely inspect existing target vault before restore: %w", sErr)
+	}
+	if targetAlreadyInit && !opts.ForceOverwrite {
+		return nil, errors.New("target vault is already initialized; refusing to overwrite without ForceOverwrite")
 	}
 
 	var targetRootKey []byte
@@ -548,12 +556,21 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		} else {
 			auditPath := opts.TargetStore.AuditPath()
 			if existingAudit, statErr := os.Stat(auditPath); statErr == nil && existingAudit.Size() > 0 {
-				backupAuditPath := auditPath + ".pre-restore"
-				if prevBytes, rErr := fsutil.ReadFileLimited(auditPath, maxAuditBytes); rErr == nil {
-					if _, pErr := fsutil.WriteFileAtomic(backupAuditPath, prevBytes, 0o600); pErr == nil {
-						warnings = append(warnings, "previous audit.log preserved at audit.log.pre-restore before restoring backup audit history")
-					}
+				stamp := time.Now().UTC().Format("20060102-150405")
+				backupAuditName := fmt.Sprintf("audit.log.pre-restore-%s", stamp)
+				backupAuditPath := filepath.Join(filepath.Dir(auditPath), backupAuditName)
+				if _, colErr := os.Stat(backupAuditPath); colErr == nil {
+					backupAuditName = fmt.Sprintf("audit.log.pre-restore-%s-%09d", stamp, time.Now().UTC().Nanosecond())
+					backupAuditPath = filepath.Join(filepath.Dir(auditPath), backupAuditName)
 				}
+				prevBytes, rErr := fsutil.ReadFileLimited(auditPath, maxAuditBytes)
+				if rErr != nil {
+					return nil, fmt.Errorf("read existing audit.log before restore: %w", rErr)
+				}
+				if _, pErr := fsutil.WriteFileAtomic(backupAuditPath, prevBytes, 0o600); pErr != nil {
+					return nil, fmt.Errorf("preserve existing audit.log at %s: %w", backupAuditName, pErr)
+				}
+				warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before restoring backup audit history", backupAuditName))
 			}
 			if _, wErr := fsutil.WriteFileAtomic(auditPath, auditBytes, 0o600); wErr != nil {
 				warnings = append(warnings, fmt.Sprintf("could not restore audit.log: %v", wErr))

@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -514,6 +515,215 @@ func TestDragAndDropFilesIntoCryptoAndRPMViews(t *testing.T) {
 	tt.DropFiles(mui.Point{X: rpmBox.X + rpmBox.W/2, Y: rpmBox.Y + rpmBox.H/2}, "/tmp/a-1.0.x86_64.rpm", "/tmp/b-2.0.noarch.rpm", "/tmp/ignored.txt")
 	if got := a.rpmFiles.Peek(); len(got) != 2 {
 		t.Fatalf("expected 2 .rpm files queued (ignoring .txt), got %v", got)
+	}
+
+	assertNoReactivityBugs(t, tt)
+}
+
+func TestPromptFIDO2PINSubmitAndCancel(t *testing.T) {
+	a, _, _ := newTestApp(t, nil, "en-US")
+	tt := mui.NewTester(a.Render, 1200, 780)
+	tt.Frame()
+
+	type pinRes struct {
+		pin string
+		err error
+	}
+	waitOpen := func(want bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if a.modalFIDO2PINOpen.Peek() == want {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for modalFIDO2PINOpen=%t", want)
+	}
+	recv := func(ch <-chan pinRes) pinRes {
+		t.Helper()
+		select {
+		case r := <-ch:
+			return r
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for PromptFIDO2PIN result")
+			return pinRes{}
+		}
+	}
+
+	// 1. Successful submit + concurrent prompt rejection + input scrubbed.
+	ch := make(chan pinRes, 1)
+	go func() {
+		pin, err := a.PromptFIDO2PIN(context.Background())
+		ch <- pinRes{pin: pin, err: err}
+	}()
+	waitOpen(true)
+
+	if _, err := a.PromptFIDO2PIN(context.Background()); err == nil {
+		t.Fatal("expected concurrent PromptFIDO2PIN call to be rejected")
+	}
+
+	if err := tt.Click("FIDO2 PIN"); err != nil {
+		t.Fatalf("click FIDO2 PIN input: %v", err)
+	}
+	tt.Type("654321")
+	tt.Frame()
+	if err := tt.Click("Submit PIN"); err != nil {
+		t.Fatalf("click Submit PIN: %v", err)
+	}
+	tt.Frame()
+
+	if r := recv(ch); r.err != nil || r.pin != "654321" {
+		t.Fatalf("expected submitted PIN 654321, got pin=%q err=%v", r.pin, r.err)
+	}
+	if a.fido2PINInput.Peek() != "" || a.modalFIDO2PINOpen.Peek() {
+		t.Fatalf("PIN input must be scrubbed and modal closed after submit: input=%q open=%t",
+			a.fido2PINInput.Peek(), a.modalFIDO2PINOpen.Peek())
+	}
+
+	// 2. Cancel button returns ErrUserCanceled and scrubs input.
+	ch2 := make(chan pinRes, 1)
+	go func() {
+		pin, err := a.PromptFIDO2PIN(context.Background())
+		ch2 <- pinRes{pin: pin, err: err}
+	}()
+	waitOpen(true)
+	a.fido2PINInput.Set("999999")
+	tt.Frame()
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	tt.Frame()
+	if r := recv(ch2); !errors.Is(r.err, hwunlock.ErrUserCanceled) || r.pin != "" {
+		t.Fatalf("expected ErrUserCanceled on Cancel, got pin=%q err=%v", r.pin, r.err)
+	}
+	if a.fido2PINInput.Peek() != "" {
+		t.Fatalf("PIN input must be scrubbed after Cancel, got %q", a.fido2PINInput.Peek())
+	}
+
+	// 3. Escape key dismissal returns ErrUserCanceled and scrubs input.
+	ch3 := make(chan pinRes, 1)
+	go func() {
+		pin, err := a.PromptFIDO2PIN(context.Background())
+		ch3 <- pinRes{pin: pin, err: err}
+	}()
+	waitOpen(true)
+	a.fido2PINInput.Set("888888")
+	tt.Frame()
+	tt.Key(0, mui.KeyEscape)
+	tt.Frame()
+	if r := recv(ch3); !errors.Is(r.err, hwunlock.ErrUserCanceled) || r.pin != "" {
+		t.Fatalf("expected ErrUserCanceled on Escape, got pin=%q err=%v", r.pin, r.err)
+	}
+	if a.fido2PINInput.Peek() != "" {
+		t.Fatalf("PIN input must be scrubbed after Escape, got %q", a.fido2PINInput.Peek())
+	}
+
+	// 4. Context cancellation returns context.Canceled and closes modal.
+	ctx, cancel := context.WithCancel(context.Background())
+	ch4 := make(chan pinRes, 1)
+	go func() {
+		pin, err := a.PromptFIDO2PIN(ctx)
+		ch4 <- pinRes{pin: pin, err: err}
+	}()
+	waitOpen(true)
+	a.fido2PINInput.Set("777777")
+	cancel()
+	if r := recv(ch4); !errors.Is(r.err, context.Canceled) || r.pin != "" {
+		t.Fatalf("expected context.Canceled, got pin=%q err=%v", r.pin, r.err)
+	}
+	waitOpen(false)
+	if a.fido2PINInput.Peek() != "" {
+		t.Fatalf("PIN input must be scrubbed after ctx cancel, got %q", a.fido2PINInput.Peek())
+	}
+
+	// 5. LockNow cancels pending PIN prompt cleanly with ErrUserCanceled.
+	ch5 := make(chan pinRes, 1)
+	go func() {
+		pin, err := a.PromptFIDO2PIN(context.Background())
+		ch5 <- pinRes{pin: pin, err: err}
+	}()
+	waitOpen(true)
+	a.LockNow()
+	tt.Frame()
+	if r := recv(ch5); !errors.Is(r.err, hwunlock.ErrUserCanceled) || r.pin != "" {
+		t.Fatalf("expected ErrUserCanceled on LockNow, got pin=%q err=%v", r.pin, r.err)
+	}
+
+	assertNoReactivityBugs(t, tt)
+}
+
+func TestVisualAndBackupForceRegressions(t *testing.T) {
+	a, svc, _ := newTestApp(t, nil, "en-US")
+	tt := mui.NewTester(a.Render, 1180, 760)
+	tt.Frame()
+
+	// Empty data-dir shows Default placeholder instead of blank profile select.
+	if !tt.HasText("Default") {
+		t.Fatalf("expected Default placeholder on empty data-dir, texts=%v", tt.Texts())
+	}
+	if a.pal.Height < 360 {
+		t.Fatalf("command palette height too small for 7 commands: %v", a.pal.Height)
+	}
+
+	// Welcome dual-card bottom button Y parity in EN.
+	b1, ok1 := tt.Find("Initialize Vault")
+	b2, ok2 := tt.Find("Migrate .gpgvault")
+	if !ok1 || !ok2 {
+		t.Fatalf("welcome buttons not found: ok1=%t ok2=%t", ok1, ok2)
+	}
+	if b1.Y+b1.H != b2.Y+b2.H || b1.Y != b2.Y {
+		t.Fatalf("EN welcome card buttons misaligned: b1=%+v b2=%+v", b1, b2)
+	}
+
+	// Check ZH welcome card parity & Default placeholder.
+	a.SetLanguage(i18n.LangZH)
+	tt.Frame()
+	if !tt.HasText("默认配置") {
+		t.Fatalf("expected 默认配置 placeholder on empty data-dir in zh-CN, texts=%v", tt.Texts())
+	}
+	zb1, zok1 := tt.Find("开始初始化")
+	zb2, zok2 := tt.Find("导入旧版备份")
+	if !zok1 || !zok2 {
+		t.Fatalf("ZH welcome buttons not found: ok1=%t ok2=%t", zok1, zok2)
+	}
+	if zb1.Y+zb1.H != zb2.Y+zb2.H || zb1.Y != zb2.Y {
+		t.Fatalf("ZH welcome card buttons misaligned: zb1=%+v zb2=%+v", zb1, zb2)
+	}
+
+	// Initialize vault, lock it, and verify locked card secondary buttons are stacked without overflow.
+	a.SetLanguage(i18n.LangEN)
+	if _, err := svc.InitVault(vault.InitOptions{
+		Username: "uivault",
+		Password: "Strong-UI-Password-2026!",
+	}); err != nil {
+		t.Fatalf("InitVault: %v", err)
+	}
+	svc.Lock()
+	a.RefreshAll()
+	tt.Frame()
+
+	rBtn, rok := tt.Find("Use One-Time Recovery Code")
+	oBtn, ook := tt.Find("Recover with Offline Recovery Key")
+	if !rok || !ook {
+		t.Fatalf("locked card recovery buttons not found: rok=%t ook=%t texts=%v", rok, ook, tt.Texts())
+	}
+	if oBtn.Y <= rBtn.Y {
+		t.Fatalf("expected recovery buttons stacked vertically, got rBtn=%+v oBtn=%+v", rBtn, oBtn)
+	}
+	if rBtn.W != oBtn.W || rBtn.X != oBtn.X {
+		t.Fatalf("expected stacked recovery buttons aligned full card width, got rBtn=%+v oBtn=%+v", rBtn, oBtn)
+	}
+
+	// Verify Backup restoreForceOverwrite default=false and resets on LockNow.
+	if a.restoreForceOverwrite.Peek() {
+		t.Fatal("restoreForceOverwrite must default to false")
+	}
+	a.restoreForceOverwrite.Set(true)
+	a.LockNow()
+	if a.restoreForceOverwrite.Peek() {
+		t.Fatal("restoreForceOverwrite must reset to false on LockNow")
 	}
 
 	assertNoReactivityBugs(t, tt)

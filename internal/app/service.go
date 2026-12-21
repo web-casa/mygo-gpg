@@ -78,6 +78,13 @@ func (s *Service) HWRegistry() *hwunlock.Registry {
 	return s.hwRegistry
 }
 
+// SetFIDO2PINProvider registers an interactive PIN callback for PIN-only CTAP2 FIDO2 devices.
+func (s *Service) SetFIDO2PINProvider(fn hwunlock.FIDO2PINProvider) {
+	if s.hwRegistry != nil {
+		s.hwRegistry.SetFIDO2PINProvider(fn)
+	}
+}
+
 // HasRootKeyInMemory reports whether raw rootKey material is currently resident in memory.
 // Must ALWAYS be false when locked or when High-Security Per-Operation mode is enabled.
 func (s *Service) HasRootKeyInMemory() bool {
@@ -759,9 +766,18 @@ func (s *Service) RemoveHardwareSlot(ctx context.Context, slotID string, comprom
 func (s *Service) ExportBackup(password, totpCode, offlineRecoveryKey, outputPath string, overwrite bool) (*backup.ExportResult, error) {
 	s.mu.Lock()
 	prof, store, err := s.ensureActiveStoreLocked()
+	hwSlotID := s.highSecSlotID
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if snap, sErr := store.ReadSnapshot(); sErr == nil && snap.State.Settings.HighSecurityPerOp {
+		hwRes, hwErr := store.UnlockWithHardware(context.Background(), s.hwRegistry, hwSlotID, "Confirm exporting backup from High-Security vault", true)
+		if hwErr != nil {
+			s.auditLog(store, snap.State.Username, "backup.export", "error", map[string]string{"error": hwErr.Error()})
+			return nil, hwErr
+		}
+		crypto.ZeroBytes(hwRes.RootKey)
 	}
 	res, err := backup.Export(backup.ExportOptions{
 		Store:              store,

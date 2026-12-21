@@ -280,9 +280,11 @@ jobs:
 
           DEB_ROOT="$(mktemp -d)"
           trap 'rm -rf "$DEB_ROOT"' EXIT
-          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
           cp dist-linux/mygo-gpg dist-linux/mygo-gpg-cli "$DEB_ROOT/usr/bin/"
           chmod 0755 "$DEB_ROOT/usr/bin/mygo-gpg" "$DEB_ROOT/usr/bin/mygo-gpg-cli"
+          cp packaging/icons/mygo-gpg-256.png "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/mygo-gpg.png"
+          chmod 0644 "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/mygo-gpg.png"
           cat > "$DEB_ROOT/DEBIAN/control" <<EOF
           Package: mygo-gpg
           Version: ${VER}
@@ -298,6 +300,7 @@ jobs:
           Name=mygo-gpg
           Comment=OpenPGP Vault & Package Signer
           Exec=/usr/bin/mygo-gpg
+          Icon=mygo-gpg
           Terminal=false
           Categories=Security;Utility;Development;
           EOF

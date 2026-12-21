@@ -107,6 +107,24 @@ func (r *Registry) Register(p Provider) {
 	r.providers[p.Kind()] = p
 }
 
+// SetFIDO2PINProvider registers an interactive PIN prompt on any registered CTAP2 FIDO2Provider.
+func (r *Registry) SetFIDO2PINProvider(fn FIDO2PINProvider) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	var targets []*FIDO2Provider
+	for _, p := range r.providers {
+		if fp, ok := p.(*FIDO2Provider); ok {
+			targets = append(targets, fp)
+		}
+	}
+	r.mu.RUnlock()
+	for _, fp := range targets {
+		fp.SetPINProvider(fn)
+	}
+}
+
 func (r *Registry) Get(kind SlotKind) (Provider, error) {
 	if r == nil {
 		return nil, fmt.Errorf("%w: %s", ErrProviderUnavailable, kind)

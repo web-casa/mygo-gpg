@@ -854,6 +854,9 @@ func readParsedHeader(r io.Reader, pad8 bool) (*parsedHeader, error) {
 			end = int(end64)
 		} else {
 			// NUL-terminated string / string array / i18n string
+			if int(item.Count) > dataSize-int(item.Offset) {
+				return nil, fmt.Errorf("RPM string tag %d count exceeds remaining header bytes", item.Tag)
+			}
 			end = int(item.Offset)
 			for range int(item.Count) {
 				rel := bytes.IndexByte(data[end:dataSize], 0)

@@ -3,6 +3,9 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/web-casa/mygo-gpg/internal/auth"
@@ -144,8 +148,17 @@ type Snapshot struct {
 
 // Store manages one Vault directory using immutable generation commits under .lock.
 type Store struct {
-	vaultID  string
-	vaultDir string
+	vaultID   string
+	vaultDir  string
+	guardOnce sync.Once
+	totpGuard *auth.TOTPReplayGuard
+}
+
+func (s *Store) totpReplayGuard() *auth.TOTPReplayGuard {
+	s.guardOnce.Do(func() {
+		s.totpGuard = auth.NewTOTPReplayGuard()
+	})
+	return s.totpGuard
 }
 
 func NewStore(vaultID, vaultDir string) (*Store, error) {
@@ -156,7 +169,11 @@ func NewStore(vaultID, vaultDir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{vaultID: vaultID, vaultDir: abs}, nil
+	return &Store{
+		vaultID:   vaultID,
+		vaultDir:  abs,
+		totpGuard: auth.NewTOTPReplayGuard(),
+	}, nil
 }
 
 func vaultLockAndTombstonePaths(vaultDir, vaultID string) (lockPath, tombstonePath string) {
@@ -182,8 +199,29 @@ func (s *Store) AuditPath() string { return filepath.Join(s.vaultDir, "audit.log
 func (s *Store) currentPath() string {
 	return filepath.Join(s.vaultDir, "CURRENT")
 }
+func (s *Store) highWaterPath() string {
+	return filepath.Join(s.vaultDir, "highwater.json")
+}
 func (s *Store) generationsDir() string {
 	return filepath.Join(s.vaultDir, "generations")
+}
+
+type highWaterMark struct {
+	VaultID   string `json:"vault_id"`
+	KeyEpoch  uint64 `json:"key_epoch"`
+	CommitSeq uint64 `json:"commit_seq"`
+	Tag       string `json:"tag"`
+}
+
+func computeHighWaterTag(rootKey []byte, vaultID string, keyEpoch, commitSeq uint64) (string, error) {
+	macKey, err := crypto.DeriveHKDF(rootKey, nil, []byte("mygogpg-highwater-v1"), 32)
+	if err != nil {
+		return "", err
+	}
+	defer crypto.ZeroBytes(macKey)
+	mac := hmac.New(sha256.New, macKey)
+	mac.Write(crypto.BuildAAD("mygogpg-highwater-v1", vaultID, strconv.FormatUint(keyEpoch, 10), strconv.FormatUint(commitSeq, 10)))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 func (s *Store) WithLock(fn func() error) error {
@@ -240,9 +278,9 @@ func StatePolicyDigest(state State) string {
 	sort.Slice(slots, func(i, j int) bool {
 		return slots[i].SlotID < slots[j].SlotID
 	})
-	fields := make([]string, 0, 10+len(slots)*5)
+	fields := make([]string, 0, 24+len(slots)*5)
 	fields = append(fields,
-		"policy-v2",
+		"policy-v3",
 		state.Username,
 		strconv.FormatBool(state.Settings.HighSecurityPerOp),
 		strconv.Itoa(state.Settings.AutoLockMinutes),
@@ -250,6 +288,21 @@ func StatePolicyDigest(state State) string {
 		strconv.FormatBool(state.Settings.CloseToTray),
 		strconv.Itoa(state.Settings.ExpiryWarnDays),
 		state.Settings.Language,
+		state.PasswordSlot.Salt,
+		state.PasswordSlot.Blob.Nonce,
+		state.PasswordSlot.Blob.Ciphertext,
+		strconv.FormatUint(uint64(state.PasswordSlot.Params.Time), 10),
+		strconv.FormatUint(uint64(state.PasswordSlot.Params.Memory), 10),
+		strconv.FormatUint(uint64(state.PasswordSlot.Params.Threads), 10),
+		strconv.FormatUint(uint64(state.PasswordSlot.Params.KeyLen), 10),
+		state.RecoverySlot.Salt,
+		state.RecoverySlot.Blob.Nonce,
+		state.RecoverySlot.Blob.Ciphertext,
+		strconv.FormatUint(uint64(state.RecoverySlot.Params.Time), 10),
+		strconv.FormatUint(uint64(state.RecoverySlot.Params.Memory), 10),
+		strconv.FormatUint(uint64(state.RecoverySlot.Params.Threads), 10),
+		strconv.FormatUint(uint64(state.RecoverySlot.Params.KeyLen), 10),
+		state.RecoveryKeyHint,
 		strconv.Itoa(len(slots)),
 	)
 	for _, sl := range slots {
@@ -288,7 +341,7 @@ type InitResult struct {
 	TOTPProvisionURL   string
 	RecoveryCodes      []string
 	OfflineRecoveryKey string
-	RootKey            []byte // Caller must ZeroBytes when done (or drop in high-sec mode).
+	RootKey            []byte `json:"-"` // Caller must ZeroBytes when done (or drop in high-sec mode).
 }
 
 // Init creates generation 1 for a brand-new vault.
@@ -553,11 +606,44 @@ func (s *Store) decryptPayloadFromBytes(snap *Snapshot, encBytes, rootKey []byte
 	}
 	defer crypto.ZeroBytes(plain)
 
+	if err := s.verifyHighWaterMark(snap, rootKey); err != nil {
+		return nil, err
+	}
+
 	var payload VaultPayload
 	if err := json.Unmarshal(plain, &payload); err != nil {
 		return nil, fmt.Errorf("parse decrypted vault payload: %w", err)
 	}
 	return &payload, nil
+}
+
+func (s *Store) verifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
+	hwRaw, hwErr := readRegularNoSymlink(s.highWaterPath(), maxStateFileBytes)
+	if hwErr != nil {
+		if errors.Is(hwErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect vault high-water mark: %w", hwErr)
+	}
+	var hw highWaterMark
+	if err := json.Unmarshal(hwRaw, &hw); err != nil || hw.VaultID != s.vaultID {
+		return nil
+	}
+	expectedTag, err := computeHighWaterTag(rootKey, hw.VaultID, hw.KeyEpoch, hw.CommitSeq)
+	if err != nil {
+		return nil
+	}
+	gotBytes, err1 := base64.StdEncoding.DecodeString(hw.Tag)
+	expBytes, err2 := base64.StdEncoding.DecodeString(expectedTag)
+	if err1 != nil || err2 != nil || !hmac.Equal(gotBytes, expBytes) {
+		// Different epoch rootKey (or invalid tag): allow higher epochs to advance.
+		return nil
+	}
+	if snap.State.KeyEpoch < hw.KeyEpoch || (snap.State.KeyEpoch == hw.KeyEpoch && snap.Pointer.CommitSeq < hw.CommitSeq) {
+		return fmt.Errorf("vault rollback detected: epoch=%d seq=%d is behind high-water mark epoch=%d seq=%d",
+			snap.State.KeyEpoch, snap.Pointer.CommitSeq, hw.KeyEpoch, hw.CommitSeq)
+	}
+	return nil
 }
 
 // DecryptPayload decrypts the current generation's vault.enc using rootKey.
@@ -579,7 +665,7 @@ func (s *Store) DecryptPayload(rootKey []byte) (*Snapshot, *VaultPayload, error)
 type UnlockResult struct {
 	Snapshot         *Snapshot
 	Payload          *VaultPayload
-	RootKey          []byte
+	RootKey          []byte `json:"-"`
 	UsedRecoveryCode bool
 	RemainingCodes   int
 	UsedHardwareSlot *HardwareSlotSummary
@@ -608,7 +694,13 @@ func (s *Store) UnlockWithPassword(username, password, secondFactor string) (*Un
 		}
 
 		usedRecovery := false
-		if !auth.ValidateTOTP(payload.TOTPSecret, secondFactor) {
+		now := time.Now().UTC()
+		if auth.ValidateTOTP(payload.TOTPSecret, secondFactor) {
+			if !s.totpReplayGuard().CheckAndMark("vault.unlock", payload.TOTPSecret, secondFactor, now) {
+				crypto.ZeroBytes(rootKey)
+				return ErrInvalidSecondFactor
+			}
+		} else {
 			matched, updatedCodes, recErr := auth.ConsumeRecoveryCode(payload.RecoveryCodes, secondFactor)
 			if recErr != nil {
 				crypto.ZeroBytes(rootKey)
@@ -620,7 +712,7 @@ func (s *Store) UnlockWithPassword(username, password, secondFactor string) (*Un
 			}
 			usedRecovery = true
 			payload.RecoveryCodes = updatedCodes
-			snap.State.UpdatedAt = time.Now().UTC()
+			snap.State.UpdatedAt = now
 			newSnap, commitErr := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, snap.State, *payload, rootKey, false)
 			if commitErr != nil {
 				crypto.ZeroBytes(rootKey)
@@ -739,6 +831,10 @@ func (s *Store) MutatePayload(rootKey []byte, expectedCommitSeq uint64, mutateFn
 // MutatePayloadWithRegistry behaves like MutatePayload and cross-checks hardware provider availability
 // and TrustTierHardware via registry whenever HighSecurityPerOp is enabled.
 func (s *Store) MutatePayloadWithRegistry(rootKey []byte, expectedCommitSeq uint64, registry *hwunlock.Registry, mutateFn func(state *State, payload *VaultPayload) error) (*Snapshot, *VaultPayload, error) {
+	return s.mutatePayloadWithOptions(rootKey, expectedCommitSeq, registry, false, mutateFn)
+}
+
+func (s *Store) mutatePayloadWithOptions(rootKey []byte, expectedCommitSeq uint64, registry *hwunlock.Registry, forcePurge bool, mutateFn func(state *State, payload *VaultPayload) error) (*Snapshot, *VaultPayload, error) {
 	var newSnap *Snapshot
 	var updatedPayload *VaultPayload
 	err := s.WithLock(func() error {
@@ -762,7 +858,8 @@ func (s *Store) MutatePayloadWithRegistry(rootKey []byte, expectedCommitSeq uint
 		}
 		stateCopy.Settings = sanitizeSettings(stateCopy.Settings)
 		stateCopy.UpdatedAt = time.Now().UTC()
-		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, false)
+		purgePrior := forcePurge || (!snap.State.Settings.HighSecurityPerOp && stateCopy.Settings.HighSecurityPerOp)
+		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, purgePrior)
 		if err != nil {
 			return err
 		}
@@ -860,7 +957,7 @@ func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKe
 		stateCopy.PasswordSlot = pwSlot
 		stateCopy.UpdatedAt = time.Now().UTC()
 
-		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, nextRootKey, rotateRootKey)
+		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, nextRootKey, true)
 		if err != nil {
 			crypto.ZeroBytes(nextRootKey)
 			return err
@@ -881,7 +978,7 @@ type OfflineRecoveryOptions struct {
 
 type OfflineRecoveryResult struct {
 	Snapshot           *Snapshot
-	RootKey            []byte
+	RootKey            []byte `json:"-"`
 	NewRecoveryKey     string
 	NewTOTPSecret      string
 	NewTOTPURL         string
@@ -1147,7 +1244,7 @@ func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Regis
 		}
 		stateCopy.HardwareSlots = remaining
 		stateCopy.UpdatedAt = time.Now().UTC()
-		c, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, false)
+		c, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, true)
 		if err != nil {
 			return err
 		}
@@ -1182,7 +1279,7 @@ func (s *Store) RotateRecoveryCodes(rootKey []byte, rotateOfflineKey bool) (*Sna
 			return nil, nil, "", err
 		}
 	}
-	snap, _, err := s.MutatePayload(rootKey, 0, func(state *State, payload *VaultPayload) error {
+	snap, _, err := s.mutatePayloadWithOptions(rootKey, 0, nil, true, func(state *State, payload *VaultPayload) error {
 		payload.RecoveryCodes = records
 		if rotateOfflineKey {
 			recSlot, err := crypto.WrapKeyWithAAD(auth.CanonicalOfflineRecoveryKey(newOffline), rootKey, recoverySlotAAD(s.vaultID, state.KeyEpoch))
@@ -1359,6 +1456,23 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 	if syncWarn != nil {
 		syncWarnStr = syncWarn.Error()
 	}
+
+	tag, tagErr := computeHighWaterTag(rootKey, s.vaultID, state.KeyEpoch, commitSeq)
+	if tagErr != nil {
+		return nil, fmt.Errorf("compute high-water mark tag: %w", tagErr)
+	}
+	hw := highWaterMark{
+		VaultID:   s.vaultID,
+		KeyEpoch:  state.KeyEpoch,
+		CommitSeq: commitSeq,
+		Tag:       tag,
+	}
+	if hwWarn, hwErr := fsutil.WriteJSONAtomic(s.highWaterPath(), hw, 0o600); hwErr != nil {
+		return nil, fmt.Errorf("persist high-water mark: %w", hwErr)
+	} else if hwWarn != nil && syncWarnStr == "" {
+		syncWarnStr = hwWarn.Error()
+	}
+
 	// Always purge prior key_epoch generations on epoch rotation (security requirement),
 	// and prune normally when directory fsync succeeded or is natively unsupported on the host OS
 	// (e.g. unprivileged Windows NTFS where ReplaceFileAtomic already uses MOVEFILE_WRITE_THROUGH).
@@ -1386,7 +1500,14 @@ func (s *Store) pruneOldGenerationsUnlocked(currentGen string, purgeAllPrior boo
 			gens = append(gens, e.Name())
 		}
 	}
-	sort.Strings(gens)
+	sort.Slice(gens, func(i, j int) bool {
+		si, oki := parseGenSeq(gens[i])
+		sj, okj := parseGenSeq(gens[j])
+		if oki && okj && si != sj {
+			return si < sj
+		}
+		return gens[i] < gens[j]
+	})
 	var toDelete []string
 	if purgeAllPrior {
 		toDelete = gens
@@ -1402,6 +1523,17 @@ func (s *Store) pruneOldGenerationsUnlocked(currentGen string, purgeAllPrior boo
 		}
 		_ = os.RemoveAll(filepath.Join(s.generationsDir(), g))
 	}
+}
+
+func parseGenSeq(name string) (uint64, bool) {
+	if !strings.HasPrefix(name, "gen-") {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(strings.TrimPrefix(name, "gen-"), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return seq, true
 }
 
 func buildIndex(state State, payload VaultPayload, commitSeq uint64, now time.Time) VaultIndex {

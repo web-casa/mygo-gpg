@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pquerna/otp/totp"
@@ -46,6 +47,56 @@ func GenerateTOTPSecret(issuer, username string) (secret string, provisioningURL
 
 func ValidateTOTP(secret, code string) bool {
 	return totp.Validate(strings.TrimSpace(code), secret)
+}
+
+const totpReplayRetention = 180 * time.Second
+
+// TOTPReplayGuard prevents replay of the same TOTP code within the same 30-second step per scope.
+type TOTPReplayGuard struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+func NewTOTPReplayGuard() *TOTPReplayGuard {
+	return &TOTPReplayGuard{seen: make(map[string]time.Time)}
+}
+
+// CheckAndMark records (scope, sha256(secret||code||step)) and returns false if already seen
+// within the retention window. Entries older than 180 seconds are automatically cleaned up.
+func (g *TOTPReplayGuard) CheckAndMark(scope, secret, code string, now time.Time) bool {
+	if g == nil {
+		return true
+	}
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return false
+	}
+	now = now.UTC()
+	step := now.Unix() / 30
+	h := sha256.New()
+	_, _ = h.Write([]byte(secret))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(trimmed))
+	_, _ = h.Write([]byte{0})
+	_, _ = fmt.Fprintf(h, "%d", step)
+	key := scope + ":" + fmt.Sprintf("%x", h.Sum(nil))
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.seen == nil {
+		g.seen = make(map[string]time.Time)
+	}
+	cutoff := now.Add(-totpReplayRetention)
+	for k, ts := range g.seen {
+		if ts.Before(cutoff) {
+			delete(g.seen, k)
+		}
+	}
+	if _, exists := g.seen[key]; exists {
+		return false
+	}
+	g.seen[key] = now
+	return true
 }
 
 // RenderQRCodePNG generates a PNG QR code image for TOTP enrollment or public fingerprint sharing.

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -495,4 +496,35 @@ func serializeMainHeaderForTest(t *testing.T, entries map[int]headerEntry) []byt
 	}
 	exactLen := 16 + int(intro.Entries)*16 + int(intro.Size)
 	return padded[:exactLen]
+}
+
+func TestReadParsedHeaderRejectsHugeStringTagCount(t *testing.T) {
+	var buf bytes.Buffer
+	intro := headerIntro{
+		Magic:   rpmHeaderMagic,
+		Entries: 1,
+		Size:    4,
+	}
+	if err := binary.Write(&buf, binary.BigEndian, &intro); err != nil {
+		t.Fatal(err)
+	}
+	item := headerIndexEntry{
+		Tag:      1000,
+		DataType: rpmTypeStringArray,
+		Offset:   0,
+		Count:    math.MaxInt32,
+	}
+	if err := binary.Write(&buf, binary.BigEndian, &item); err != nil {
+		t.Fatal(err)
+	}
+	buf.Write([]byte{'a', 0, 'b', 0})
+
+	start := time.Now()
+	_, err := readParsedHeader(&buf, false)
+	if err == nil || !strings.Contains(err.Error(), "exceeds remaining header bytes") {
+		t.Fatalf("expected instant rejection for huge string tag count, got err=%v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("readParsedHeader took too long on crafted huge Count: %v", time.Since(start))
+	}
 }

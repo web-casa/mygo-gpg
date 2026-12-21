@@ -19,11 +19,19 @@ func buildTestDeb(t *testing.T, dir, pkgName, version, arch, compression string)
 		t.Skip("dpkg-deb not installed on host")
 	}
 	root := filepath.Join(dir, pkgName+"-"+version+"-"+arch+"-"+compression)
-	if err := os.MkdirAll(filepath.Join(root, "DEBIAN"), 0o755); err != nil {
+	debianDir := filepath.Join(root, "DEBIAN")
+	if err := os.MkdirAll(debianDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, "usr", "share", pkgName), 0o755); err != nil {
+	shareDir := filepath.Join(root, "usr", "share", pkgName)
+	if err := os.MkdirAll(shareDir, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	// Explicitly enforce 0755 permissions so dpkg-deb succeeds even under umask 077.
+	for _, p := range []string{root, debianDir, filepath.Join(root, "usr"), filepath.Join(root, "usr", "share"), shareDir} {
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	control := fmt.Sprintf(`Package: %s
 Version: %s

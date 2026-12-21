@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,5 +212,168 @@ func TestStoreImmutableGenerationsRecoveryHardwareAndTamper(t *testing.T) {
 	}
 	if _, err := store.ReplaceFromRestore(recOut.Snapshot.State, VaultPayload{}, recOut.RootKey); err == nil {
 		t.Fatalf("expected ReplaceFromRestore to refuse overwriting corrupted unreadable vault")
+	}
+}
+
+func TestVaultPolicyV3SlotSpliceHighSecPurgeAndAntiRollback(t *testing.T) {
+	ps, err := NewProfileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := ps.EnsureDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vdir, err := ps.VaultDir(prof.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(prof.ID, vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initRes, err := store.Init(InitOptions{
+		Username: "sec-user",
+		Password: "InitialPassword#2026!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroBytes(initRes.RootKey)
+
+	// Verify RootKey is omitted from JSON serialization.
+	initJSON, err := json.Marshal(initRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(initJSON), "RootKey") {
+		t.Fatalf("RootKey must not serialize to JSON: %s", string(initJSON))
+	}
+
+	// Capture old password_slot before ChangePassword.
+	oldPasswordSlot := initRes.Snapshot.State.PasswordSlot
+
+	// ChangePassword WITHOUT rotating rootKey MUST still purge prior generations and bind new slot via policy-v3.
+	changedSnap, sameRoot, _, _, err := store.ChangePassword("InitialPassword#2026!", "RotatedPassword#2026!", false, "", false)
+	if err != nil {
+		t.Fatalf("ChangePassword failed: %v", err)
+	}
+	defer crypto.ZeroBytes(sameRoot)
+
+	genEntries, err := os.ReadDir(filepath.Join(vdir, "generations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(genEntries) != 1 || genEntries[0].Name() != changedSnap.Pointer.Generation {
+		t.Fatalf("expected ChangePassword to purge prior generations, remaining: %d", len(genEntries))
+	}
+
+	// Test 1: Splicing old password_slot into current state.json with recomputed manifest MUST fail AEAD decryption!
+	statePath := filepath.Join(changedSnap.GenDir, "state.json")
+	manPath := filepath.Join(changedSnap.GenDir, "manifest.json")
+	origStateBytes, _ := os.ReadFile(statePath)
+	origManBytes, _ := os.ReadFile(manPath)
+
+	splicedState := changedSnap.State
+	splicedState.PasswordSlot = oldPasswordSlot
+	splicedStateBytes, _ := json.MarshalIndent(splicedState, "", "  ")
+	_ = os.WriteFile(statePath, splicedStateBytes, 0o600)
+	var man GenerationManifest
+	_ = json.Unmarshal(origManBytes, &man)
+	man.Files["state.json"] = FileDigest{SHA256: crypto.SHA256Hex(splicedStateBytes), Size: int64(len(splicedStateBytes))}
+	newManBytes, _ := json.MarshalIndent(man, "", "  ")
+	_ = os.WriteFile(manPath, newManBytes, 0o600)
+
+	if _, _, err := store.DecryptPayload(sameRoot); err == nil {
+		t.Fatalf("BUG-003: splicing old password_slot with recomputed manifest passed AEAD decryption!")
+	}
+	_ = os.WriteFile(statePath, origStateBytes, 0o600)
+	_ = os.WriteFile(manPath, origManBytes, 0o600)
+
+	// Test 2: TOTP replay guard rejects same TOTP code within the same 30s window on vault.unlock.
+	code, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uRes, err := store.UnlockWithPassword("sec-user", "RotatedPassword#2026!", code)
+	if err != nil {
+		t.Fatalf("first UnlockWithPassword with valid TOTP failed: %v", err)
+	}
+	crypto.ZeroBytes(uRes.RootKey)
+	if _, err := store.UnlockWithPassword("sec-user", "RotatedPassword#2026!", code); err == nil {
+		t.Fatalf("expected replayed TOTP code on vault.unlock to be rejected")
+	}
+
+	// Test 3: Enabling HighSecurityPerOp purges prior generations immediately.
+	mockHW := hwunlock.NewMockProvider(hwunlock.TrustTierHardware)
+	reg := hwunlock.NewRegistry(mockHW)
+	if _, _, err := store.EnrollHardwareSlot(context.Background(), reg, mockHW.Kind(), "SE Key", sameRoot); err != nil {
+		t.Fatal(err)
+	}
+	// Save prior CURRENT pointer & generation dir for rollback test afterwards.
+	prevSnap, err := store.ReadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGenBackup := filepath.Join(t.TempDir(), prevSnap.Pointer.Generation)
+	if err := os.Rename(prevSnap.GenDir, oldGenBackup); err != nil {
+		t.Fatal(err)
+	}
+	// Copy it back so we can confirm HighSecurityPerOp purges it on disk.
+	oldGenCopy, err := os.ReadDir(oldGenBackup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(prevSnap.GenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range oldGenCopy {
+		b, _ := os.ReadFile(filepath.Join(oldGenBackup, f.Name()))
+		_ = os.WriteFile(filepath.Join(prevSnap.GenDir, f.Name()), b, 0o600)
+	}
+
+	hsSnap, _, err := store.MutatePayloadWithRegistry(sameRoot, 0, reg, func(state *State, _ *VaultPayload) error {
+		state.Settings.HighSecurityPerOp = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("enabling HighSecurityPerOp failed: %v", err)
+	}
+	genEntries, _ = os.ReadDir(filepath.Join(vdir, "generations"))
+	if len(genEntries) != 1 || genEntries[0].Name() != hsSnap.Pointer.Generation {
+		t.Fatalf("BUG-003: enabling HighSecurityPerOp did not purge prior generations, remaining: %d", len(genEntries))
+	}
+
+	// Test 4: Rolling CURRENT back to a lower commit_seq when highwater.json records higher commit_seq MUST fail decryption!
+	if err := os.MkdirAll(prevSnap.GenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range oldGenCopy {
+		b, _ := os.ReadFile(filepath.Join(oldGenBackup, f.Name()))
+		_ = os.WriteFile(filepath.Join(prevSnap.GenDir, f.Name()), b, 0o600)
+	}
+	oldPtrBytes, _ := json.MarshalIndent(prevSnap.Pointer, "", "  ")
+	if err := os.WriteFile(store.currentPath(), oldPtrBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.DecryptPayload(sameRoot); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("BUG-003: expected rollback detection error when CURRENT rolled back below highwater.json, got %v", err)
+	}
+
+	// Test 5: Numeric generation sorting handles 8-digit vs 9-digit sequences properly.
+	if seq, ok := parseGenSeq("gen-100000000"); !ok || seq != 100000000 {
+		t.Fatalf("unexpected parseGenSeq result: %d %t", seq, ok)
+	}
+	genDir := filepath.Join(vdir, "generations")
+	for _, name := range []string{"gen-00000010", "gen-00000099", "gen-99999999", "gen-100000000"} {
+		_ = os.MkdirAll(filepath.Join(genDir, name), 0o700)
+	}
+	store.pruneOldGenerationsUnlocked("gen-100000000", false)
+	if _, err := os.Stat(filepath.Join(genDir, "gen-100000000")); err != nil {
+		t.Fatalf("expected highest numeric generation gen-100000000 to be retained")
+	}
+	if _, err := os.Stat(filepath.Join(genDir, "gen-00000010")); !os.IsNotExist(err) {
+		t.Fatalf("expected oldest numeric generation gen-00000010 to be pruned")
 	}
 }

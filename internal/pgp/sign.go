@@ -300,44 +300,86 @@ func classifySigVerify(sig *packet.Signature, signer *openpgp.Entity, err error,
 	if id := signer.PrimaryIdentity(); id != nil {
 		res.SignerUID = SanitizeUIDDisplay(id.Name)
 	}
-	if signer.Revoked(now) {
-		res.Status = "REVOKED"
-		res.Error = "signing primary key is revoked"
-		return res
-	}
-	if primaryExpired(signer, now) {
-		res.Status = "EXPIRED"
-		res.Error = "signing primary key is expired"
-		return res
-	}
+	var signingPub *packet.PublicKey
 	if sig != nil {
-		for _, sk := range signer.Subkeys {
-			matchedSub := false
-			if len(sig.IssuerFingerprint) > 0 {
-				matchedSub = bytes.Equal(sk.PublicKey.Fingerprint, sig.IssuerFingerprint)
-			} else if sig.IssuerKeyId != nil {
-				matchedSub = sk.PublicKey.KeyId == *sig.IssuerKeyId
-			}
-			if matchedSub {
-				res.SignerFingerprint = FingerprintHex(sk.PublicKey)
-				res.SignerKeyID = KeyIDHex(sk.PublicKey)
-				if sk.Revoked(now) {
-					res.Status = "REVOKED"
-					res.Error = "signing subkey is revoked"
-					return res
-				}
-				if subkeyExpired(sk, now) {
-					res.Status = "EXPIRED"
-					res.Error = "signing subkey is expired"
-					return res
-				}
-				break
-			}
+		if sk := matchSigningSubkey(sig, signer, nil); sk != nil {
+			signingPub = sk.PublicKey
+			res.SignerFingerprint = FingerprintHex(sk.PublicKey)
+			res.SignerKeyID = KeyIDHex(sk.PublicKey)
 		}
+	}
+	if status, reason := validateSignatureSemantics(sig, signer, signingPub, now); status != "OK" {
+		res.Status = status
+		res.Error = reason
+		return res
 	}
 	res.Valid = true
 	res.Status = "OK"
 	return res
+}
+
+func matchSigningSubkey(sig *packet.Signature, signer *openpgp.Entity, signingPub *packet.PublicKey) *openpgp.Subkey {
+	if signer == nil {
+		return nil
+	}
+	for i := range signer.Subkeys {
+		sk := &signer.Subkeys[i]
+		if signingPub != nil && len(signingPub.Fingerprint) > 0 {
+			if bytes.Equal(sk.PublicKey.Fingerprint, signingPub.Fingerprint) {
+				return sk
+			}
+			continue
+		}
+		if sig != nil {
+			if len(sig.IssuerFingerprint) > 0 {
+				if bytes.Equal(sk.PublicKey.Fingerprint, sig.IssuerFingerprint) {
+					return sk
+				}
+			} else if sig.IssuerKeyId != nil && sk.PublicKey.KeyId == *sig.IssuerKeyId {
+				return sk
+			}
+		}
+	}
+	return nil
+}
+
+// validateSignatureSemantics checks signature expiration, primary key/identity revocation and expiry,
+// and signing subkey revocation, expiry, binding-signature expiry, and signing capability flag.
+func validateSignatureSemantics(sig *packet.Signature, signer *openpgp.Entity, signingPub *packet.PublicKey, now time.Time) (status, reason string) {
+	if sig != nil && sig.SigExpired(now) {
+		return "EXPIRED", "signature has expired"
+	}
+	if signer == nil {
+		return "NOKEY", "unknown signing key"
+	}
+	if signer.Revoked(now) {
+		return "REVOKED", "signing primary key is revoked"
+	}
+	if primaryID := signer.PrimaryIdentity(); primaryID != nil && primaryID.Revoked(now) {
+		return "REVOKED", "signing primary identity is revoked"
+	}
+	if primaryExpired(signer, now) {
+		return "EXPIRED", "signing primary key is expired"
+	}
+	if sk := matchSigningSubkey(sig, signer, signingPub); sk != nil {
+		if sk.Revoked(now) {
+			return "REVOKED", "signing subkey is revoked"
+		}
+		if subkeyExpired(*sk, now) {
+			return "EXPIRED", "signing subkey is expired"
+		}
+		if sk.Sig == nil || sk.Sig.SigExpired(now) {
+			return "EXPIRED", "signing subkey binding signature has expired"
+		}
+		if sk.Sig.FlagsValid && !sk.Sig.FlagSign {
+			return "FAILED", "signing subkey does not have signing capability"
+		}
+		return "OK", ""
+	}
+	if selfSig, _ := signer.PrimarySelfSignature(); selfSig != nil && selfSig.FlagsValid && !selfSig.FlagSign {
+		return "FAILED", "signing primary key does not have signing capability"
+	}
+	return "OK", ""
 }
 
 func extractSignatureIssuer(rawSig []byte) (keyID, fpr string) {

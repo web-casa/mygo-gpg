@@ -42,20 +42,21 @@ func (a *App) renderFirstRunWelcome() {
 			})
 		})
 
-		mui.Row().Style(s.Gap(16), s.Align(s.Stretch)).Children(func() {
+		mui.Row().Style(s.Gap(16), s.Align(s.Stretch), s.Width(s.Fill)).Children(func() {
 			// Card 1: Initialize New Vault
 			uiCard(func() {
 				mui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
 					mui.Icon(lucide.KeyRound()).Style(stIcon18, s.TextColor(s.Palette.Accent))
 					mui.Text(a.tr("overview.init.card.title")).Style(stTitleMD)
 				})
-				mui.Text(a.tr("overview.init.card.desc")).Style(stMuted, s.Grow(1))
-				mui.PrimaryButton(a.tr("overview.init.card.btn")).OnClick(func() {
+				mui.Text(a.tr("overview.init.card.desc")).Style(stMuted)
+				mui.Spacer()
+				mui.PrimaryButton(a.tr("overview.init.card.btn")).Style(s.MinHeight(36)).OnClick(func() {
 					a.initResult.Set(nil)
 					a.initQRBitmap.Set(nil)
 					a.modalInitOpen.Set(true)
 				})
-			}).Style(s.Grow(1), s.Width(0))
+			}).Style(s.Grow(1), s.Width(0), s.AlignSelf(s.Stretch))
 
 			// Card 2: Safe Legacy Migration
 			uiCard(func() {
@@ -63,13 +64,14 @@ func (a *App) renderFirstRunWelcome() {
 					mui.Icon(lucide.Archive()).Style(stIcon18, s.TextColor(colorWarningFg))
 					mui.Text(a.tr("overview.migrate.card.title")).Style(stTitleMD)
 				})
-				mui.Text(a.tr("overview.migrate.card.desc")).Style(stMuted, s.Grow(1))
-				mui.Button(a.tr("overview.migrate.card.btn")).OnClick(func() {
+				mui.Text(a.tr("overview.migrate.card.desc")).Style(stMuted)
+				mui.Spacer()
+				mui.Button(a.tr("overview.migrate.card.btn")).Style(s.MinHeight(36)).OnClick(func() {
 					a.migrateResult.Set(nil)
 					a.migrateQRBitmap.Set(nil)
 					a.modalMigrateOpen.Set(true)
 				})
-			}).Style(s.Grow(1), s.Width(0))
+			}).Style(s.Grow(1), s.Width(0), s.AlignSelf(s.Stretch))
 		})
 	})
 }
@@ -209,19 +211,19 @@ func (a *App) renderUnlockGate() {
 
 			mui.Divider()
 
-			mui.Row().Style(s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			mui.Column().Style(s.Gap(8), s.Align(s.Stretch), s.Width(s.Fill)).Children(func() {
 				mui.Button(func() string {
 					if a.unlockUseRecovery.Get() {
 						return i18n.T(a.lang.Get(), "overview.unlock.use_totp")
 					}
 					return i18n.T(a.lang.Get(), "overview.unlock.use_recovery")
-				}).Style(s.FontSize(12), s.Padding(5, 10)).OnClick(func() {
+				}).Style(s.FontSize(12), s.Padding(6, 10), s.Width(s.Fill)).OnClick(func() {
 					a.unlockCode.Set("")
 					a.unlockUseRecovery.Set(!a.unlockUseRecovery.Peek())
 				})
 
 				mui.Button(a.tr("overview.unlock.offline_btn")).
-					Style(s.FontSize(12), s.Padding(5, 10)).
+					Style(s.FontSize(12), s.Padding(6, 10), s.Width(s.Fill)).
 					OnClick(func() { a.modalOfflineRecOpen.Set(true) })
 			})
 		}).Style(s.Width(460), s.MaxWidth(520))
