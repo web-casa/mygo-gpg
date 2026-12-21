@@ -37,7 +37,7 @@ func LockFile(lockPath string) (func() error, error) {
 			return nil
 		}
 		unlocked = true
-		uErr := windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, new(windows.Overlapped))
+		uErr := windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, ol)
 		cErr := f.Close()
 		if uErr != nil {
 			return uErr
@@ -46,7 +46,35 @@ func LockFile(lockPath string) (func() error, error) {
 	}, nil
 }
 
-// SyncDir is a best-effort no-op on Windows where directory handle FlushFileBuffers requires backup privileges.
+// SyncDir attempts FlushFileBuffers on the directory handle; returns ErrDirSyncUnsupported when
+// the host privilege level or filesystem refuses unprivileged directory flush (never fakes success).
 func SyncDir(dir string) error {
-	return nil
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		p,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
+			return ErrDirSyncUnsupported
+		}
+		return err
+	}
+	flushErr := windows.FlushFileBuffers(h)
+	closeErr := windows.CloseHandle(h)
+	if flushErr != nil {
+		if errors.Is(flushErr, windows.ERROR_ACCESS_DENIED) || errors.Is(flushErr, windows.ERROR_INVALID_FUNCTION) {
+			return ErrDirSyncUnsupported
+		}
+		return flushErr
+	}
+	return closeErr
 }

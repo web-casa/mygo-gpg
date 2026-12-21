@@ -84,4 +84,22 @@ func TestHeadlessCICLIJSONAndPermissionEnforcement(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil || env.OK {
 		t.Fatalf("expected clean JSON ok=false on tampered verify, got: %s", out.String())
 	}
+
+	// 4. CI encrypt & decrypt round-trip with --json!
+	encPath := filepath.Join(tmp, "artifact.bin.gpg")
+	decPath := filepath.Join(tmp, "artifact.dec.bin")
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"ci", "encrypt", "--json", "--pubkey", pubPath, "-o", encPath, sampleFile}, &out, &errOut, hwunlock.NewRegistry()); err != nil {
+		t.Fatalf("ci encrypt failed: %v\n%s", err, out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"ci", "decrypt", "--json", "--key-file", keyPath, "--passphrase-file", passPath, "-o", decPath, encPath}, &out, &errOut, hwunlock.NewRegistry()); err != nil {
+		t.Fatalf("ci decrypt failed: %v\n%s", err, out.String())
+	}
+	gotDec, _ := os.ReadFile(decPath)
+	if string(gotDec) != "tampered binary bytes" {
+		t.Fatalf("ci decrypt content mismatch: %q", string(gotDec))
+	}
 }

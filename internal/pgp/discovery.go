@@ -187,8 +187,11 @@ var extraBlockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved
 	netip.MustParsePrefix("255.255.255.255/32"), // Broadcast
 	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64
+	netip.MustParsePrefix("100::/64"),           // Discard-Only IPv6
 	netip.MustParsePrefix("2001::/32"),          // Teredo
+	netip.MustParsePrefix("2001:db8::/32"),      // Documentation IPv6
 	netip.MustParsePrefix("2002::/16"),          // 6to4
+	netip.MustParsePrefix("fec0::/10"),          // Deprecated site-local IPv6
 	netip.MustParsePrefix("::/96"),              // IPv4-compatible IPv6
 }
 

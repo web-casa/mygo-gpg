@@ -115,6 +115,15 @@ func ArchiveDirectoryTarGz(ctx context.Context, srcDir string, dst io.Writer, li
 		if err != nil {
 			return err
 		}
+		fStat, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return statErr
+		}
+		if !fStat.Mode().IsRegular() || !os.SameFile(fi, fStat) {
+			_ = f.Close()
+			return fmt.Errorf("archive source %q changed or is no longer a regular file during archival", slashRel)
+		}
 		n, copyErr := CopyLimited(tw, f, perFile)
 		closeErr := f.Close()
 		if copyErr != nil {
@@ -150,6 +159,23 @@ func ExtractTarGzSafe(ctx context.Context, src io.Reader, targetDir string, limi
 	if limits.FileMode == 0 {
 		limits.FileMode = 0o600
 	}
+	if info, lErr := os.Lstat(targetDir); lErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to extract into symlink directory %q", targetDir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("extract target %q exists and is not a directory", targetDir)
+		}
+		entries, rErr := os.ReadDir(targetDir)
+		if rErr != nil {
+			return rErr
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf("refusing to extract into non-empty target directory %q", targetDir)
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return lErr
+	}
 	if err := os.MkdirAll(targetDir, limits.DirMode); err != nil {
 		return err
 	}
@@ -161,7 +187,8 @@ func ExtractTarGzSafe(ctx context.Context, src io.Reader, targetDir string, limi
 	// Cap total decompressed stream bytes (content + tar header overhead) to prevent gzip bombs
 	// via malformed non-zero directory entries or skipped padding.
 	maxStreamBytes := limits.MaxTotalBytes + int64(limits.MaxEntries)*1024 + (4 << 20)
-	tr := tar.NewReader(&boundedStreamReader{r: gr, remaining: maxStreamBytes})
+	bounded := &boundedStreamReader{r: gr, remaining: maxStreamBytes}
+	tr := tar.NewReader(bounded)
 	seen := make(map[string]byte)
 	entryCount := 0
 	var totalBytes int64
@@ -257,6 +284,12 @@ func ExtractTarGzSafe(ctx context.Context, src io.Reader, targetDir string, limi
 			_ = gr.Close()
 			return fmt.Errorf("unsupported archive entry type %d for %q", hdr.Typeflag, hdr.Name)
 		}
+	}
+	// Drain remaining gzip bytes through bounded reader until EOF so compress/gzip verifies
+	// the CRC32 and ISIZE trailer (tar.Reader stops at the two-zero-block EOF marker before trailer).
+	if _, err := io.Copy(io.Discard, bounded); err != nil {
+		_ = gr.Close()
+		return fmt.Errorf("verify archive gzip trailer: %w", err)
 	}
 	if err := gr.Close(); err != nil {
 		return fmt.Errorf("verify archive gzip stream: %w", err)

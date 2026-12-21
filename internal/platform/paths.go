@@ -14,6 +14,9 @@ const AppDirName = "mygo-pgp"
 // ErrAtomicNoReplaceUnsupported indicates the host OS/filesystem cannot guarantee atomic non-replacing rename.
 var ErrAtomicNoReplaceUnsupported = errors.New("atomic non-replacing rename is not supported on this filesystem")
 
+// ErrDirSyncUnsupported indicates the host OS/filesystem does not permit unprivileged directory fsync.
+var ErrDirSyncUnsupported = errors.New("directory fsync is not supported on this filesystem or privilege level")
+
 // DefaultDataDir resolves the canonical per-OS application data root without ever falling back to CWD.
 func DefaultDataDir() (string, error) {
 	switch runtime.GOOS {

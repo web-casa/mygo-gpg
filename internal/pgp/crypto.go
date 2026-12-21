@@ -430,11 +430,17 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 		if md.SignatureError != nil {
 			res.SignatureValid = false
 			res.SignatureError = md.SignatureError.Error()
+		} else if md.Signature != nil && !IsStrongSignatureHash(md.Signature.Hash) {
+			res.SignatureValid = false
+			res.SignatureError = fmt.Sprintf("weak or disallowed signature hash algorithm: %s", md.Signature.Hash)
 		} else if md.SignedBy != nil && md.SignedBy.Entity != nil {
 			now := time.Now().UTC()
 			if md.SignedBy.Entity.Revoked(now) {
 				res.SignatureValid = false
 				res.SignatureError = "signing key is revoked"
+			} else if primaryExpired(md.SignedBy.Entity, now) {
+				res.SignatureValid = false
+				res.SignatureError = "signing primary key is expired"
 			} else {
 				res.SignatureValid = true
 			}

@@ -126,4 +126,13 @@ func TestHighSecurityPerOpNeverCachesRootKeyInRAM(t *testing.T) {
 	if vUntrusted.Valid {
 		t.Fatalf("CRITICAL P1-5: untrusted imported public key validated signature as OK!")
 	}
+
+	// Regression Pi Shard3 P1-1: ChangePassword(rotateRootKey=true) in HighSecurityPerOp MUST prompt hardware first!
+	callsBeforePw := mockHW.UnlockCalls
+	if _, _, err := svc.ChangePassword(context.Background(), "StrongMasterPass#2026!", "RotatedMasterPass#2026!", true, ""); err != nil {
+		t.Fatalf("ChangePassword with hardware confirmation failed: %v", err)
+	}
+	if mockHW.UnlockCalls != callsBeforePw+1 {
+		t.Fatalf("CRITICAL Pi P1-1: ChangePassword(rotateRootKey=true) bypassed hardware confirmation!")
+	}
 }

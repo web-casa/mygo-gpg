@@ -65,6 +65,15 @@ func TestGenerateRotateRevokeAndCrossVerifyGPGV(t *testing.T) {
 			if err != nil || !vClr.Valid {
 				t.Fatalf("VerifyCleartext failed: %+v err=%v", vClr, err)
 			}
+			// Regression Pi P1-1: Unsigned prefix or trailing content must be rejected!
+			prefixed := append([]byte("UNSIGNED SMUGGLED PREFIX\n"), clearSig...)
+			if vPref, err := VerifyCleartext(prefixed, kr); err != nil || vPref.Valid {
+				t.Fatalf("expected VerifyCleartext to reject unsigned prefix, got %+v err=%v", vPref, err)
+			}
+			suffixed := append(append([]byte(nil), clearSig...), []byte("\nUNSIGNED TRAILING\n")...)
+			if vSuff, err := VerifyCleartext(suffixed, kr); err != nil || vSuff.Valid {
+				t.Fatalf("expected VerifyCleartext to reject unsigned suffix, got %+v err=%v", vSuff, err)
+			}
 
 			// Cross-verify against real host gpgv if installed!
 			if gpgvPath, err := exec.LookPath("gpgv"); err == nil {

@@ -134,84 +134,89 @@ func (rc *rootContext) newKeyCmd() *cobra.Command {
 	importCmd.Flags().BoolVar(&trustImported, "trust", false, "Explicitly mark imported key(s) as trusted after verifying fingerprint")
 	keyCmd.AddCommand(importCmd)
 
-	var exportOut string
-	var exportBinary bool
-	expPubCmd := &cobra.Command{
-		Use:   "export-pub [key-id]",
-		Short: "Export a public key (.asc or binary .gpg)",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			q := ""
-			if len(args) == 1 {
-				q = args[0]
-			}
-			data, fpr, err := svc.ExportPublicKey(cmd.Context(), q, !exportBinary)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if exportOut != "" {
-				if _, err := fsutil.WriteFileAtomic(exportOut, data, 0o644); err != nil {
+	{
+		var exportOut string
+		var exportBinary bool
+		expPubCmd := &cobra.Command{
+			Use:   "export-pub [key-id]",
+			Short: "Export a public key (.asc or binary .gpg)",
+			Args:  cobra.MaximumNArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				q := ""
+				if len(args) == 1 {
+					q = args[0]
+				}
+				data, fpr, err := svc.ExportPublicKey(cmd.Context(), q, !exportBinary)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if exportOut != "" {
+					if _, err := fsutil.WriteFileAtomic(exportOut, data, 0o644); err != nil {
+						return rc.emitFail(nil, err, nil)
+					}
+					return rc.emitOK(map[string]any{"fingerprint": fpr, "output": exportOut}, func(w io.Writer) {
+						writef(w, "Exported public key %s to %s\n", fpr, exportOut)
+					})
+				}
+				return rc.emitOK(map[string]any{"fingerprint": fpr, "armored": string(data)}, func(w io.Writer) {
+					_, _ = w.Write(data)
+				})
+			},
+		}
+		expPubCmd.Flags().StringVarP(&exportOut, "output", "o", "", "Write exported public key to file")
+		expPubCmd.Flags().BoolVar(&exportBinary, "binary", false, "Export raw binary OpenPGP format (.gpg)")
+		keyCmd.AddCommand(expPubCmd)
+	}
+
+	{
+		var exportOut string
+		expPrivCmd := &cobra.Command{
+			Use:   "export-priv [key-id]",
+			Short: "Export a private key (requires mandatory export passphrase)",
+			Args:  cobra.MaximumNArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if exportOut == "" {
+					return rc.emitFail(nil, errors.New("--output is required when exporting private keys"), nil)
+				}
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if err := rc.unlockForCommand(svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				q := ""
+				if len(args) == 1 {
+					q = args[0]
+				}
+				exportPass, err := prompt.ReadConfirmedSecret("Export encryption passphrase (required)", "Confirm export passphrase")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				data, fpr, err := svc.ExportPrivateKey(cmd.Context(), q, "", exportPass, false)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				if _, err := fsutil.WriteFileAtomic(exportOut, data, 0o600); err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
 				return rc.emitOK(map[string]any{"fingerprint": fpr, "output": exportOut}, func(w io.Writer) {
-					writef(w, "Exported public key %s to %s\n", fpr, exportOut)
+					writef(w, "Exported passphrase-protected private key %s to %s (0600)\n", fpr, exportOut)
 				})
-			}
-			return rc.emitOK(map[string]any{"fingerprint": fpr, "armored": string(data)}, func(w io.Writer) {
-				_, _ = w.Write(data)
-			})
-		},
+			},
+		}
+		expPrivCmd.Flags().StringVarP(&exportOut, "output", "o", "", "Output file path (0600)")
+		keyCmd.AddCommand(expPrivCmd)
 	}
-	expPubCmd.Flags().StringVarP(&exportOut, "output", "o", "", "Write exported public key to file")
-	expPubCmd.Flags().BoolVar(&exportBinary, "binary", false, "Export raw binary OpenPGP format (.gpg)")
-	keyCmd.AddCommand(expPubCmd)
-
-	expPrivCmd := &cobra.Command{
-		Use:   "export-priv [key-id]",
-		Short: "Export a private key (requires mandatory export passphrase)",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if exportOut == "" {
-				return rc.emitFail(nil, errors.New("--output is required when exporting private keys"), nil)
-			}
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if err := rc.unlockForCommand(svc); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			defer svc.Lock()
-			q := ""
-			if len(args) == 1 {
-				q = args[0]
-			}
-			exportPass, err := prompt.ReadConfirmedSecret("Export encryption passphrase (required)", "Confirm export passphrase")
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			data, fpr, err := svc.ExportPrivateKey(cmd.Context(), q, "", exportPass, false)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			if _, err := fsutil.WriteFileAtomic(exportOut, data, 0o600); err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(map[string]any{"fingerprint": fpr, "output": exportOut}, func(w io.Writer) {
-				writef(w, "Exported passphrase-protected private key %s to %s (0600)\n", fpr, exportOut)
-			})
-		},
-	}
-	expPrivCmd.Flags().StringVarP(&exportOut, "output", "o", "", "Output file path (0600)")
-	keyCmd.AddCommand(expPrivCmd)
 
 	keyCmd.AddCommand(&cobra.Command{
 		Use:   "lookup <email>",
@@ -593,6 +598,7 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 	buildCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional explicit signing subkey")
 	aptCmd.AddCommand(buildCmd)
 
+	var verifySuite string
 	var verifyDebs bool
 	verifyRepoCmd := &cobra.Command{
 		Use:   "verify-repo <repo-root>",
@@ -607,7 +613,7 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 				return rc.emitFail(nil, err, nil)
 			}
 			defer svc.Lock()
-			res, err := svc.VerifyAPTRepo(cmd.Context(), args[0], suite, verifyDebs)
+			res, err := svc.VerifyAPTRepo(cmd.Context(), args[0], verifySuite, verifyDebs)
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -619,7 +625,7 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 			})
 		},
 	}
-	verifyRepoCmd.Flags().StringVar(&suite, "suite", "", "APT suite (auto-detected if omitted)")
+	verifyRepoCmd.Flags().StringVar(&verifySuite, "suite", "", "APT suite (auto-detected if omitted)")
 	verifyRepoCmd.Flags().BoolVar(&verifyDebs, "verify-debs", true, "Also verify SHA-256 of every referenced .deb file")
 	aptCmd.AddCommand(verifyRepoCmd)
 
@@ -648,7 +654,7 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			totpCode, err := prompt.ReadLine("TOTP 6-digit code")
+			totpCode, err := prompt.ReadSecret("TOTP 6-digit code")
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -677,7 +683,7 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 		Use:   "restore <backup.mygopgp>",
 		Short: "Restore a Vault from a .mygopgp backup (normal, recovery_code, or offline_recovery_key)",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := rc.openService()
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
@@ -704,12 +710,12 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-				opts.SecondFactor, err = prompt.ReadLine("TOTP or recovery code")
+				opts.SecondFactor, err = prompt.ReadSecret("TOTP or recovery code")
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
 			}
-			res, err := svc.RestoreBackup(opts)
+			res, err := svc.RestoreBackup(cmd.Context(), opts)
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -737,7 +743,7 @@ func (rc *rootContext) newMigrateCmd() *cobra.Command {
 		Use:   "migrate",
 		Short: "Migrate keys from legacy gpgtools .gpgvault backups",
 	}
-	var useOffline, migrateAudit, keyPassPrompt bool
+	var useOffline, migrateAudit, keyPassPrompt, forceOverwrite bool
 	gpgtoolsCmd := &cobra.Command{
 		Use:   "gpgtools <legacy.gpgvault>",
 		Short: "Safely migrate a legacy gpgtools v1/v2 .gpgvault backup (whitelist-only anti-RCE extraction)",
@@ -750,6 +756,7 @@ func (rc *rootContext) newMigrateCmd() *cobra.Command {
 			opts := backup.MigrateGPGToolsOptions{
 				LegacyBackupPath: args[0],
 				MigrateAuditLog:  migrateAudit,
+				ForceOverwrite:   forceOverwrite,
 			}
 			if useOffline {
 				opts.OfflineRecoveryKey, err = prompt.ReadSecret("Legacy offline recovery key")
@@ -794,6 +801,7 @@ func (rc *rootContext) newMigrateCmd() *cobra.Command {
 	gpgtoolsCmd.Flags().BoolVar(&useOffline, "offline-recovery", false, "Decrypt legacy .gpgvault with its offline recovery key")
 	gpgtoolsCmd.Flags().BoolVar(&migrateAudit, "migrate-audit", true, "Migrate legacy audit log")
 	gpgtoolsCmd.Flags().BoolVar(&keyPassPrompt, "key-passphrase", false, "Prompt for legacy GPG private key passphrase")
+	gpgtoolsCmd.Flags().BoolVar(&forceOverwrite, "force", false, "Allow overwriting an already-initialized target vault")
 	migrateCmd.AddCommand(gpgtoolsCmd)
 	return migrateCmd
 }

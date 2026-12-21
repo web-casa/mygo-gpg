@@ -22,6 +22,8 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"github.com/klauspost/compress/zstd"
+	"github.com/ulikunitz/xz"
 	"github.com/web-casa/mygo-pgp/internal/fsutil"
 	"github.com/web-casa/mygo-pgp/internal/pgp"
 )
@@ -141,6 +143,8 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 		name  string
 		value string
 	}{
+		{"suite", suite},
+		{"component", component},
 		{"origin", opts.Origin},
 		{"label", opts.Label},
 		{"codename", codename},
@@ -168,7 +172,7 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 		}
 	}
 
-	copiedTargets := make(map[string]string) // targetPath -> sha256
+	targetHashes := make(map[string]string) // targetPath -> sha256 (tracks BOTH in-repo and copied pool targets!)
 	for _, srcPath := range debPaths {
 		absSrc, err := filepath.Abs(srcPath)
 		if err != nil {
@@ -191,16 +195,32 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 			if err != nil {
 				return nil, err
 			}
-			if prevHash, seen := copiedTargets[targetPath]; seen {
+			if prevHash, seen := targetHashes[targetPath]; seen {
 				if prevHash == srcHash {
 					continue // Identical duplicate file; skip cleanly.
 				}
 				return nil, fmt.Errorf("conflicting .deb basename %q: two different packages map to %s", filepath.Base(absSrc), targetPath)
 			}
+			// Check if an existing file already sits at targetPath on disk with different content.
+			if existingHash, _, statErr := fsutil.HashFileSHA256(targetPath); statErr == nil && existingHash != srcHash {
+				return nil, fmt.Errorf("refusing to overwrite existing conflicting .deb at %s", targetPath)
+			}
 			if err := copyFileAtomic(absSrc, targetPath); err != nil {
 				return nil, err
 			}
-			copiedTargets[targetPath] = srcHash
+			targetHashes[targetPath] = srcHash
+		} else {
+			inHash, _, err := fsutil.HashFileSHA256(absSrc)
+			if err != nil {
+				return nil, err
+			}
+			if prevHash, seen := targetHashes[targetPath]; seen {
+				if prevHash == inHash {
+					continue
+				}
+				return nil, fmt.Errorf("conflicting .deb path %s", targetPath)
+			}
+			targetHashes[targetPath] = inHash
 		}
 
 		pkg, err := InspectDeb(targetPath)
@@ -211,7 +231,11 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 		if err != nil {
 			return nil, err
 		}
-		pkg.Filename = filepath.ToSlash(rel)
+		relSlash := filepath.ToSlash(rel)
+		if strings.ContainsAny(relSlash, "\r\n\x00\t") || strings.HasPrefix(relSlash, " ") || strings.HasPrefix(relSlash, "-") {
+			return nil, fmt.Errorf("unsafe .deb relative filename %q for APT Packages index", relSlash)
+		}
+		pkg.Filename = relSlash
 		packages = append(packages, *pkg)
 		if pkg.Architecture != "all" {
 			archSet[pkg.Architecture] = true
@@ -587,8 +611,8 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 	}
 
 	allFilesOK := true
-	var packagesFilesToCheck []string
-	var packagesGzToCheck []string
+	byDir := make(map[string][]pkgIndexSource)
+	var unsupportedPkgIndices []string
 	for _, ent := range entries {
 		cleanRel, skip, vErr := fsutil.ValidateArchiveEntryPath(ent.RelPath, 16)
 		if vErr != nil || skip {
@@ -610,11 +634,21 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 			allFilesOK = false
 		} else {
 			ent.Status = "OK"
-			switch filepath.Base(cleanRel) {
+			base := filepath.Base(cleanRel)
+			dirKey := filepath.Dir(cleanRel)
+			switch base {
 			case "Packages":
-				packagesFilesToCheck = append(packagesFilesToCheck, fullPath)
+				byDir[dirKey] = append(byDir[dirKey], pkgIndexSource{path: fullPath, format: ""})
 			case "Packages.gz":
-				packagesGzToCheck = append(packagesGzToCheck, fullPath)
+				byDir[dirKey] = append(byDir[dirKey], pkgIndexSource{path: fullPath, format: "gz"})
+			case "Packages.xz":
+				byDir[dirKey] = append(byDir[dirKey], pkgIndexSource{path: fullPath, format: "xz"})
+			case "Packages.zst":
+				byDir[dirKey] = append(byDir[dirKey], pkgIndexSource{path: fullPath, format: "zst"})
+			default:
+				if strings.HasPrefix(base, "Packages.") {
+					unsupportedPkgIndices = append(unsupportedPkgIndices, cleanRel)
+				}
 			}
 		}
 		res.IndexChecks = append(res.IndexChecks, ent)
@@ -626,15 +660,25 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 	}
 
 	if verifyDebs {
-		checkedDebs := make(map[string]bool)
-		idxSources := packagesFilesToCheck
-		useGz := false
-		if len(idxSources) == 0 && len(packagesGzToCheck) > 0 {
-			idxSources = packagesGzToCheck
-			useGz = true
+		if len(byDir) == 0 {
+			res.Status = "FAILED"
+			if len(unsupportedPkgIndices) > 0 {
+				res.Error = fmt.Sprintf("unsupported APT Packages index compression format(s): %s", strings.Join(unsupportedPkgIndices, ", "))
+			} else {
+				res.Error = "Release file contains no recognizable Packages index to verify .deb files"
+			}
+			return res, nil
 		}
-		for _, pkgIdxPath := range idxSources {
-			count, err := verifyPackagesDebs(absRoot, pkgIdxPath, useGz, checkedDebs)
+		// Pick one canonical index per binary-<arch> dir (prefer plain -> gz -> xz -> zst).
+		dirKeys := make([]string, 0, len(byDir))
+		for k := range byDir {
+			dirKeys = append(dirKeys, k)
+		}
+		sort.Strings(dirKeys)
+		checkedDebs := make(map[string]bool)
+		for _, dk := range dirKeys {
+			chosen := pickPreferredIndex(byDir[dk])
+			count, err := verifyPackagesDebs(absRoot, chosen.path, chosen.format, checkedDebs)
 			if err != nil {
 				res.Status = "FAILED"
 				res.Error = err.Error()
@@ -649,12 +693,31 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 	return res, nil
 }
 
-func verifyPackagesDebs(repoRoot, packagesPath string, isGzip bool, seen map[string]bool) (int, error) {
+type pkgIndexSource struct {
+	path   string
+	format string // "", "gz", "xz", "zst"
+}
+
+func pickPreferredIndex(list []pkgIndexSource) pkgIndexSource {
+	rank := map[string]int{"": 0, "gz": 1, "xz": 2, "zst": 3}
+	best := list[0]
+	for _, item := range list[1:] {
+		if rank[item.format] < rank[best.format] {
+			best = item
+		}
+	}
+	return best
+}
+
+func verifyPackagesDebs(repoRoot, packagesPath, format string, seen map[string]bool) (int, error) {
 	raw, err := readFileWithinRoot(repoRoot, packagesPath, 32<<20)
 	if err != nil {
 		return 0, err
 	}
-	if isGzip {
+	switch format {
+	case "":
+		// already plain text
+	case "gz":
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return 0, fmt.Errorf("open %s: %w", packagesPath, err)
@@ -668,8 +731,34 @@ func verifyPackagesDebs(repoRoot, packagesPath string, isGzip bool, seen map[str
 			return 0, closeErr
 		}
 		raw = unpacked
+	case "xz":
+		xr, err := xz.ReaderConfig{DictCap: 16 << 20}.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return 0, fmt.Errorf("open %s: %w", packagesPath, err)
+		}
+		unpacked, readErr := fsutil.ReadAllLimited(xr, 32<<20)
+		if readErr != nil {
+			return 0, fmt.Errorf("decompress %s: %w", packagesPath, readErr)
+		}
+		raw = unpacked
+	case "zst":
+		zr, err := zstd.NewReader(bytes.NewReader(raw), zstd.WithDecoderMaxWindow(16<<20), zstd.WithDecoderMaxMemory(32<<20), zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return 0, fmt.Errorf("open %s: %w", packagesPath, err)
+		}
+		unpacked, readErr := fsutil.ReadAllLimited(zr, 32<<20)
+		zr.Close()
+		if readErr != nil {
+			return 0, fmt.Errorf("decompress %s: %w", packagesPath, readErr)
+		}
+		raw = unpacked
+	default:
+		return 0, fmt.Errorf("unsupported APT Packages index format %q", format)
 	}
-	stanzas := splitDeb822Stanzas(raw)
+	stanzas, err := splitDeb822Stanzas(raw)
+	if err != nil {
+		return 0, fmt.Errorf("split Packages stanzas in %s: %w", packagesPath, err)
+	}
 	checked := 0
 	for _, st := range stanzas {
 		fields, err := ParseDeb822(st)
@@ -753,7 +842,7 @@ func hashFileWithinRoot(rootDir, targetPath string) (string, int64, error) {
 	return fsutil.HashFileSHA256(resolved)
 }
 
-func splitDeb822Stanzas(raw []byte) [][]byte {
+func splitDeb822Stanzas(raw []byte) ([][]byte, error) {
 	var out [][]byte
 	var cur bytes.Buffer
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
@@ -772,10 +861,13 @@ func splitDeb822Stanzas(raw []byte) [][]byte {
 		cur.WriteString(line)
 		cur.WriteByte('\n')
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
 	if cur.Len() > 0 {
 		out = append(out, cur.Bytes())
 	}
-	return out
+	return out, nil
 }
 
 func parseReleaseHashLines(block string) ([]RepoIndexEntry, error) {

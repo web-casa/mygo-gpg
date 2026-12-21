@@ -798,12 +798,11 @@ func readParsedHeader(r io.Reader, pad8 bool) (*parsedHeader, error) {
 		if _, dup := entries[int(item.Tag)]; dup {
 			return nil, fmt.Errorf("duplicate RPM header tag %d", item.Tag)
 		}
-		valCopy := make([]byte, end-int(item.Offset))
-		copy(valCopy, data[item.Offset:end])
+		// Slice into immutable data buffer directly (avoid 3x memory amplification on large RPM headers).
 		entries[int(item.Tag)] = headerEntry{
 			DataType: item.DataType,
 			Count:    item.Count,
-			Contents: valCopy,
+			Contents: data[item.Offset:end:end],
 		}
 	}
 
@@ -969,16 +968,17 @@ func validateSignerSemantics(entity *openpgp.Entity, pubKey *packet.PublicKey, s
 	if primaryID != nil && primaryID.Revoked(now) {
 		return "REVOKED", "signing primary identity is revoked"
 	}
-	selfSig, err := entity.PrimarySelfSignature()
-	if err == nil && selfSig != nil {
-		if selfSig.SigExpired(now) {
-			return "EXPIRED", "primary key self-signature has expired"
-		}
-		if selfSig.KeyLifetimeSecs != nil && *selfSig.KeyLifetimeSecs > 0 {
-			exp := entity.PrimaryKey.CreationTime.Add(time.Duration(*selfSig.KeyLifetimeSecs) * time.Second)
-			if exp.Before(now) {
-				return "EXPIRED", "signing primary key is expired"
-			}
+	selfSig, _ := entity.PrimarySelfSignature()
+	if selfSig == nil {
+		return "FAILED", "signing primary key lacks valid self-signature"
+	}
+	if selfSig.SigExpired(now) {
+		return "EXPIRED", "primary key self-signature has expired"
+	}
+	if selfSig.KeyLifetimeSecs != nil && *selfSig.KeyLifetimeSecs > 0 {
+		exp := entity.PrimaryKey.CreationTime.Add(time.Duration(*selfSig.KeyLifetimeSecs) * time.Second)
+		if exp.Before(now) {
+			return "EXPIRED", "signing primary key is expired"
 		}
 	}
 

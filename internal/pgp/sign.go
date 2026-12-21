@@ -191,8 +191,18 @@ func SignCleartext(plaintext []byte, signerKey *packet.PrivateKey) ([]byte, erro
 }
 
 // VerifyCleartext decodes and verifies an OpenPGP cleartext-signed message (such as APT InRelease).
+// Rejects both arbitrary unsigned prefixes before the BEGIN header and trailing data after END.
 func VerifyCleartext(signed []byte, keyring openpgp.EntityList) (*VerifyCleartextResult, error) {
-	block, rest := clearsign.Decode(signed)
+	trimmedStart := bytes.TrimLeft(signed, "\r\n")
+	if !bytes.HasPrefix(trimmedStart, []byte("-----BEGIN PGP SIGNED MESSAGE-----")) {
+		return &VerifyCleartextResult{
+			VerifySignatureResult: VerifySignatureResult{
+				Status: "FAILED",
+				Error:  "unexpected unsigned prefix before PGP cleartext header",
+			},
+		}, nil
+	}
+	block, rest := clearsign.Decode(trimmedStart)
 	if block == nil {
 		return &VerifyCleartextResult{
 			VerifySignatureResult: VerifySignatureResult{

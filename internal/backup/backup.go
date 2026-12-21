@@ -537,10 +537,25 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		return nil, err
 	}
 
-	// Restore audit log if present in backup.
+	// Restore audit log if present in backup (check DecodedLen BEFORE allocating, preserve prior log).
 	if inner.AuditLogBase64 != "" {
-		if auditBytes, decErr := base64.StdEncoding.DecodeString(inner.AuditLogBase64); decErr == nil && int64(len(auditBytes)) <= maxAuditBytes {
-			if _, wErr := fsutil.WriteFileAtomic(opts.TargetStore.AuditPath(), auditBytes, 0o600); wErr != nil {
+		if int64(base64.StdEncoding.DecodedLen(len(inner.AuditLogBase64))) > maxAuditBytes {
+			warnings = append(warnings, fmt.Sprintf("audit log in backup exceeds %d byte cap and was skipped", maxAuditBytes))
+		} else if auditBytes, decErr := base64.StdEncoding.DecodeString(inner.AuditLogBase64); decErr != nil {
+			warnings = append(warnings, fmt.Sprintf("audit log in backup could not be decoded (%v) and was skipped", decErr))
+		} else if int64(len(auditBytes)) > maxAuditBytes {
+			warnings = append(warnings, fmt.Sprintf("audit log in backup exceeds %d byte cap and was skipped", maxAuditBytes))
+		} else {
+			auditPath := opts.TargetStore.AuditPath()
+			if existingAudit, statErr := os.Stat(auditPath); statErr == nil && existingAudit.Size() > 0 {
+				backupAuditPath := auditPath + ".pre-restore"
+				if prevBytes, rErr := fsutil.ReadFileLimited(auditPath, maxAuditBytes); rErr == nil {
+					if _, pErr := fsutil.WriteFileAtomic(backupAuditPath, prevBytes, 0o600); pErr == nil {
+						warnings = append(warnings, "previous audit.log preserved at audit.log.pre-restore before restoring backup audit history")
+					}
+				}
+			}
+			if _, wErr := fsutil.WriteFileAtomic(auditPath, auditBytes, 0o600); wErr != nil {
 				warnings = append(warnings, fmt.Sprintf("could not restore audit.log: %v", wErr))
 			}
 		}

@@ -306,13 +306,10 @@ func (s *Service) RevokeSubkey(ctx context.Context, keyQuery, subkeyQuery, reaso
 }
 
 // LookupKeyByEmail performs an explicit user-initiated WKD / keys.openpgp.org public key lookup.
-// Reads existing key summaries from non-sensitive index.json so fingerprint conflict detection
-// works even while the vault is locked. Returned keys are NEVER automatically trusted.
+// Reads existing key summaries from non-sensitive index.json without creating any profile/files on
+// disk so conflict detection works even while locked or uninitialized. Returned keys are NEVER auto-trusted.
 func (s *Service) LookupKeyByEmail(ctx context.Context, email string) (*pgp.LookupResult, error) {
-	var existing []pgp.KeySummary
-	if keys, _, err := s.ListKeys(); err == nil {
-		existing = keys
-	}
+	existing := s.listKeysReadOnly()
 	return pgp.LookupPublicKeyByEmail(ctx, email, existing)
 }
 

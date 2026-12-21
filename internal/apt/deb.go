@@ -76,6 +76,7 @@ func InspectDeb(path string) (*DebPackage, error) {
 	}
 
 	sawDebianBinary := false
+	sawControlArchive := false
 	sawDataArchive := false
 	var controlBytes []byte
 
@@ -102,6 +103,9 @@ func InspectDeb(path string) (*DebPackage, error) {
 		lr := io.LimitReader(tee, memberSize)
 		switch name {
 		case "debian-binary":
+			if sawDebianBinary {
+				return nil, errors.New("duplicate debian-binary member in .deb")
+			}
 			raw, err := fsutil.ReadAllLimited(lr, 64)
 			if err != nil {
 				return nil, fmt.Errorf("read debian-binary: %w", err)
@@ -118,6 +122,9 @@ func InspectDeb(path string) (*DebPackage, error) {
 			if !sawDebianBinary {
 				return nil, errors.New("control archive appeared before debian-binary")
 			}
+			if sawControlArchive {
+				return nil, fmt.Errorf("duplicate control archive member %q in .deb", name)
+			}
 			if memberSize > maxControlArchive {
 				return nil, fmt.Errorf("control archive %q exceeds %d byte limit", name, maxControlArchive)
 			}
@@ -132,9 +139,28 @@ func InspectDeb(path string) (*DebPackage, error) {
 			if err != nil {
 				return nil, err
 			}
+			sawControlArchive = true
+		case "data.tar", "data.tar.gz", "data.tar.xz", "data.tar.zst", "data.tar.bz2", "data.tar.lzma":
+			if !sawControlArchive {
+				return nil, errors.New("data archive appeared before control archive")
+			}
+			if sawDataArchive {
+				return nil, fmt.Errorf("duplicate data archive member %q in .deb", name)
+			}
+			if memberSize == 0 {
+				return nil, fmt.Errorf("empty data archive member %q in .deb", name)
+			}
+			drained, err := io.Copy(io.Discard, lr)
+			if err != nil {
+				return nil, fmt.Errorf("drain ar member %q: %w", name, err)
+			}
+			if drained != memberSize {
+				return nil, fmt.Errorf("truncated ar member %q (got %d of %d bytes)", name, drained, memberSize)
+			}
+			sawDataArchive = true
 		default:
-			if strings.HasPrefix(name, "data.tar") {
-				sawDataArchive = true
+			if strings.HasPrefix(name, "data.tar") || strings.HasPrefix(name, "control.tar") {
+				return nil, fmt.Errorf("unsupported .deb archive member %q", name)
 			}
 			drained, err := io.Copy(io.Discard, lr)
 			if err != nil {
@@ -204,13 +230,18 @@ func extractControlFromTar(memberName string, data []byte) ([]byte, error) {
 		tarStream = gr
 		closer = gr.Close
 	case "control.tar.xz":
-		xr, err := xz.NewReader(bytes.NewReader(data))
+		xr, err := xz.ReaderConfig{DictCap: maxControlArchive}.NewReader(bytes.NewReader(data))
 		if err != nil {
 			return nil, fmt.Errorf("open %s: %w", memberName, err)
 		}
 		tarStream = xr
 	case "control.tar.zst":
-		zr, err := zstd.NewReader(bytes.NewReader(data))
+		zr, err := zstd.NewReader(
+			bytes.NewReader(data),
+			zstd.WithDecoderMaxWindow(maxControlArchive),
+			zstd.WithDecoderMaxMemory(2*maxControlArchive),
+			zstd.WithDecoderConcurrency(1),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("open %s: %w", memberName, err)
 		}

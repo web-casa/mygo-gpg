@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -158,9 +159,25 @@ func NewStore(vaultID, vaultDir string) (*Store, error) {
 	return &Store{vaultID: vaultID, vaultDir: abs}, nil
 }
 
+func vaultLockAndTombstonePaths(vaultDir, vaultID string) (lockPath, tombstonePath string) {
+	parent := filepath.Dir(vaultDir)
+	if filepath.Base(parent) == "vaults" {
+		locksDir := filepath.Join(filepath.Dir(parent), "locks")
+		return filepath.Join(locksDir, vaultID+".lock"), filepath.Join(locksDir, vaultID+".deleted")
+	}
+	return filepath.Join(vaultDir, ".lock"), filepath.Join(vaultDir, deletedTombstoneName)
+}
+
 func (s *Store) VaultID() string   { return s.vaultID }
 func (s *Store) Dir() string       { return s.vaultDir }
-func (s *Store) LockPath() string  { return filepath.Join(s.vaultDir, ".lock") }
+func (s *Store) LockPath() string {
+	lp, _ := vaultLockAndTombstonePaths(s.vaultDir, s.vaultID)
+	return lp
+}
+func (s *Store) tombstonePath() string {
+	_, tp := vaultLockAndTombstonePaths(s.vaultDir, s.vaultID)
+	return tp
+}
 func (s *Store) AuditPath() string { return filepath.Join(s.vaultDir, "audit.log") }
 func (s *Store) currentPath() string {
 	return filepath.Join(s.vaultDir, "CURRENT")
@@ -170,7 +187,9 @@ func (s *Store) generationsDir() string {
 }
 
 func (s *Store) WithLock(fn func() error) error {
-	if s.isDeleted() {
+	if deleted, err := s.checkDeleted(); err != nil {
+		return err
+	} else if deleted {
 		return ErrVaultDeleted
 	}
 	unlock, err := platform.LockFile(s.LockPath())
@@ -178,15 +197,24 @@ func (s *Store) WithLock(fn func() error) error {
 		return err
 	}
 	defer func() { _ = unlock() }()
-	if s.isDeleted() {
+	if deleted, err := s.checkDeleted(); err != nil {
+		return err
+	} else if deleted {
 		return ErrVaultDeleted
 	}
 	return fn()
 }
 
-func (s *Store) isDeleted() bool {
-	_, err := os.Stat(filepath.Join(s.vaultDir, deletedTombstoneName))
-	return err == nil
+func (s *Store) checkDeleted() (bool, error) {
+	_, err := os.Stat(s.tombstonePath())
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	// Fail-closed on unexpected filesystem errors inspecting tombstone.
+	return false, fmt.Errorf("inspect vault deletion tombstone: %w", err)
 }
 
 func (s *Store) Initialized() bool {
@@ -202,25 +230,30 @@ func recoverySlotAAD(vaultID string, keyEpoch uint64) []byte {
 	return crypto.BuildAAD("mygopgp", "v1", "slot", vaultID, "recovery", strconv.FormatUint(keyEpoch, 10))
 }
 
-// StatePolicyDigest produces a canonical SHA-256 commitment over security-critical plaintext
-// fields in state.json (username, high_security_per_op flag, and every bound hardware slot's
-// ID/Kind/TrustTier/CredentialID) so any offline tampering with state.json or manifest.json fails
-// vault.enc AEAD decryption cryptographically.
+// StatePolicyDigest produces a canonical SHA-256 commitment over ALL security-relevant plaintext
+// fields in state.json (username, complete VaultSettings, and every bound hardware slot's
+// ID/Kind/TrustTier/CredentialID/ExternalBlob) so any offline tampering with state.json or
+// manifest.json fails vault.enc AEAD decryption cryptographically.
 func StatePolicyDigest(state State) string {
 	slots := make([]hwunlock.HardwareSlot, len(state.HardwareSlots))
 	copy(slots, state.HardwareSlots)
 	sort.Slice(slots, func(i, j int) bool {
 		return slots[i].SlotID < slots[j].SlotID
 	})
-	fields := make([]string, 0, 4+len(slots)*4)
+	fields := make([]string, 0, 10+len(slots)*5)
 	fields = append(fields,
-		"policy-v1",
+		"policy-v2",
 		state.Username,
 		strconv.FormatBool(state.Settings.HighSecurityPerOp),
+		strconv.Itoa(state.Settings.AutoLockMinutes),
+		strconv.Itoa(state.Settings.ClipboardClearSeconds),
+		strconv.FormatBool(state.Settings.CloseToTray),
+		strconv.Itoa(state.Settings.ExpiryWarnDays),
+		state.Settings.Language,
 		strconv.Itoa(len(slots)),
 	)
 	for _, sl := range slots {
-		fields = append(fields, sl.SlotID, string(sl.Kind), string(sl.TrustTier), sl.CredentialID)
+		fields = append(fields, sl.SlotID, string(sl.Kind), string(sl.TrustTier), sl.CredentialID, crypto.SHA256Hex([]byte(sl.ExternalBlob)))
 	}
 	return crypto.SHA256Hex(crypto.BuildAAD(fields...))
 }
@@ -367,51 +400,52 @@ func (s *Store) ReadSnapshot() (*Snapshot, error) {
 }
 
 func (s *Store) readSnapshotUnlocked() (*Snapshot, error) {
+	snap, _, err := s.readSnapshotAndEncBytesUnlocked()
+	return snap, err
+}
+
+func (s *Store) readSnapshotAndEncBytesUnlocked() (*Snapshot, []byte, error) {
 	rawPtr, err := fsutil.ReadFileLimited(s.currentPath(), maxStateFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, ErrVaultNotInitialized
+			return nil, nil, ErrVaultNotInitialized
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	var ptr CurrentPointer
 	if err := json.Unmarshal(rawPtr, &ptr); err != nil {
-		return nil, fmt.Errorf("parse CURRENT pointer: %w", err)
+		return nil, nil, fmt.Errorf("parse CURRENT pointer: %w", err)
 	}
 	if ptr.VaultID != s.vaultID {
-		return nil, fmt.Errorf("CURRENT pointer vault_id mismatch: got %q want %q", ptr.VaultID, s.vaultID)
+		return nil, nil, fmt.Errorf("CURRENT pointer vault_id mismatch: got %q want %q", ptr.VaultID, s.vaultID)
 	}
 	if !generationNamePattern.MatchString(ptr.Generation) {
-		return nil, fmt.Errorf("invalid generation name %q", ptr.Generation)
+		return nil, nil, fmt.Errorf("invalid generation name %q", ptr.Generation)
 	}
 
 	genDir := filepath.Join(s.generationsDir(), ptr.Generation)
-	if err := verifyGenerationManifest(genDir, ptr); err != nil {
-		return nil, err
+	verifiedFiles, err := readAndVerifyGenerationManifest(genDir, ptr)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	stateBytes, err := fsutil.ReadFileLimited(filepath.Join(genDir, "state.json"), maxStateFileBytes)
-	if err != nil {
-		return nil, err
-	}
 	var state State
-	if err := json.Unmarshal(stateBytes, &state); err != nil {
-		return nil, fmt.Errorf("parse state.json: %w", err)
+	if err := json.Unmarshal(verifiedFiles["state.json"], &state); err != nil {
+		return nil, nil, fmt.Errorf("parse state.json: %w", err)
 	}
 	if state.VaultID != s.vaultID || state.KeyEpoch != ptr.KeyEpoch {
-		return nil, errors.New("state.json vault_id or key_epoch mismatch against CURRENT pointer")
+		return nil, nil, errors.New("state.json vault_id or key_epoch mismatch against CURRENT pointer")
 	}
 
-	indexBytes, err := fsutil.ReadFileLimited(filepath.Join(genDir, "index.json"), maxStateFileBytes)
-	if err != nil {
-		return nil, err
-	}
 	var idx VaultIndex
-	if err := json.Unmarshal(indexBytes, &idx); err != nil {
-		return nil, fmt.Errorf("parse index.json: %w", err)
+	if err := json.Unmarshal(verifiedFiles["index.json"], &idx); err != nil {
+		return nil, nil, fmt.Errorf("parse index.json: %w", err)
 	}
 	if idx.VaultID != s.vaultID || idx.CommitSeq != ptr.CommitSeq || idx.KeyEpoch != ptr.KeyEpoch {
-		return nil, errors.New("index.json metadata mismatch against CURRENT pointer")
+		return nil, nil, errors.New("index.json metadata mismatch against CURRENT pointer")
+	}
+	if idx.Username != state.Username || idx.Settings != state.Settings {
+		return nil, nil, errors.New("index.json security settings or username mismatch against state.json")
 	}
 
 	return &Snapshot{
@@ -419,36 +453,64 @@ func (s *Store) readSnapshotUnlocked() (*Snapshot, error) {
 		State:   state,
 		Index:   idx,
 		GenDir:  genDir,
-	}, nil
+	}, verifiedFiles["vault.enc"], nil
 }
 
-func verifyGenerationManifest(genDir string, ptr CurrentPointer) error {
-	manBytes, err := fsutil.ReadFileLimited(filepath.Join(genDir, "manifest.json"), maxStateFileBytes)
+// readAndVerifyGenerationManifest reads each generation file ONCE with strict symlink rejection
+// and size limits, verifying exact byte length & SHA-256 against manifest.json (eliminates
+// hash-vs-read TOCTOU and unbounded /dev/zero lock DoS).
+func readAndVerifyGenerationManifest(genDir string, ptr CurrentPointer) (map[string][]byte, error) {
+	manPath := filepath.Join(genDir, "manifest.json")
+	manBytes, err := readRegularNoSymlink(manPath, maxStateFileBytes)
 	if err != nil {
-		return fmt.Errorf("read generation manifest: %w", err)
+		return nil, fmt.Errorf("read generation manifest: %w", err)
 	}
 	var man GenerationManifest
 	if err := json.Unmarshal(manBytes, &man); err != nil {
-		return fmt.Errorf("parse generation manifest: %w", err)
+		return nil, fmt.Errorf("parse generation manifest: %w", err)
 	}
 	if man.VaultID != ptr.VaultID || man.Generation != ptr.Generation || man.CommitSeq != ptr.CommitSeq || man.KeyEpoch != ptr.KeyEpoch {
-		return errors.New("generation manifest header does not match CURRENT pointer")
+		return nil, errors.New("generation manifest header does not match CURRENT pointer")
 	}
-	required := []string{"state.json", "vault.enc", "index.json"}
-	for _, name := range required {
+	limits := map[string]int64{
+		"state.json": maxStateFileBytes,
+		"index.json": maxStateFileBytes,
+		"vault.enc":  maxVaultFileBytes,
+	}
+	out := make(map[string][]byte, len(limits))
+	for _, name := range []string{"state.json", "vault.enc", "index.json"} {
 		expected, ok := man.Files[name]
 		if !ok {
-			return fmt.Errorf("generation manifest missing entry %q", name)
+			return nil, fmt.Errorf("generation manifest missing entry %q", name)
 		}
-		digest, size, err := fsutil.HashFileSHA256(filepath.Join(genDir, name))
+		maxCap := limits[name]
+		if expected.Size < 0 || expected.Size > maxCap {
+			return nil, fmt.Errorf("generation manifest size for %q (%d) exceeds safety limit", name, expected.Size)
+		}
+		data, err := readRegularNoSymlink(filepath.Join(genDir, name), expected.Size)
 		if err != nil {
-			return fmt.Errorf("verify generation file %q: %w", name, err)
+			return nil, fmt.Errorf("read generation file %q: %w", name, err)
 		}
-		if digest != expected.SHA256 || size != expected.Size {
-			return fmt.Errorf("integrity verification failed for %s/%s", ptr.Generation, name)
+		if int64(len(data)) != expected.Size || crypto.SHA256Hex(data) != expected.SHA256 {
+			return nil, fmt.Errorf("integrity verification failed for %s/%s", ptr.Generation, name)
 		}
+		out[name] = data
 	}
-	return nil
+	return out, nil
+}
+
+func readRegularNoSymlink(path string, limit int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink vault file %q", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular vault file %q", path)
+	}
+	return fsutil.ReadFileLimited(path, limit)
 }
 
 // ReadSnapshotWithEncryptedVault reads and verifies CURRENT + manifest + state + index + vault.enc
@@ -457,12 +519,9 @@ func (s *Store) ReadSnapshotWithEncryptedVault() (*Snapshot, crypto.SealedBox, e
 	var snap *Snapshot
 	var box crypto.SealedBox
 	err := s.WithLock(func() error {
+		var encBytes []byte
 		var err error
-		snap, err = s.readSnapshotUnlocked()
-		if err != nil {
-			return err
-		}
-		encBytes, err := fsutil.ReadFileLimited(filepath.Join(snap.GenDir, "vault.enc"), maxVaultFileBytes)
+		snap, encBytes, err = s.readSnapshotAndEncBytesUnlocked()
 		if err != nil {
 			return err
 		}
@@ -475,10 +534,14 @@ func (s *Store) ReadSnapshotWithEncryptedVault() (*Snapshot, crypto.SealedBox, e
 }
 
 func (s *Store) decryptPayloadUnlocked(snap *Snapshot, rootKey []byte) (*VaultPayload, error) {
-	encBytes, err := fsutil.ReadFileLimited(filepath.Join(snap.GenDir, "vault.enc"), maxVaultFileBytes)
+	encBytes, err := readRegularNoSymlink(filepath.Join(snap.GenDir, "vault.enc"), maxVaultFileBytes)
 	if err != nil {
 		return nil, err
 	}
+	return s.decryptPayloadFromBytes(snap, encBytes, rootKey)
+}
+
+func (s *Store) decryptPayloadFromBytes(snap *Snapshot, encBytes, rootKey []byte) (*VaultPayload, error) {
 	var box crypto.SealedBox
 	if err := json.Unmarshal(encBytes, &box); err != nil {
 		return nil, fmt.Errorf("parse vault.enc: %w", err)
@@ -619,17 +682,34 @@ func (s *Store) UnlockWithHardware(ctx context.Context, registry *hwunlock.Regis
 	if err != nil {
 		return nil, err
 	}
-	// Re-read latest snapshot under lock and decrypt payload (if keyEpoch rotated concurrently, AEAD fails safely).
+	// Re-read latest snapshot under lock, verify the exact slot still exists with identical AAD,
+	// and decrypt payload (prevents concurrent non-compromised slot removal from still succeeding!).
 	var res *UnlockResult
 	err = s.WithLock(func() error {
-		latest, err := s.readSnapshotUnlocked()
+		latest, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
 		if err != nil {
 			return err
 		}
 		if latest.State.KeyEpoch != snap.State.KeyEpoch {
 			return ErrConflict
 		}
-		payload, err := s.decryptPayloadUnlocked(latest, rootKey)
+		slotStillPresent := false
+		wantAAD := hwunlock.SlotAAD(s.vaultID, snap.State.KeyEpoch, *matched)
+		for _, curSlot := range latest.State.HardwareSlots {
+			if curSlot.SlotID == matched.SlotID &&
+				bytes.Equal(hwunlock.SlotAAD(s.vaultID, latest.State.KeyEpoch, curSlot), wantAAD) &&
+				curSlot.Salt == matched.Salt {
+				if requireHardwareTier && curSlot.TrustTier != hwunlock.TrustTierHardware {
+					return hwunlock.ErrHighSecTierRequired
+				}
+				slotStillPresent = true
+				break
+			}
+		}
+		if !slotStillPresent {
+			return ErrSlotNotFound
+		}
+		payload, err := s.decryptPayloadFromBytes(latest, encBytes, rootKey)
 		if err != nil {
 			return err
 		}
@@ -653,17 +733,23 @@ func (s *Store) UnlockWithHardware(ctx context.Context, registry *hwunlock.Regis
 // MutatePayload acquires vault.lock, verifies optional expectedCommitSeq, decrypts the current payload,
 // invokes mutateFn, and commits a brand-new immutable generation atomically.
 func (s *Store) MutatePayload(rootKey []byte, expectedCommitSeq uint64, mutateFn func(state *State, payload *VaultPayload) error) (*Snapshot, *VaultPayload, error) {
+	return s.MutatePayloadWithRegistry(rootKey, expectedCommitSeq, nil, mutateFn)
+}
+
+// MutatePayloadWithRegistry behaves like MutatePayload and cross-checks hardware provider availability
+// and TrustTierHardware via registry whenever HighSecurityPerOp is enabled.
+func (s *Store) MutatePayloadWithRegistry(rootKey []byte, expectedCommitSeq uint64, registry *hwunlock.Registry, mutateFn func(state *State, payload *VaultPayload) error) (*Snapshot, *VaultPayload, error) {
 	var newSnap *Snapshot
 	var updatedPayload *VaultPayload
 	err := s.WithLock(func() error {
-		snap, err := s.readSnapshotUnlocked()
+		snap, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
 		if err != nil {
 			return err
 		}
 		if expectedCommitSeq > 0 && snap.Pointer.CommitSeq != expectedCommitSeq {
 			return ErrConflict
 		}
-		payload, err := s.decryptPayloadUnlocked(snap, rootKey)
+		payload, err := s.decryptPayloadFromBytes(snap, encBytes, rootKey)
 		if err != nil {
 			return err
 		}
@@ -671,7 +757,7 @@ func (s *Store) MutatePayload(rootKey []byte, expectedCommitSeq uint64, mutateFn
 		if err := mutateFn(&stateCopy, payload); err != nil {
 			return err
 		}
-		if stateCopy.Settings.HighSecurityPerOp && !hasHardwareTierSlot(stateCopy.HardwareSlots, nil) {
+		if stateCopy.Settings.HighSecurityPerOp && !hasHardwareTierSlot(stateCopy.HardwareSlots, registry) {
 			return hwunlock.ErrHighSecTierRequired
 		}
 		stateCopy.Settings = sanitizeSettings(stateCopy.Settings)
@@ -688,9 +774,10 @@ func (s *Store) MutatePayload(rootKey []byte, expectedCommitSeq uint64, mutateFn
 }
 
 // ChangePassword rotates the master password slot. When rotateRootKey is true, it increments keyEpoch,
-// generates a fresh 32-byte rootKey, invalidates old hardware slots, and re-wraps the recovery slot
-// (issuing a fresh offline recovery key unless existingRecoveryKey is provided).
-func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKey bool, existingRecoveryKey string) (*Snapshot, []byte, string, []string, error) {
+// generates a fresh 32-byte rootKey, invalidates old hardware slots, and re-wraps the recovery slot.
+// If HighSecurityPerOp is enabled, hwAuthorized MUST be true (verified via TrustTierHardware by caller)
+// before rotating rootKey or clearing hardware slots.
+func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKey bool, existingRecoveryKey string, hwAuthorized bool) (*Snapshot, []byte, string, []string, error) {
 	if len(newPassword) < 12 {
 		return nil, nil, "", nil, errors.New("new master password must be at least 12 characters")
 	}
@@ -700,9 +787,12 @@ func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKe
 	var invalidatedSlots []string
 
 	err := s.WithLock(func() error {
-		snap, err := s.readSnapshotUnlocked()
+		snap, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
 		if err != nil {
 			return err
+		}
+		if snap.State.Settings.HighSecurityPerOp && rotateRootKey && !hwAuthorized {
+			return hwunlock.ErrHighSecTierRequired
 		}
 		oldRootKey, err := crypto.UnwrapKeyWithAAD(currentPassword, snap.State.PasswordSlot, passwordSlotAAD(s.vaultID, snap.State.KeyEpoch))
 		if err != nil {
@@ -710,7 +800,7 @@ func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKe
 		}
 		defer crypto.ZeroBytes(oldRootKey)
 
-		payload, err := s.decryptPayloadUnlocked(snap, oldRootKey)
+		payload, err := s.decryptPayloadFromBytes(snap, encBytes, oldRootKey)
 		if err != nil {
 			return err
 		}
@@ -963,22 +1053,23 @@ func (s *Store) EnrollHardwareSlot(ctx context.Context, registry *hwunlock.Regis
 // RemoveHardwareSlot removes a bound hardware slot. If compromised is true, callers MUST supply
 // currentPassword so rootKey rotates (keyEpoch++), invalidating any cloned/stolen slot blobs.
 func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Registry, slotID string, rootKey []byte, compromised bool, currentPassword string) (*Snapshot, []byte, string, []string, error) {
-	var removedSlot hwunlock.HardwareSlot
+	var slotsToClean []hwunlock.HardwareSlot
 	var outSnap *Snapshot
 	var outRootKey []byte
 	var newRecoveryKey string
 	var invalidated []string
 
 	err := s.WithLock(func() error {
-		snap, err := s.readSnapshotUnlocked()
+		snap, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
 		if err != nil {
 			return err
 		}
 		idx := -1
+		var targetSlot hwunlock.HardwareSlot
 		for i, sl := range snap.State.HardwareSlots {
 			if sl.SlotID == slotID || strings.EqualFold(sl.Label, slotID) {
 				idx = i
-				removedSlot = sl
+				targetSlot = sl
 				break
 			}
 		}
@@ -996,7 +1087,7 @@ func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Regis
 			}
 			defer crypto.ZeroBytes(verifiedRoot)
 
-			payload, err := s.decryptPayloadUnlocked(snap, verifiedRoot)
+			payload, err := s.decryptPayloadFromBytes(snap, encBytes, verifiedRoot)
 			if err != nil {
 				return err
 			}
@@ -1006,6 +1097,8 @@ func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Regis
 			}
 			stateCopy := snap.State
 			stateCopy.KeyEpoch++
+			// Clean provider credentials for ALL invalidated slots, not just the single selected slot!
+			slotsToClean = append([]hwunlock.HardwareSlot(nil), stateCopy.HardwareSlots...)
 			for _, sl := range stateCopy.HardwareSlots {
 				invalidated = append(invalidated, sl.Label)
 			}
@@ -1043,7 +1136,7 @@ func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Regis
 			return nil
 		}
 
-		payload, err := s.decryptPayloadUnlocked(snap, rootKey)
+		payload, err := s.decryptPayloadFromBytes(snap, encBytes, rootKey)
 		if err != nil {
 			return err
 		}
@@ -1058,6 +1151,7 @@ func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Regis
 		if err != nil {
 			return err
 		}
+		slotsToClean = []hwunlock.HardwareSlot{targetSlot}
 		outSnap = c
 		return nil
 	})
@@ -1066,8 +1160,10 @@ func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Regis
 	}
 
 	if registry != nil {
-		if p, pErr := registry.Get(removedSlot.Kind); pErr == nil {
-			_ = p.Remove(ctx, removedSlot)
+		for _, sl := range slotsToClean {
+			if p, pErr := registry.Get(sl.Kind); pErr == nil {
+				_ = p.Remove(ctx, sl)
+			}
 		}
 	}
 	return outSnap, outRootKey, newRecoveryKey, invalidated, nil
@@ -1238,10 +1334,10 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 	if err := fsutil.WriteSyncedNewFile(filepath.Join(genDir, "manifest.json"), manifestBytes, 0o600); err != nil {
 		return nil, err
 	}
-	if err := platform.SyncDir(genDir); err != nil {
+	if err := platform.SyncDir(genDir); err != nil && !errors.Is(err, platform.ErrDirSyncUnsupported) {
 		return nil, err
 	}
-	if err := platform.SyncDir(s.generationsDir()); err != nil {
+	if err := platform.SyncDir(s.generationsDir()); err != nil && !errors.Is(err, platform.ErrDirSyncUnsupported) {
 		return nil, err
 	}
 

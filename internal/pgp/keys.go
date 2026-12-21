@@ -16,6 +16,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/ProtonMail/go-crypto/openpgp/s2k"
+	"github.com/web-casa/mygo-pgp/internal/fsutil"
 )
 
 type KeyPreset string
@@ -898,7 +899,13 @@ func formatCaps(sig *packet.Signature) string {
 
 func primaryExpired(entity *openpgp.Entity, now time.Time) bool {
 	selfSig, _ := entity.PrimarySelfSignature()
-	if selfSig == nil || selfSig.KeyLifetimeSecs == nil || *selfSig.KeyLifetimeSecs == 0 {
+	if selfSig == nil {
+		return false
+	}
+	if selfSig.SigExpired(now) {
+		return true
+	}
+	if selfSig.KeyLifetimeSecs == nil || *selfSig.KeyLifetimeSecs == 0 {
 		return false
 	}
 	exp := entity.PrimaryKey.CreationTime.Add(time.Duration(*selfSig.KeyLifetimeSecs) * time.Second)
@@ -906,7 +913,13 @@ func primaryExpired(entity *openpgp.Entity, now time.Time) bool {
 }
 
 func subkeyExpired(sk openpgp.Subkey, now time.Time) bool {
-	if sk.Sig == nil || sk.Sig.KeyLifetimeSecs == nil || *sk.Sig.KeyLifetimeSecs == 0 {
+	if sk.Sig == nil {
+		return false
+	}
+	if sk.Sig.SigExpired(now) {
+		return true
+	}
+	if sk.Sig.KeyLifetimeSecs == nil || *sk.Sig.KeyLifetimeSecs == 0 {
 		return false
 	}
 	exp := sk.PublicKey.CreationTime.Add(time.Duration(*sk.Sig.KeyLifetimeSecs) * time.Second)
@@ -991,9 +1004,9 @@ func entityMatchesSuffix(e *openpgp.Entity, norm string) bool {
 	return false
 }
 
-// ReadPublicEntityFromBytes parses a single public entity for quick inspection.
+// ReadPublicEntityFromBytes parses a single public entity for quick inspection (bounded to 4 MiB).
 func ReadPublicEntityFromBytes(r io.Reader) (*openpgp.Entity, error) {
-	data, err := io.ReadAll(r)
+	data, err := fsutil.ReadAllLimited(r, 4<<20)
 	if err != nil {
 		return nil, err
 	}

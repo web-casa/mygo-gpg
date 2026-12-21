@@ -147,8 +147,8 @@ func GenerateOfflineRecoveryKey() (string, error) {
 
 func HintRecoveryKey(key string) string {
 	normalized := NormalizeRecoveryCode(key)
-	if len(normalized) <= 8 {
-		return normalized
+	if len(normalized) < 16 {
+		return "..."
 	}
 	return fmt.Sprintf("...%s", normalized[len(normalized)-8:])
 }

@@ -3,7 +3,9 @@ package rpm
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"os/exec"
@@ -12,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/web-casa/mygo-pgp/internal/pgp"
 )
 
@@ -256,10 +260,7 @@ func TestVerifyFileRejectsHeaderOnlySigWithoutStrongPayloadBinding(t *testing.T)
 		mainTagRelease: makeStringEntry("1"),
 		mainTagArch:    makeStringEntry("noarch"),
 	}
-	mainRaw, err := serializeSignatureHeader(mainEntries)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mainRaw := serializeMainHeaderForTest(t, mainEntries)
 
 	h := sha256.New()
 	h.Write(mainRaw)
@@ -292,10 +293,116 @@ func TestVerifyFileRejectsHeaderOnlySigWithoutStrongPayloadBinding(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if res.Digests.HeaderSHA256 != "OK" {
+		t.Fatalf("expected HeaderSHA256=OK so signature binding check runs, got %+v", res)
+	}
 	if res.OverallStatus == "OK" {
 		t.Fatalf("CRITICAL P0-1: header-only RPM without strong payload digest or header+payload sig passed as OK!")
 	}
 	if res.OverallStatus != "FAILED" {
 		t.Fatalf("expected FAILED for unbound payload RPM, got %+v", res)
 	}
+}
+
+// Regression Pi P0-1: An expired primary key with a non-expired signing subkey MUST report EXPIRED
+// (previously `selfSig, err := entity.PrimarySelfSignature()` mistook *Identity for error!).
+func TestVerifyFileRejectsExpiredPrimaryKeyWithActiveSubkey(t *testing.T) {
+	past := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	primaryCfg := &packet.Config{
+		DefaultHash:     crypto.SHA256,
+		DefaultCipher:   packet.CipherAES256,
+		Algorithm:       packet.PubKeyAlgoEdDSA,
+		Curve:           packet.Curve25519,
+		V6Keys:          false,
+		KeyLifetimeSecs: 3600, // Primary expired 47 hours ago
+		Time:            func() time.Time { return past },
+	}
+	ent, err := openpgp.NewEntity("Expired Primary", "", "exp@example.com", primaryCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subCfg := &packet.Config{
+		DefaultHash:     crypto.SHA256,
+		DefaultCipher:   packet.CipherAES256,
+		Algorithm:       packet.PubKeyAlgoEdDSA,
+		Curve:           packet.Curve25519,
+		V6Keys:          false,
+		KeyLifetimeSecs: 365 * 24 * 3600, // Subkey valid well into future
+		Time:            func() time.Time { return past },
+	}
+	if err := ent.AddSigningSubkey(subCfg); err != nil {
+		t.Fatal(err)
+	}
+	var signSub *packet.PrivateKey
+	for _, sk := range ent.Subkeys {
+		if sk.Sig != nil && sk.Sig.FlagSign && sk.PrivateKey != nil {
+			signSub = sk.PrivateKey
+			break
+		}
+	}
+	if signSub == nil {
+		t.Fatal("missing signing subkey")
+	}
+
+	// Build minimal RPM v4 signed with the expired primary's active subkey.
+	lead := make([]byte, rpmLeadSize)
+	copy(lead[:4], rpmLeadMagic[:])
+	lead[4] = 3
+	mainRaw := serializeMainHeaderForTest(t, map[int]headerEntry{
+		mainTagName:    makeStringEntry("expired-primary-pkg"),
+		mainTagVersion: makeStringEntry("1.0"),
+		mainTagRelease: makeStringEntry("1"),
+		mainTagArch:    makeStringEntry("noarch"),
+	})
+	payload := []byte("rpm-payload-data")
+	combHash := sha256.New()
+	combHash.Write(mainRaw)
+	combHash.Write(payload)
+	combSig, err := createRPMPGPSignature(combHash, signSub, time.Now().UTC().Truncate(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrDigest := sha256.Sum256(mainRaw)
+	sigRaw, err := serializeSignatureHeader(map[int]headerEntry{
+		sigTagSHA256: makeStringEntry(hex.EncodeToString(hdrDigest[:])),
+		sigTagGPG:    {DataType: rpmTypeBin, Count: int32(len(combSig)), Contents: combSig},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	buf.Write(lead)
+	buf.Write(sigRaw)
+	buf.Write(mainRaw)
+	buf.Write(payload)
+	rpmPath := filepath.Join(t.TempDir(), "expired-primary.rpm")
+	if err := os.WriteFile(rpmPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := VerifyFile(context.Background(), rpmPath, openpgp.EntityList{ent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Digests.HeaderSHA256 != "OK" {
+		t.Fatalf("expected HeaderSHA256=OK, got %+v", res)
+	}
+	if res.OverallStatus != "EXPIRED" {
+		t.Fatalf("CRITICAL Pi P0-1: expected EXPIRED for expired primary key, got %+v", res)
+	}
+}
+
+func serializeMainHeaderForTest(t *testing.T, entries map[int]headerEntry) []byte {
+	t.Helper()
+	padded, err := serializeSignatureHeader(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trim trailing 8-byte signature-header alignment padding so Main Header length matches intro.Size exactly.
+	var intro headerIntro
+	if err := binary.Read(bytes.NewReader(padded[:16]), binary.BigEndian, &intro); err != nil {
+		t.Fatal(err)
+	}
+	exactLen := 16 + int(intro.Entries)*16 + int(intro.Size)
+	return padded[:exactLen]
 }

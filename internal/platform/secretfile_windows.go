@@ -5,33 +5,46 @@ package platform
 import (
 	"fmt"
 	"os"
+
+	"golang.org/x/sys/windows"
 )
 
-// OpenRestrictedSecretFile opens path on Windows after rejecting symlinks/reparse points and
-// non-regular files. Callers should store CI secrets in a user-private ACL directory.
+// OpenRestrictedSecretFile opens path directly via CreateFile with FILE_FLAG_OPEN_REPARSE_POINT
+// (eliminating Lstat->Open TOCTOU) and rejects symlinks/reparse points and directories on the live handle.
 func OpenRestrictedSecretFile(path string) (*os.File, error) {
-	info, err := os.Lstat(path)
+	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encode secret file path %q: %w", path, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink secret file %q", path)
+	h, err := windows.CreateFile(
+		p,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("open secret file %q: %w", path, err)
 	}
-	if !info.Mode().IsRegular() {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("stat secret file handle %q: %w", path, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("refusing symlink/reparse point secret file %q", path)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("secret file %q must be a regular file", path)
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("secret file %q must be a regular file", path)
+	f := os.NewFile(uintptr(h), path)
+	if f == nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("wrap Windows file handle for %q", path)
 	}
 	return f, nil
 }

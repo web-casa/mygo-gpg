@@ -199,7 +199,7 @@ func (rc *rootContext) unlockForCommand(svc *app.Service) error {
 	if err != nil {
 		return err
 	}
-	totpCode, err := prompt.ReadLine("TOTP or recovery code")
+	totpCode, err := prompt.ReadSecret("TOTP or recovery code")
 	if err != nil {
 		return err
 	}
@@ -289,52 +289,57 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 		},
 	})
 
-	var icon, color string
-	var makeDefault bool
-	createCmd := &cobra.Command{
-		Use:   "create <name>",
-		Short: "Create a new Vault profile",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			prof, err := svc.CreateProfile(args[0], icon, color, makeDefault)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(prof, func(w io.Writer) {
-				writef(w, "Created profile %q (%s)\n", prof.Name, prof.ID)
-			})
-		},
+	{
+		var icon, color string
+		var makeDefault bool
+		createCmd := &cobra.Command{
+			Use:   "create <name>",
+			Short: "Create a new Vault profile",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, args []string) error {
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				prof, err := svc.CreateProfile(args[0], icon, color, makeDefault)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(prof, func(w io.Writer) {
+					writef(w, "Created profile %q (%s)\n", prof.Name, prof.ID)
+				})
+			},
+		}
+		createCmd.Flags().StringVar(&icon, "icon", "shield", "Profile icon hint")
+		createCmd.Flags().StringVar(&color, "color", "blue", "Profile color hint")
+		createCmd.Flags().BoolVar(&makeDefault, "default", false, "Set as default profile")
+		profileCmd.AddCommand(createCmd)
 	}
-	createCmd.Flags().StringVar(&icon, "icon", "shield", "Profile icon hint")
-	createCmd.Flags().StringVar(&color, "color", "blue", "Profile color hint")
-	createCmd.Flags().BoolVar(&makeDefault, "default", false, "Set as default profile")
-	profileCmd.AddCommand(createCmd)
 
-	renameCmd := &cobra.Command{
-		Use:   "rename <id-or-name> <new-name>",
-		Short: "Rename a Vault profile (UUID directory remains unchanged)",
-		Args:  cobra.ExactArgs(2),
-		RunE: func(_ *cobra.Command, args []string) error {
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			prof, err := svc.RenameProfile(args[0], args[1], icon, color)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(prof, func(w io.Writer) {
-				writef(w, "Renamed profile to %q (%s)\n", prof.Name, prof.ID)
-			})
-		},
+	{
+		var icon, color string
+		renameCmd := &cobra.Command{
+			Use:   "rename <id-or-name> <new-name>",
+			Short: "Rename a Vault profile (UUID directory remains unchanged)",
+			Args:  cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				prof, err := svc.RenameProfile(args[0], args[1], icon, color)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(prof, func(w io.Writer) {
+					writef(w, "Renamed profile to %q (%s)\n", prof.Name, prof.ID)
+				})
+			},
+		}
+		renameCmd.Flags().StringVar(&icon, "icon", "", "Updated icon hint")
+		renameCmd.Flags().StringVar(&color, "color", "", "Updated color hint")
+		profileCmd.AddCommand(renameCmd)
 	}
-	renameCmd.Flags().StringVar(&icon, "icon", "", "Updated icon hint")
-	renameCmd.Flags().StringVar(&color, "color", "", "Updated color hint")
-	profileCmd.AddCommand(renameCmd)
 
 	profileCmd.AddCommand(&cobra.Command{
 		Use:   "default <id-or-name>",

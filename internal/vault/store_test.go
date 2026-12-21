@@ -171,7 +171,7 @@ func TestStoreImmutableGenerationsRecoveryHardwareAndTamper(t *testing.T) {
 		t.Fatalf("expected old key_epoch generations to be purged, remaining: %d", len(genEntries))
 	}
 
-	// Regression P1-1: Offline tampering of state.json (e.g. changing Username / HighSecurityPerOp)
+	// Regression P1-1: Offline tampering of state.json (e.g. changing auto_lock_minutes OR HighSecurityPerOp)
 	// EVEN IF manifest.json SHA-256 is recomputed MUST fail vault.enc AEAD authentication!
 	statePath := filepath.Join(recOut.Snapshot.GenDir, "state.json")
 	origStateBytes, _ := os.ReadFile(statePath)
@@ -179,7 +179,7 @@ func TestStoreImmutableGenerationsRecoveryHardwareAndTamper(t *testing.T) {
 	origManBytes, _ := os.ReadFile(manPath)
 
 	tamperedState := recOut.Snapshot.State
-	tamperedState.Settings.HighSecurityPerOp = true // flipped offline without re-encrypting vault.enc
+	tamperedState.Settings.AutoLockMinutes = 0 // attempted disable of auto-lock offline
 	tamperedStateBytes, _ := json.MarshalIndent(tamperedState, "", "  ")
 	_ = os.WriteFile(statePath, tamperedStateBytes, 0o600)
 	var man GenerationManifest
@@ -189,7 +189,7 @@ func TestStoreImmutableGenerationsRecoveryHardwareAndTamper(t *testing.T) {
 	_ = os.WriteFile(manPath, newManBytes, 0o600)
 
 	if _, _, err := store.DecryptPayload(recOut.RootKey); err == nil {
-		t.Fatalf("CRITICAL P1-1: tampered state.json with recomputed manifest passed vault.enc AEAD!")
+		t.Fatalf("CRITICAL Pi P1-1: tampered auto_lock_minutes with recomputed manifest passed vault.enc AEAD!")
 	}
 	// Restore clean state.json & manifest.json before continuing.
 	_ = os.WriteFile(statePath, origStateBytes, 0o600)

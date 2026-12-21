@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/web-casa/mygo-pgp/internal/crypto"
@@ -83,6 +84,7 @@ type Provider interface {
 }
 
 type Registry struct {
+	mu        sync.RWMutex
 	providers map[SlotKind]Provider
 }
 
@@ -100,6 +102,8 @@ func (r *Registry) Register(p Provider) {
 	if p == nil {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.providers[p.Kind()] = p
 }
 
@@ -107,7 +111,9 @@ func (r *Registry) Get(kind SlotKind) (Provider, error) {
 	if r == nil {
 		return nil, fmt.Errorf("%w: %s", ErrProviderUnavailable, kind)
 	}
+	r.mu.RLock()
 	p, ok := r.providers[kind]
+	r.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrProviderUnavailable, kind)
 	}
@@ -122,8 +128,14 @@ func (r *Registry) Capabilities() []Capability {
 	if r == nil {
 		return nil
 	}
-	out := make([]Capability, 0, len(r.providers))
+	r.mu.RLock()
+	list := make([]Provider, 0, len(r.providers))
 	for _, p := range r.providers {
+		list = append(list, p)
+	}
+	r.mu.RUnlock()
+	out := make([]Capability, 0, len(list))
+	for _, p := range list {
 		out = append(out, p.Available())
 	}
 	return out

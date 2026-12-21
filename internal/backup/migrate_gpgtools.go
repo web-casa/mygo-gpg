@@ -69,6 +69,7 @@ type MigrateGPGToolsOptions struct {
 	GPGKeyPassphrase   string // Optional passphrase if legacy GPG secret keys were individually passphrase-protected
 	MigrateAuditLog    bool
 	AllowEmptyKeys     bool // Explicitly permit committing a vault even if legacy backup contained 0 keys
+	ForceOverwrite     bool // Explicitly permit overwriting an already-initialized target vault
 }
 
 type MigrateGPGToolsResult struct {
@@ -91,6 +92,17 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 	if opts.TargetStore == nil {
 		return nil, errors.New("target vault store is required")
 	}
+	// Check target store state BEFORE decrypting/extracting so we never silently overwrite an existing vault.
+	keyEpoch := uint64(1)
+	if existingSnap, sErr := opts.TargetStore.ReadSnapshot(); sErr == nil {
+		if !opts.ForceOverwrite {
+			return nil, errors.New("target vault is already initialized; pass --force (or select a new profile) to overwrite")
+		}
+		keyEpoch = existingSnap.State.KeyEpoch + 1
+	} else if !errors.Is(sErr, vault.ErrVaultNotInitialized) {
+		return nil, fmt.Errorf("cannot safely inspect target vault before migration: %w", sErr)
+	}
+
 	raw, err := fsutil.ReadFileLimited(opts.LegacyBackupPath, maxEnvelopeBytes)
 	if err != nil {
 		return nil, err
@@ -217,7 +229,6 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 	}
 
 	targetVaultID := opts.TargetStore.VaultID()
-	keyEpoch := uint64(1)
 	pwSlot, err := crypto.WrapKeyWithAAD(newPassword, freshRootKey, vaultSlotAAD(targetVaultID, "password", keyEpoch))
 	if err != nil {
 		return nil, err
@@ -275,7 +286,13 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 	}
 
 	if opts.MigrateAuditLog && legPayload.AuditLog != "" {
-		if auditBytes, decErr := base64.StdEncoding.DecodeString(legPayload.AuditLog); decErr == nil && int64(len(auditBytes)) <= maxAuditBytes {
+		if int64(base64.StdEncoding.DecodedLen(len(legPayload.AuditLog))) > maxAuditBytes {
+			warnings = append(warnings, fmt.Sprintf("legacy audit.log exceeds %d byte cap and was skipped", maxAuditBytes))
+		} else if auditBytes, decErr := base64.StdEncoding.DecodeString(legPayload.AuditLog); decErr != nil {
+			warnings = append(warnings, fmt.Sprintf("legacy audit.log could not be decoded (%v) and was skipped", decErr))
+		} else if int64(len(auditBytes)) > maxAuditBytes {
+			warnings = append(warnings, fmt.Sprintf("legacy audit.log exceeds %d byte cap and was skipped", maxAuditBytes))
+		} else {
 			if _, wErr := fsutil.WriteFileAtomic(opts.TargetStore.AuditPath(), auditBytes, 0o600); wErr != nil {
 				warnings = append(warnings, fmt.Sprintf("could not migrate legacy audit.log: %v", wErr))
 			}
@@ -588,21 +605,43 @@ func runIsolatedGPGExport(ctx context.Context, gpgBin, gpgHome string, secret bo
 	if secret {
 		cmd.Stdin = strings.NewReader(passphrase + "\n")
 	}
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	stderr := &cappedBuffer{max: 64 * 1024}
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
+		crypto.ZeroBytes(stdout.Bytes())
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			c.buf.Write(p[:rem])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }
 
 func killIsolatedGPGAgent(ctx context.Context, gpgHome string) {
 	gpgconfBin, err := exec.LookPath("gpgconf")
 	if err != nil {
 		return
 	}
-	killCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Detach from caller cancellation so isolated gpg-agent is ALWAYS stopped before temp dir removal.
+	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(killCtx, gpgconfBin, "--homedir", gpgHome, "--kill", "gpg-agent")
 	cmd.Env = minimalGPGEnv(gpgHome)

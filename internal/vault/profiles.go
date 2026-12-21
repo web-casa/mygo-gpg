@@ -347,9 +347,10 @@ func (ps *ProfileStore) SetDefault(idOrName string) (*VaultProfile, error) {
 	return selected, err
 }
 
-// Delete writes a persistent .deleted tombstone inside the vault under (profiles.lock -> vault.lock),
-// removes the profile from profiles.json, and moves the vault directory into .trash/ before cleanup
-// so concurrent Store handles immediately observe ErrVaultDeleted and cannot race with RemoveAll.
+// Delete acquires profiles.lock -> locks/<id>.lock (kept outside vaults/<id> so directory rename
+// never alters lock inode identity), removes the profile from profiles.json, writes a persistent
+// locks/<id>.deleted tombstone, moves vaults/<id> into .trash/ while still holding the vault lock,
+// and cleans up the trashed directory afterwards.
 func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 	var removed *VaultProfile
 	var trashDir string
@@ -373,17 +374,16 @@ func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 		if err != nil {
 			return err
 		}
-		// Respect strict lock ordering: profiles.lock -> vault.lock.
-		unlockVault, err := platform.LockFile(filepath.Join(vdir, ".lock"))
+		lockPath, tombstonePath := vaultLockAndTombstonePaths(vdir, target.ID)
+
+		// Respect strict lock ordering: profiles.lock -> locks/<id>.lock.
+		unlockVault, err := platform.LockFile(lockPath)
 		if err != nil {
 			return err
 		}
+		defer func() { _ = unlockVault() }()
 
-		// Write tombstone so any concurrent holder acquiring .lock sees ErrVaultDeleted.
-		tombstone := filepath.Join(vdir, deletedTombstoneName)
-		_ = fsutil.WriteSyncedNewFile(tombstone, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
-		_ = platform.SyncDir(vdir)
-
+		// 1. Remove from profiles.json first so a crash never leaves a tombstone blocking an indexed profile.
 		idx.Profiles = append(idx.Profiles[:targetIdx], idx.Profiles[targetIdx+1:]...)
 		if idx.DefaultVaultID == target.ID {
 			if len(idx.Profiles) > 0 {
@@ -392,21 +392,25 @@ func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 				idx.DefaultVaultID = ""
 			}
 		}
-		saveErr := ps.saveUnlocked(idx)
-		if saveErr != nil {
-			_ = os.Remove(tombstone)
-			_ = unlockVault()
+		if saveErr := ps.saveUnlocked(idx); saveErr != nil {
 			return saveErr
 		}
-		// Release vault.lock before renaming/moving vdir (required on Windows where open handles block rename).
-		_ = unlockVault()
 
+		// 2. Persist tombstone beside the external lock file so any waiting Store immediately observes ErrVaultDeleted.
+		if tErr := fsutil.WriteSyncedNewFile(tombstonePath, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600); tErr != nil && !errors.Is(tErr, os.ErrExist) {
+			return fmt.Errorf("write vault deletion tombstone: %w", tErr)
+		}
+		if sErr := platform.SyncDir(filepath.Dir(tombstonePath)); sErr != nil && !errors.Is(sErr, platform.ErrDirSyncUnsupported) {
+			return fmt.Errorf("sync vault deletion tombstone directory: %w", sErr)
+		}
+
+		// 3. Move vault directory into .trash/ while STILL holding locks/<id>.lock (lock is outside vdir!).
 		trashRoot := filepath.Join(ps.dataDir, ".trash")
 		if mkErr := os.MkdirAll(trashRoot, 0o700); mkErr == nil {
 			candidate := filepath.Join(trashRoot, fmt.Sprintf("%s-%d", target.ID, time.Now().UTC().UnixNano()))
 			if renErr := os.Rename(vdir, candidate); renErr == nil {
 				trashDir = candidate
-			} else {
+			} else if !errors.Is(renErr, os.ErrNotExist) {
 				trashDir = vdir
 			}
 		} else {
