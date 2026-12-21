@@ -1,0 +1,1400 @@
+package vault
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/web-casa/mygo-pgp/internal/auth"
+	"github.com/web-casa/mygo-pgp/internal/crypto"
+	"github.com/web-casa/mygo-pgp/internal/fsutil"
+	"github.com/web-casa/mygo-pgp/internal/hwunlock"
+	"github.com/web-casa/mygo-pgp/internal/pgp"
+	"github.com/web-casa/mygo-pgp/internal/platform"
+)
+
+const (
+	vaultSchemaVersion    = 1
+	maxVaultFileBytes     = 64 << 20 // 64 MiB
+	maxStateFileBytes     = 4 << 20  // 4 MiB
+	keepOldGenerations    = 3
+	defaultAutoLockMin    = 15
+	defaultClipClearSecs  = 30
+	defaultExpiryWarnDays = 30
+	deletedTombstoneName  = ".deleted"
+)
+
+var (
+	ErrVaultNotInitialized = errors.New("vault is not initialized")
+	ErrVaultAlreadyExists  = errors.New("vault is already initialized")
+	ErrVaultDeleted        = errors.New("vault profile has been deleted")
+	ErrConflict            = errors.New("vault state changed concurrently; please retry")
+	ErrInvalidCredentials  = errors.New("invalid vault credentials")
+	ErrInvalidSecondFactor = errors.New("invalid TOTP code or recovery code")
+	ErrSlotNotFound        = errors.New("hardware unlock slot not found")
+	generationNamePattern  = regexp.MustCompile(`^gen-[0-9]{8,}$`)
+)
+
+type CurrentPointer struct {
+	SchemaVersion int       `json:"schema_version"`
+	VaultID       string    `json:"vault_id"`
+	CommitSeq     uint64    `json:"commit_seq"`
+	KeyEpoch      uint64    `json:"key_epoch"`
+	Generation    string    `json:"generation"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type FileDigest struct {
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type GenerationManifest struct {
+	SchemaVersion int                   `json:"schema_version"`
+	VaultID       string                `json:"vault_id"`
+	Generation    string                `json:"generation"`
+	CommitSeq     uint64                `json:"commit_seq"`
+	KeyEpoch      uint64                `json:"key_epoch"`
+	Files         map[string]FileDigest `json:"files"`
+}
+
+type VaultSettings struct {
+	HighSecurityPerOp     bool   `json:"high_security_per_op"`
+	AutoLockMinutes       int    `json:"auto_lock_minutes"`
+	CloseToTray           bool   `json:"close_to_tray"`
+	ClipboardClearSeconds int    `json:"clipboard_clear_seconds"`
+	ExpiryWarnDays        int    `json:"expiry_warn_days"`
+	Language              string `json:"language"` // "", "zh-CN", "en-US"
+}
+
+func DefaultSettings() VaultSettings {
+	return VaultSettings{
+		HighSecurityPerOp:     false,
+		AutoLockMinutes:       defaultAutoLockMin,
+		CloseToTray:           true,
+		ClipboardClearSeconds: defaultClipClearSecs,
+		ExpiryWarnDays:        defaultExpiryWarnDays,
+		Language:              "",
+	}
+}
+
+type State struct {
+	SchemaVersion   int                     `json:"schema_version"`
+	VaultID         string                  `json:"vault_id"`
+	Username        string                  `json:"username"`
+	KeyEpoch        uint64                  `json:"key_epoch"`
+	CreatedAt       time.Time               `json:"created_at"`
+	UpdatedAt       time.Time               `json:"updated_at"`
+	PasswordSlot    crypto.WrappedKey       `json:"password_slot"`
+	RecoverySlot    crypto.WrappedKey       `json:"recovery_slot"`
+	RecoveryKeyHint string                  `json:"recovery_key_hint"`
+	HardwareSlots   []hwunlock.HardwareSlot `json:"hardware_slots,omitempty"`
+	Settings        VaultSettings           `json:"settings"`
+}
+
+type VaultPayload struct {
+	TOTPSecret        string                    `json:"totp_secret"`
+	RecoveryCodes     []auth.RecoveryCodeRecord `json:"recovery_codes"`
+	Keys              []pgp.StoredKeyRecord     `json:"keys"`
+	DefaultSigningKey string                    `json:"default_signing_key,omitempty"`
+}
+
+type HardwareSlotSummary struct {
+	SlotID    string             `json:"slot_id"`
+	Label     string             `json:"label"`
+	Kind      hwunlock.SlotKind  `json:"kind"`
+	TrustTier hwunlock.TrustTier `json:"trust_tier"`
+	CreatedAt time.Time          `json:"created_at"`
+}
+
+// VaultIndex is a non-sensitive display snapshot stored alongside vault.enc so that
+// high-security per-op vaults can render full UI views without keeping rootKey in memory.
+type VaultIndex struct {
+	SchemaVersion       int                   `json:"schema_version"`
+	VaultID             string                `json:"vault_id"`
+	Username            string                `json:"username"`
+	CommitSeq           uint64                `json:"commit_seq"`
+	KeyEpoch            uint64                `json:"key_epoch"`
+	Settings            VaultSettings         `json:"settings"`
+	DefaultSigningKey   string                `json:"default_signing_key,omitempty"`
+	RecoveryKeyHint     string                `json:"recovery_key_hint"`
+	UnusedRecoveryCodes int                   `json:"unused_recovery_codes"`
+	HardwareSlots       []HardwareSlotSummary `json:"hardware_slots,omitempty"`
+	Keys                []pgp.KeySummary      `json:"keys,omitempty"`
+	UpdatedAt           time.Time             `json:"updated_at"`
+}
+
+// Snapshot represents a verified immutable generation loaded from disk.
+type Snapshot struct {
+	Pointer     CurrentPointer
+	State       State
+	Index       VaultIndex
+	GenDir      string
+	SyncWarning string
+}
+
+// Store manages one Vault directory using immutable generation commits under .lock.
+type Store struct {
+	vaultID  string
+	vaultDir string
+}
+
+func NewStore(vaultID, vaultDir string) (*Store, error) {
+	if !ValidateVaultID(vaultID) {
+		return nil, fmt.Errorf("invalid vault ID %q", vaultID)
+	}
+	abs, err := platform.ResolveDataDir(vaultDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{vaultID: vaultID, vaultDir: abs}, nil
+}
+
+func (s *Store) VaultID() string   { return s.vaultID }
+func (s *Store) Dir() string       { return s.vaultDir }
+func (s *Store) LockPath() string  { return filepath.Join(s.vaultDir, ".lock") }
+func (s *Store) AuditPath() string { return filepath.Join(s.vaultDir, "audit.log") }
+func (s *Store) currentPath() string {
+	return filepath.Join(s.vaultDir, "CURRENT")
+}
+func (s *Store) generationsDir() string {
+	return filepath.Join(s.vaultDir, "generations")
+}
+
+func (s *Store) WithLock(fn func() error) error {
+	if s.isDeleted() {
+		return ErrVaultDeleted
+	}
+	unlock, err := platform.LockFile(s.LockPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unlock() }()
+	if s.isDeleted() {
+		return ErrVaultDeleted
+	}
+	return fn()
+}
+
+func (s *Store) isDeleted() bool {
+	_, err := os.Stat(filepath.Join(s.vaultDir, deletedTombstoneName))
+	return err == nil
+}
+
+func (s *Store) Initialized() bool {
+	_, err := os.Stat(s.currentPath())
+	return err == nil
+}
+
+func passwordSlotAAD(vaultID string, keyEpoch uint64) []byte {
+	return crypto.BuildAAD("mygopgp", "v1", "slot", vaultID, "password", strconv.FormatUint(keyEpoch, 10))
+}
+
+func recoverySlotAAD(vaultID string, keyEpoch uint64) []byte {
+	return crypto.BuildAAD("mygopgp", "v1", "slot", vaultID, "recovery", strconv.FormatUint(keyEpoch, 10))
+}
+
+// StatePolicyDigest produces a canonical SHA-256 commitment over security-critical plaintext
+// fields in state.json (username, high_security_per_op flag, and every bound hardware slot's
+// ID/Kind/TrustTier/CredentialID) so any offline tampering with state.json or manifest.json fails
+// vault.enc AEAD decryption cryptographically.
+func StatePolicyDigest(state State) string {
+	slots := make([]hwunlock.HardwareSlot, len(state.HardwareSlots))
+	copy(slots, state.HardwareSlots)
+	sort.Slice(slots, func(i, j int) bool {
+		return slots[i].SlotID < slots[j].SlotID
+	})
+	fields := make([]string, 0, 4+len(slots)*4)
+	fields = append(fields,
+		"policy-v1",
+		state.Username,
+		strconv.FormatBool(state.Settings.HighSecurityPerOp),
+		strconv.Itoa(len(slots)),
+	)
+	for _, sl := range slots {
+		fields = append(fields, sl.SlotID, string(sl.Kind), string(sl.TrustTier), sl.CredentialID)
+	}
+	return crypto.SHA256Hex(crypto.BuildAAD(fields...))
+}
+
+// PayloadAAD returns the canonical length-prefixed AEAD AAD authenticating vault.enc against
+// vaultID, keyEpoch, commitSeq, and the critical security policy in state.json.
+func PayloadAAD(state State, commitSeq uint64) []byte {
+	return crypto.BuildAAD(
+		"mygopgp", "v1", "vault",
+		state.VaultID,
+		strconv.FormatUint(state.KeyEpoch, 10),
+		strconv.FormatUint(commitSeq, 10),
+		StatePolicyDigest(state),
+	)
+}
+
+func vaultPayloadAAD(state State, commitSeq uint64) []byte {
+	return PayloadAAD(state, commitSeq)
+}
+
+type InitOptions struct {
+	Username          string
+	Password          string
+	Settings          *VaultSettings
+	InitialKeys       []pgp.StoredKeyRecord
+	DefaultSigningKey string
+}
+
+type InitResult struct {
+	Snapshot           *Snapshot
+	TOTPSecret         string
+	TOTPProvisionURL   string
+	RecoveryCodes      []string
+	OfflineRecoveryKey string
+	RootKey            []byte // Caller must ZeroBytes when done (or drop in high-sec mode).
+}
+
+// Init creates generation 1 for a brand-new vault.
+func (s *Store) Init(opts InitOptions) (*InitResult, error) {
+	username := strings.TrimSpace(opts.Username)
+	if username == "" {
+		return nil, errors.New("username is required")
+	}
+	if len(opts.Password) < 12 {
+		return nil, errors.New("master password must be at least 12 characters")
+	}
+
+	var result *InitResult
+	err := s.WithLock(func() error {
+		if s.Initialized() {
+			return ErrVaultAlreadyExists
+		}
+		if err := os.MkdirAll(s.generationsDir(), 0o700); err != nil {
+			return err
+		}
+
+		rootKey, err := crypto.RandomBytes(32)
+		if err != nil {
+			return err
+		}
+		keyEpoch := uint64(1)
+		commitSeq := uint64(1)
+
+		totpSecret, totpURL, err := auth.GenerateTOTPSecret("mygo-pgp", username)
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		recoveryCodes, recoveryRecords, err := auth.GenerateRecoveryCodes()
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		offlineKey, err := auth.GenerateOfflineRecoveryKey()
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+
+		pwSlot, err := crypto.WrapKeyWithAAD(opts.Password, rootKey, passwordSlotAAD(s.vaultID, keyEpoch))
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		recSlot, err := crypto.WrapKeyWithAAD(auth.CanonicalOfflineRecoveryKey(offlineKey), rootKey, recoverySlotAAD(s.vaultID, keyEpoch))
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+
+		settings := DefaultSettings()
+		if opts.Settings != nil {
+			settings = sanitizeSettings(*opts.Settings)
+			settings.HighSecurityPerOp = false // Cannot enable before a hardware slot is enrolled.
+		}
+
+		now := time.Now().UTC()
+		state := State{
+			SchemaVersion:   vaultSchemaVersion,
+			VaultID:         s.vaultID,
+			Username:        username,
+			KeyEpoch:        keyEpoch,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			PasswordSlot:    pwSlot,
+			RecoverySlot:    recSlot,
+			RecoveryKeyHint: auth.HintRecoveryKey(offlineKey),
+			Settings:        settings,
+		}
+		payload := VaultPayload{
+			TOTPSecret:        totpSecret,
+			RecoveryCodes:     recoveryRecords,
+			Keys:              opts.InitialKeys,
+			DefaultSigningKey: opts.DefaultSigningKey,
+		}
+
+		snap, err := s.commitGenerationUnlocked(commitSeq, state, payload, rootKey, false)
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		result = &InitResult{
+			Snapshot:           snap,
+			TOTPSecret:         totpSecret,
+			TOTPProvisionURL:   totpURL,
+			RecoveryCodes:      recoveryCodes,
+			OfflineRecoveryKey: offlineKey,
+			RootKey:            rootKey,
+		}
+		return nil
+	})
+	return result, err
+}
+
+// ReadSnapshot loads and verifies the CURRENT immutable generation (manifest + SHA-256 digests).
+func (s *Store) ReadSnapshot() (*Snapshot, error) {
+	var snap *Snapshot
+	err := s.WithLock(func() error {
+		var err error
+		snap, err = s.readSnapshotUnlocked()
+		return err
+	})
+	return snap, err
+}
+
+func (s *Store) readSnapshotUnlocked() (*Snapshot, error) {
+	rawPtr, err := fsutil.ReadFileLimited(s.currentPath(), maxStateFileBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrVaultNotInitialized
+		}
+		return nil, err
+	}
+	var ptr CurrentPointer
+	if err := json.Unmarshal(rawPtr, &ptr); err != nil {
+		return nil, fmt.Errorf("parse CURRENT pointer: %w", err)
+	}
+	if ptr.VaultID != s.vaultID {
+		return nil, fmt.Errorf("CURRENT pointer vault_id mismatch: got %q want %q", ptr.VaultID, s.vaultID)
+	}
+	if !generationNamePattern.MatchString(ptr.Generation) {
+		return nil, fmt.Errorf("invalid generation name %q", ptr.Generation)
+	}
+
+	genDir := filepath.Join(s.generationsDir(), ptr.Generation)
+	if err := verifyGenerationManifest(genDir, ptr); err != nil {
+		return nil, err
+	}
+
+	stateBytes, err := fsutil.ReadFileLimited(filepath.Join(genDir, "state.json"), maxStateFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	var state State
+	if err := json.Unmarshal(stateBytes, &state); err != nil {
+		return nil, fmt.Errorf("parse state.json: %w", err)
+	}
+	if state.VaultID != s.vaultID || state.KeyEpoch != ptr.KeyEpoch {
+		return nil, errors.New("state.json vault_id or key_epoch mismatch against CURRENT pointer")
+	}
+
+	indexBytes, err := fsutil.ReadFileLimited(filepath.Join(genDir, "index.json"), maxStateFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	var idx VaultIndex
+	if err := json.Unmarshal(indexBytes, &idx); err != nil {
+		return nil, fmt.Errorf("parse index.json: %w", err)
+	}
+	if idx.VaultID != s.vaultID || idx.CommitSeq != ptr.CommitSeq || idx.KeyEpoch != ptr.KeyEpoch {
+		return nil, errors.New("index.json metadata mismatch against CURRENT pointer")
+	}
+
+	return &Snapshot{
+		Pointer: ptr,
+		State:   state,
+		Index:   idx,
+		GenDir:  genDir,
+	}, nil
+}
+
+func verifyGenerationManifest(genDir string, ptr CurrentPointer) error {
+	manBytes, err := fsutil.ReadFileLimited(filepath.Join(genDir, "manifest.json"), maxStateFileBytes)
+	if err != nil {
+		return fmt.Errorf("read generation manifest: %w", err)
+	}
+	var man GenerationManifest
+	if err := json.Unmarshal(manBytes, &man); err != nil {
+		return fmt.Errorf("parse generation manifest: %w", err)
+	}
+	if man.VaultID != ptr.VaultID || man.Generation != ptr.Generation || man.CommitSeq != ptr.CommitSeq || man.KeyEpoch != ptr.KeyEpoch {
+		return errors.New("generation manifest header does not match CURRENT pointer")
+	}
+	required := []string{"state.json", "vault.enc", "index.json"}
+	for _, name := range required {
+		expected, ok := man.Files[name]
+		if !ok {
+			return fmt.Errorf("generation manifest missing entry %q", name)
+		}
+		digest, size, err := fsutil.HashFileSHA256(filepath.Join(genDir, name))
+		if err != nil {
+			return fmt.Errorf("verify generation file %q: %w", name, err)
+		}
+		if digest != expected.SHA256 || size != expected.Size {
+			return fmt.Errorf("integrity verification failed for %s/%s", ptr.Generation, name)
+		}
+	}
+	return nil
+}
+
+// ReadSnapshotWithEncryptedVault reads and verifies CURRENT + manifest + state + index + vault.enc
+// all under a single vault.lock acquisition so concurrent commits cannot prune the generation mid-read.
+func (s *Store) ReadSnapshotWithEncryptedVault() (*Snapshot, crypto.SealedBox, error) {
+	var snap *Snapshot
+	var box crypto.SealedBox
+	err := s.WithLock(func() error {
+		var err error
+		snap, err = s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		encBytes, err := fsutil.ReadFileLimited(filepath.Join(snap.GenDir, "vault.enc"), maxVaultFileBytes)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(encBytes, &box); err != nil {
+			return fmt.Errorf("parse vault.enc: %w", err)
+		}
+		return nil
+	})
+	return snap, box, err
+}
+
+func (s *Store) decryptPayloadUnlocked(snap *Snapshot, rootKey []byte) (*VaultPayload, error) {
+	encBytes, err := fsutil.ReadFileLimited(filepath.Join(snap.GenDir, "vault.enc"), maxVaultFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	var box crypto.SealedBox
+	if err := json.Unmarshal(encBytes, &box); err != nil {
+		return nil, fmt.Errorf("parse vault.enc: %w", err)
+	}
+	aad := vaultPayloadAAD(snap.State, snap.Pointer.CommitSeq)
+	plain, err := crypto.DecryptWithAAD(rootKey, box, aad)
+	if err != nil {
+		return nil, ErrInvalidCredentials
+	}
+	defer crypto.ZeroBytes(plain)
+
+	var payload VaultPayload
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		return nil, fmt.Errorf("parse decrypted vault payload: %w", err)
+	}
+	return &payload, nil
+}
+
+// DecryptPayload decrypts the current generation's vault.enc using rootKey.
+func (s *Store) DecryptPayload(rootKey []byte) (*Snapshot, *VaultPayload, error) {
+	var snap *Snapshot
+	var payload *VaultPayload
+	err := s.WithLock(func() error {
+		var err error
+		snap, err = s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		payload, err = s.decryptPayloadUnlocked(snap, rootKey)
+		return err
+	})
+	return snap, payload, err
+}
+
+type UnlockResult struct {
+	Snapshot         *Snapshot
+	Payload          *VaultPayload
+	RootKey          []byte
+	UsedRecoveryCode bool
+	RemainingCodes   int
+	UsedHardwareSlot *HardwareSlotSummary
+}
+
+// UnlockWithPassword verifies username, password, and TOTP (or single-use 80-bit recovery code).
+// If a recovery code is consumed, a new immutable generation is atomically committed under .lock.
+func (s *Store) UnlockWithPassword(username, password, secondFactor string) (*UnlockResult, error) {
+	var res *UnlockResult
+	err := s.WithLock(func() error {
+		snap, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(username) != "" && strings.TrimSpace(username) != snap.State.Username {
+			return ErrInvalidCredentials
+		}
+		rootKey, err := crypto.UnwrapKeyWithAAD(password, snap.State.PasswordSlot, passwordSlotAAD(s.vaultID, snap.State.KeyEpoch))
+		if err != nil {
+			return ErrInvalidCredentials
+		}
+		payload, err := s.decryptPayloadUnlocked(snap, rootKey)
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+
+		usedRecovery := false
+		if !auth.ValidateTOTP(payload.TOTPSecret, secondFactor) {
+			matched, updatedCodes, recErr := auth.ConsumeRecoveryCode(payload.RecoveryCodes, secondFactor)
+			if recErr != nil {
+				crypto.ZeroBytes(rootKey)
+				return recErr
+			}
+			if !matched {
+				crypto.ZeroBytes(rootKey)
+				return ErrInvalidSecondFactor
+			}
+			usedRecovery = true
+			payload.RecoveryCodes = updatedCodes
+			snap.State.UpdatedAt = time.Now().UTC()
+			newSnap, commitErr := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, snap.State, *payload, rootKey, false)
+			if commitErr != nil {
+				crypto.ZeroBytes(rootKey)
+				return commitErr
+			}
+			snap = newSnap
+		}
+
+		res = &UnlockResult{
+			Snapshot:         snap,
+			Payload:          payload,
+			RootKey:          rootKey,
+			UsedRecoveryCode: usedRecovery,
+			RemainingCodes:   countUnusedRecoveryCodes(payload.RecoveryCodes),
+		}
+		return nil
+	})
+	return res, err
+}
+
+// UnlockWithHardware unwraps rootKey via a registered hardware/OS provider for slotID.
+// When requireHardwareTier is true, TrustTierOSConvenience slots are rejected.
+func (s *Store) UnlockWithHardware(ctx context.Context, registry *hwunlock.Registry, slotID, promptReason string, requireHardwareTier bool) (*UnlockResult, error) {
+	// Read snapshot first without holding vault lock across interactive biometric UI wait.
+	snap, err := s.ReadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	var matched *hwunlock.HardwareSlot
+	for i := range snap.State.HardwareSlots {
+		slot := snap.State.HardwareSlots[i]
+		if slotID == "" || slot.SlotID == slotID || strings.EqualFold(slot.Label, slotID) {
+			if requireHardwareTier && slot.TrustTier != hwunlock.TrustTierHardware {
+				if slotID != "" {
+					return nil, hwunlock.ErrHighSecTierRequired
+				}
+				continue
+			}
+			cp := slot
+			matched = &cp
+			break
+		}
+	}
+	if matched == nil {
+		if requireHardwareTier {
+			return nil, hwunlock.ErrHighSecTierRequired
+		}
+		return nil, ErrSlotNotFound
+	}
+	provider, err := registry.Get(matched.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if requireHardwareTier && provider.TrustTier() != hwunlock.TrustTierHardware {
+		return nil, hwunlock.ErrHighSecTierRequired
+	}
+
+	rootKey, err := provider.Unlock(ctx, s.vaultID, snap.State.KeyEpoch, *matched, promptReason)
+	if err != nil {
+		return nil, err
+	}
+	// Re-read latest snapshot under lock and decrypt payload (if keyEpoch rotated concurrently, AEAD fails safely).
+	var res *UnlockResult
+	err = s.WithLock(func() error {
+		latest, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		if latest.State.KeyEpoch != snap.State.KeyEpoch {
+			return ErrConflict
+		}
+		payload, err := s.decryptPayloadUnlocked(latest, rootKey)
+		if err != nil {
+			return err
+		}
+		summary := summarizeHardwareSlot(*matched)
+		res = &UnlockResult{
+			Snapshot:         latest,
+			Payload:          payload,
+			RootKey:          rootKey,
+			RemainingCodes:   countUnusedRecoveryCodes(payload.RecoveryCodes),
+			UsedHardwareSlot: &summary,
+		}
+		return nil
+	})
+	if err != nil {
+		crypto.ZeroBytes(rootKey)
+		return nil, err
+	}
+	return res, nil
+}
+
+// MutatePayload acquires vault.lock, verifies optional expectedCommitSeq, decrypts the current payload,
+// invokes mutateFn, and commits a brand-new immutable generation atomically.
+func (s *Store) MutatePayload(rootKey []byte, expectedCommitSeq uint64, mutateFn func(state *State, payload *VaultPayload) error) (*Snapshot, *VaultPayload, error) {
+	var newSnap *Snapshot
+	var updatedPayload *VaultPayload
+	err := s.WithLock(func() error {
+		snap, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		if expectedCommitSeq > 0 && snap.Pointer.CommitSeq != expectedCommitSeq {
+			return ErrConflict
+		}
+		payload, err := s.decryptPayloadUnlocked(snap, rootKey)
+		if err != nil {
+			return err
+		}
+		stateCopy := snap.State
+		if err := mutateFn(&stateCopy, payload); err != nil {
+			return err
+		}
+		if stateCopy.Settings.HighSecurityPerOp && !hasHardwareTierSlot(stateCopy.HardwareSlots, nil) {
+			return hwunlock.ErrHighSecTierRequired
+		}
+		stateCopy.Settings = sanitizeSettings(stateCopy.Settings)
+		stateCopy.UpdatedAt = time.Now().UTC()
+		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, false)
+		if err != nil {
+			return err
+		}
+		newSnap = committed
+		updatedPayload = payload
+		return nil
+	})
+	return newSnap, updatedPayload, err
+}
+
+// ChangePassword rotates the master password slot. When rotateRootKey is true, it increments keyEpoch,
+// generates a fresh 32-byte rootKey, invalidates old hardware slots, and re-wraps the recovery slot
+// (issuing a fresh offline recovery key unless existingRecoveryKey is provided).
+func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKey bool, existingRecoveryKey string) (*Snapshot, []byte, string, []string, error) {
+	if len(newPassword) < 12 {
+		return nil, nil, "", nil, errors.New("new master password must be at least 12 characters")
+	}
+	var outSnap *Snapshot
+	var outRootKey []byte
+	var newRecoveryKey string
+	var invalidatedSlots []string
+
+	err := s.WithLock(func() error {
+		snap, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		oldRootKey, err := crypto.UnwrapKeyWithAAD(currentPassword, snap.State.PasswordSlot, passwordSlotAAD(s.vaultID, snap.State.KeyEpoch))
+		if err != nil {
+			return ErrInvalidCredentials
+		}
+		defer crypto.ZeroBytes(oldRootKey)
+
+		payload, err := s.decryptPayloadUnlocked(snap, oldRootKey)
+		if err != nil {
+			return err
+		}
+
+		stateCopy := snap.State
+		nextRootKey := make([]byte, len(oldRootKey))
+		copy(nextRootKey, oldRootKey)
+
+		if rotateRootKey {
+			fresh, err := crypto.RandomBytes(32)
+			if err != nil {
+				crypto.ZeroBytes(nextRootKey)
+				return err
+			}
+			crypto.ZeroBytes(nextRootKey)
+			nextRootKey = fresh
+			stateCopy.KeyEpoch++
+
+			for _, hs := range stateCopy.HardwareSlots {
+				invalidatedSlots = append(invalidatedSlots, hs.Label)
+			}
+			stateCopy.HardwareSlots = nil
+			stateCopy.Settings.HighSecurityPerOp = false
+
+			recSecret := auth.CanonicalOfflineRecoveryKey(existingRecoveryKey)
+			if recSecret != "" {
+				// Verify provided existingRecoveryKey matches old recovery slot before reusing.
+				verifyKey, vErr := crypto.UnwrapKeyWithAAD(recSecret, snap.State.RecoverySlot, recoverySlotAAD(s.vaultID, snap.State.KeyEpoch))
+				if vErr != nil {
+					crypto.ZeroBytes(nextRootKey)
+					return errors.New("provided offline recovery key does not match current vault")
+				}
+				crypto.ZeroBytes(verifyKey)
+			} else {
+				generated, gErr := auth.GenerateOfflineRecoveryKey()
+				if gErr != nil {
+					crypto.ZeroBytes(nextRootKey)
+					return gErr
+				}
+				newRecoveryKey = generated
+				recSecret = auth.CanonicalOfflineRecoveryKey(generated)
+			}
+			recSlot, err := crypto.WrapKeyWithAAD(recSecret, nextRootKey, recoverySlotAAD(s.vaultID, stateCopy.KeyEpoch))
+			if err != nil {
+				crypto.ZeroBytes(nextRootKey)
+				return err
+			}
+			stateCopy.RecoverySlot = recSlot
+			stateCopy.RecoveryKeyHint = auth.HintRecoveryKey(recSecret)
+		}
+
+		pwSlot, err := crypto.WrapKeyWithAAD(newPassword, nextRootKey, passwordSlotAAD(s.vaultID, stateCopy.KeyEpoch))
+		if err != nil {
+			crypto.ZeroBytes(nextRootKey)
+			return err
+		}
+		stateCopy.PasswordSlot = pwSlot
+		stateCopy.UpdatedAt = time.Now().UTC()
+
+		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, nextRootKey, rotateRootKey)
+		if err != nil {
+			crypto.ZeroBytes(nextRootKey)
+			return err
+		}
+		outSnap = committed
+		outRootKey = nextRootKey
+		return nil
+	})
+	return outSnap, outRootKey, newRecoveryKey, invalidatedSlots, err
+}
+
+type OfflineRecoveryOptions struct {
+	OfflineRecoveryKey string
+	NewPassword        string
+	RotateRecoveryKey  bool
+	ResetTOTP          bool
+}
+
+type OfflineRecoveryResult struct {
+	Snapshot           *Snapshot
+	RootKey            []byte
+	NewRecoveryKey     string
+	NewTOTPSecret      string
+	NewTOTPURL         string
+	NewRecoveryCodes   []string
+	InvalidatedHWSlots []string
+}
+
+// RecoverWithOfflineKey unlocks the vault using the offline recovery key, ALWAYS rotates rootKey
+// (keyEpoch++) to invalidate compromised/old password and hardware slots, sets a new master password,
+// and optionally rotates the offline recovery key and TOTP+recovery codes.
+func (s *Store) RecoverWithOfflineKey(opts OfflineRecoveryOptions) (*OfflineRecoveryResult, error) {
+	canonicalRec := auth.CanonicalOfflineRecoveryKey(opts.OfflineRecoveryKey)
+	if canonicalRec == "" {
+		return nil, errors.New("offline recovery key is required")
+	}
+	if len(opts.NewPassword) < 12 {
+		return nil, errors.New("new master password must be at least 12 characters")
+	}
+
+	var res *OfflineRecoveryResult
+	err := s.WithLock(func() error {
+		snap, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		oldRootKey, err := crypto.UnwrapKeyWithAAD(canonicalRec, snap.State.RecoverySlot, recoverySlotAAD(s.vaultID, snap.State.KeyEpoch))
+		if err != nil {
+			return ErrInvalidCredentials
+		}
+		defer crypto.ZeroBytes(oldRootKey)
+
+		payload, err := s.decryptPayloadUnlocked(snap, oldRootKey)
+		if err != nil {
+			return err
+		}
+
+		newRootKey, err := crypto.RandomBytes(32)
+		if err != nil {
+			return err
+		}
+
+		stateCopy := snap.State
+		stateCopy.KeyEpoch++
+		var invalidated []string
+		for _, hs := range stateCopy.HardwareSlots {
+			invalidated = append(invalidated, hs.Label)
+		}
+		stateCopy.HardwareSlots = nil
+		stateCopy.Settings.HighSecurityPerOp = false
+
+		nextRecKey := canonicalRec
+		var issuedRecKey string
+		if opts.RotateRecoveryKey {
+			generated, err := auth.GenerateOfflineRecoveryKey()
+			if err != nil {
+				crypto.ZeroBytes(newRootKey)
+				return err
+			}
+			issuedRecKey = generated
+			nextRecKey = auth.CanonicalOfflineRecoveryKey(generated)
+		}
+
+		pwSlot, err := crypto.WrapKeyWithAAD(opts.NewPassword, newRootKey, passwordSlotAAD(s.vaultID, stateCopy.KeyEpoch))
+		if err != nil {
+			crypto.ZeroBytes(newRootKey)
+			return err
+		}
+		recSlot, err := crypto.WrapKeyWithAAD(nextRecKey, newRootKey, recoverySlotAAD(s.vaultID, stateCopy.KeyEpoch))
+		if err != nil {
+			crypto.ZeroBytes(newRootKey)
+			return err
+		}
+		stateCopy.PasswordSlot = pwSlot
+		stateCopy.RecoverySlot = recSlot
+		stateCopy.RecoveryKeyHint = auth.HintRecoveryKey(nextRecKey)
+		stateCopy.UpdatedAt = time.Now().UTC()
+
+		var newTOTPSecret, newTOTPURL string
+		var newCodes []string
+		if opts.ResetTOTP {
+			sec, u, err := auth.GenerateTOTPSecret("mygo-pgp", stateCopy.Username)
+			if err != nil {
+				crypto.ZeroBytes(newRootKey)
+				return err
+			}
+			codes, records, err := auth.GenerateRecoveryCodes()
+			if err != nil {
+				crypto.ZeroBytes(newRootKey)
+				return err
+			}
+			payload.TOTPSecret = sec
+			payload.RecoveryCodes = records
+			newTOTPSecret = sec
+			newTOTPURL = u
+			newCodes = codes
+		}
+
+		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, newRootKey, true)
+		if err != nil {
+			crypto.ZeroBytes(newRootKey)
+			return err
+		}
+		res = &OfflineRecoveryResult{
+			Snapshot:           committed,
+			RootKey:            newRootKey,
+			NewRecoveryKey:     issuedRecKey,
+			NewTOTPSecret:      newTOTPSecret,
+			NewTOTPURL:         newTOTPURL,
+			NewRecoveryCodes:   newCodes,
+			InvalidatedHWSlots: invalidated,
+		}
+		return nil
+	})
+	return res, err
+}
+
+// EnrollHardwareSlot binds a new biometric/Passkey device to the current keyEpoch.
+func (s *Store) EnrollHardwareSlot(ctx context.Context, registry *hwunlock.Registry, kind hwunlock.SlotKind, label string, rootKey []byte) (*Snapshot, *HardwareSlotSummary, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		label = string(kind)
+	}
+	provider, err := registry.Get(kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	snap, err := s.ReadSnapshot()
+	if err != nil {
+		return nil, nil, err
+	}
+	// Perform interactive enrollment outside vault.lock.
+	slot, err := provider.Enroll(ctx, s.vaultID, snap.State.KeyEpoch, label, rootKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Commit under lock, verifying keyEpoch didn't change mid-enrollment.
+	var committed *Snapshot
+	err = s.WithLock(func() error {
+		latest, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		if latest.State.KeyEpoch != snap.State.KeyEpoch {
+			return ErrConflict
+		}
+		payload, err := s.decryptPayloadUnlocked(latest, rootKey)
+		if err != nil {
+			return err
+		}
+		stateCopy := latest.State
+		slot.TrustTier = provider.TrustTier()
+		stateCopy.HardwareSlots = append(stateCopy.HardwareSlots, *slot)
+		stateCopy.UpdatedAt = time.Now().UTC()
+		c, err := s.commitGenerationUnlocked(latest.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, false)
+		if err != nil {
+			return err
+		}
+		committed = c
+		return nil
+	})
+	if err != nil {
+		_ = provider.Remove(ctx, *slot)
+		return nil, nil, err
+	}
+	sum := summarizeHardwareSlot(*slot)
+	return committed, &sum, nil
+}
+
+// RemoveHardwareSlot removes a bound hardware slot. If compromised is true, callers MUST supply
+// currentPassword so rootKey rotates (keyEpoch++), invalidating any cloned/stolen slot blobs.
+func (s *Store) RemoveHardwareSlot(ctx context.Context, registry *hwunlock.Registry, slotID string, rootKey []byte, compromised bool, currentPassword string) (*Snapshot, []byte, string, []string, error) {
+	var removedSlot hwunlock.HardwareSlot
+	var outSnap *Snapshot
+	var outRootKey []byte
+	var newRecoveryKey string
+	var invalidated []string
+
+	err := s.WithLock(func() error {
+		snap, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		idx := -1
+		for i, sl := range snap.State.HardwareSlots {
+			if sl.SlotID == slotID || strings.EqualFold(sl.Label, slotID) {
+				idx = i
+				removedSlot = sl
+				break
+			}
+		}
+		if idx < 0 {
+			return ErrSlotNotFound
+		}
+
+		if compromised {
+			if currentPassword == "" {
+				return errors.New("current master password is required to rotate rootKey when removing a compromised hardware slot")
+			}
+			verifiedRoot, err := crypto.UnwrapKeyWithAAD(currentPassword, snap.State.PasswordSlot, passwordSlotAAD(s.vaultID, snap.State.KeyEpoch))
+			if err != nil {
+				return ErrInvalidCredentials
+			}
+			defer crypto.ZeroBytes(verifiedRoot)
+
+			payload, err := s.decryptPayloadUnlocked(snap, verifiedRoot)
+			if err != nil {
+				return err
+			}
+			freshRoot, err := crypto.RandomBytes(32)
+			if err != nil {
+				return err
+			}
+			stateCopy := snap.State
+			stateCopy.KeyEpoch++
+			for _, sl := range stateCopy.HardwareSlots {
+				invalidated = append(invalidated, sl.Label)
+			}
+			stateCopy.HardwareSlots = nil
+			stateCopy.Settings.HighSecurityPerOp = false
+
+			genRec, err := auth.GenerateOfflineRecoveryKey()
+			if err != nil {
+				crypto.ZeroBytes(freshRoot)
+				return err
+			}
+			pwSlot, err := crypto.WrapKeyWithAAD(currentPassword, freshRoot, passwordSlotAAD(s.vaultID, stateCopy.KeyEpoch))
+			if err != nil {
+				crypto.ZeroBytes(freshRoot)
+				return err
+			}
+			recSlot, err := crypto.WrapKeyWithAAD(auth.CanonicalOfflineRecoveryKey(genRec), freshRoot, recoverySlotAAD(s.vaultID, stateCopy.KeyEpoch))
+			if err != nil {
+				crypto.ZeroBytes(freshRoot)
+				return err
+			}
+			stateCopy.PasswordSlot = pwSlot
+			stateCopy.RecoverySlot = recSlot
+			stateCopy.RecoveryKeyHint = auth.HintRecoveryKey(genRec)
+			stateCopy.UpdatedAt = time.Now().UTC()
+
+			c, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, freshRoot, true)
+			if err != nil {
+				crypto.ZeroBytes(freshRoot)
+				return err
+			}
+			outSnap = c
+			outRootKey = freshRoot
+			newRecoveryKey = genRec
+			return nil
+		}
+
+		payload, err := s.decryptPayloadUnlocked(snap, rootKey)
+		if err != nil {
+			return err
+		}
+		stateCopy := snap.State
+		remaining := append(append([]hwunlock.HardwareSlot(nil), stateCopy.HardwareSlots[:idx]...), stateCopy.HardwareSlots[idx+1:]...)
+		if stateCopy.Settings.HighSecurityPerOp && !hasHardwareTierSlot(remaining, registry) {
+			return errors.New("cannot remove the last hardware-tier slot while high-security per-operation confirmation is enabled; disable high-security mode first")
+		}
+		stateCopy.HardwareSlots = remaining
+		stateCopy.UpdatedAt = time.Now().UTC()
+		c, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, false)
+		if err != nil {
+			return err
+		}
+		outSnap = c
+		return nil
+	})
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+
+	if registry != nil {
+		if p, pErr := registry.Get(removedSlot.Kind); pErr == nil {
+			_ = p.Remove(ctx, removedSlot)
+		}
+	}
+	return outSnap, outRootKey, newRecoveryKey, invalidated, nil
+}
+
+// RotateRecoveryCodes replaces the 8 single-use recovery codes and optionally rotates the offline recovery key.
+func (s *Store) RotateRecoveryCodes(rootKey []byte, rotateOfflineKey bool) (*Snapshot, []string, string, error) {
+	codes, records, err := auth.GenerateRecoveryCodes()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	var newOffline string
+	if rotateOfflineKey {
+		newOffline, err = auth.GenerateOfflineRecoveryKey()
+		if err != nil {
+			return nil, nil, "", err
+		}
+	}
+	snap, _, err := s.MutatePayload(rootKey, 0, func(state *State, payload *VaultPayload) error {
+		payload.RecoveryCodes = records
+		if rotateOfflineKey {
+			recSlot, err := crypto.WrapKeyWithAAD(auth.CanonicalOfflineRecoveryKey(newOffline), rootKey, recoverySlotAAD(s.vaultID, state.KeyEpoch))
+			if err != nil {
+				return err
+			}
+			state.RecoverySlot = recSlot
+			state.RecoveryKeyHint = auth.HintRecoveryKey(newOffline)
+		}
+		return nil
+	})
+	return snap, codes, newOffline, err
+}
+
+// CommitTOTP commits a pre-generated and user-verified TOTP secret with optimistic commitSeq guard.
+func (s *Store) CommitTOTP(rootKey []byte, expectedCommitSeq uint64, newSecret, verificationCode string) (*Snapshot, error) {
+	if !auth.ValidateTOTP(newSecret, verificationCode) {
+		return nil, errors.New("TOTP verification code is invalid")
+	}
+	snap, _, err := s.MutatePayload(rootKey, expectedCommitSeq, func(_ *State, payload *VaultPayload) error {
+		payload.TOTPSecret = newSecret
+		return nil
+	})
+	return snap, err
+}
+
+// ReplaceFromRestore writes a fully-prepared state+payload under rootKey as a new generation
+// (used during backup restore or migration). Refuses to overwrite a corrupted existing vault
+// (only ErrVaultNotInitialized starts at seq 1) and rejects key_epoch downgrades.
+func (s *Store) ReplaceFromRestore(state State, payload VaultPayload, rootKey []byte) (*Snapshot, error) {
+	var snap *Snapshot
+	err := s.WithLock(func() error {
+		if err := os.MkdirAll(s.generationsDir(), 0o700); err != nil {
+			return err
+		}
+		nextSeq := uint64(1)
+		purgePrior := false
+		existing, rErr := s.readSnapshotUnlocked()
+		if rErr == nil {
+			if state.KeyEpoch < existing.State.KeyEpoch {
+				return fmt.Errorf("refusing key_epoch downgrade from %d to %d during restore", existing.State.KeyEpoch, state.KeyEpoch)
+			}
+			if state.KeyEpoch > existing.State.KeyEpoch {
+				purgePrior = true
+			}
+			nextSeq = existing.Pointer.CommitSeq + 1
+		} else if !errors.Is(rErr, ErrVaultNotInitialized) {
+			return fmt.Errorf("cannot safely replace existing vault with unreadable current state: %w", rErr)
+		}
+		state.VaultID = s.vaultID
+		state.SchemaVersion = vaultSchemaVersion
+		state.Settings = sanitizeSettings(state.Settings)
+		if state.Settings.HighSecurityPerOp && !hasHardwareTierSlot(state.HardwareSlots, nil) {
+			state.Settings.HighSecurityPerOp = false
+		}
+		state.UpdatedAt = time.Now().UTC()
+		var err error
+		snap, err = s.commitGenerationUnlocked(nextSeq, state, payload, rootKey, purgePrior)
+		return err
+	})
+	return snap, err
+}
+
+func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload VaultPayload, rootKey []byte, purgePriorEpochs bool) (*Snapshot, error) {
+	genName := fmt.Sprintf("gen-%08d", commitSeq)
+	genDir := filepath.Join(s.generationsDir(), genName)
+
+	// Guard: NEVER remove a directory that CURRENT already points to!
+	if curBytes, err := fsutil.ReadFileLimited(s.currentPath(), maxStateFileBytes); err == nil {
+		var curPtr CurrentPointer
+		if json.Unmarshal(curBytes, &curPtr) == nil && curPtr.Generation == genName {
+			return nil, fmt.Errorf("refusing to overwrite active CURRENT generation %s", genName)
+		}
+	}
+
+	// If an uncommitted orphan dir with this sequence exists from a previous crash, clear it first.
+	if _, statErr := os.Stat(genDir); statErr == nil {
+		if err := os.RemoveAll(genDir); err != nil {
+			return nil, fmt.Errorf("clean interrupted generation %s: %w", genName, err)
+		}
+	}
+	if err := os.Mkdir(genDir, 0o700); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(genDir)
+		}
+	}()
+
+	now := time.Now().UTC()
+	state.SchemaVersion = vaultSchemaVersion
+	state.VaultID = s.vaultID
+
+	// Encrypt vault payload bound to (vaultID, keyEpoch, commitSeq, statePolicyDigest).
+	plainPayload, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	aad := vaultPayloadAAD(state, commitSeq)
+	box, encErr := crypto.EncryptWithAAD(rootKey, plainPayload, aad)
+	crypto.ZeroBytes(plainPayload)
+	if encErr != nil {
+		return nil, encErr
+	}
+	vaultEncBytes, err := json.MarshalIndent(box, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+
+	stateBytes, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+
+	idx := buildIndex(state, payload, commitSeq, now)
+	indexBytes, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+
+	manifest := GenerationManifest{
+		SchemaVersion: vaultSchemaVersion,
+		VaultID:       s.vaultID,
+		Generation:    genName,
+		CommitSeq:     commitSeq,
+		KeyEpoch:      state.KeyEpoch,
+		Files: map[string]FileDigest{
+			"state.json": {SHA256: crypto.SHA256Hex(stateBytes), Size: int64(len(stateBytes))},
+			"vault.enc":  {SHA256: crypto.SHA256Hex(vaultEncBytes), Size: int64(len(vaultEncBytes))},
+			"index.json": {SHA256: crypto.SHA256Hex(indexBytes), Size: int64(len(indexBytes))},
+		},
+	}
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+
+	if err := fsutil.WriteSyncedNewFile(filepath.Join(genDir, "state.json"), stateBytes, 0o600); err != nil {
+		return nil, err
+	}
+	if err := fsutil.WriteSyncedNewFile(filepath.Join(genDir, "vault.enc"), vaultEncBytes, 0o600); err != nil {
+		return nil, err
+	}
+	if err := fsutil.WriteSyncedNewFile(filepath.Join(genDir, "index.json"), indexBytes, 0o600); err != nil {
+		return nil, err
+	}
+	if err := fsutil.WriteSyncedNewFile(filepath.Join(genDir, "manifest.json"), manifestBytes, 0o600); err != nil {
+		return nil, err
+	}
+	if err := platform.SyncDir(genDir); err != nil {
+		return nil, err
+	}
+	if err := platform.SyncDir(s.generationsDir()); err != nil {
+		return nil, err
+	}
+
+	ptr := CurrentPointer{
+		SchemaVersion: vaultSchemaVersion,
+		VaultID:       s.vaultID,
+		CommitSeq:     commitSeq,
+		KeyEpoch:      state.KeyEpoch,
+		Generation:    genName,
+		UpdatedAt:     now,
+	}
+	syncWarn, err := fsutil.WriteJSONAtomic(s.currentPath(), ptr, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	committed = true
+
+	var syncWarnStr string
+	if syncWarn != nil {
+		// Defer pruning old generations if parent directory fsync did not confirm durability.
+		syncWarnStr = syncWarn.Error()
+	} else {
+		s.pruneOldGenerationsUnlocked(genName, purgePriorEpochs)
+	}
+
+	return &Snapshot{
+		Pointer:     ptr,
+		State:       state,
+		Index:       idx,
+		GenDir:      genDir,
+		SyncWarning: syncWarnStr,
+	}, nil
+}
+
+func (s *Store) pruneOldGenerationsUnlocked(currentGen string, purgeAllPrior bool) {
+	entries, err := os.ReadDir(s.generationsDir())
+	if err != nil {
+		return
+	}
+	var gens []string
+	for _, e := range entries {
+		if e.IsDir() && generationNamePattern.MatchString(e.Name()) {
+			gens = append(gens, e.Name())
+		}
+	}
+	sort.Strings(gens)
+	var toDelete []string
+	if purgeAllPrior {
+		toDelete = gens
+	} else {
+		if len(gens) <= keepOldGenerations {
+			return
+		}
+		toDelete = gens[:len(gens)-keepOldGenerations]
+	}
+	for _, g := range toDelete {
+		if g == currentGen {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(s.generationsDir(), g))
+	}
+}
+
+func buildIndex(state State, payload VaultPayload, commitSeq uint64, now time.Time) VaultIndex {
+	warnDays := state.Settings.ExpiryWarnDays
+	if warnDays <= 0 {
+		warnDays = defaultExpiryWarnDays
+	}
+	keys := make([]pgp.KeySummary, 0, len(payload.Keys))
+	for _, rec := range payload.Keys {
+		entity, err := pgp.DecodeRecordPublic(rec)
+		if err != nil {
+			continue
+		}
+		keys = append(keys, pgp.SummarizeEntity(entity, rec, now, warnDays))
+	}
+	hwSummaries := make([]HardwareSlotSummary, 0, len(state.HardwareSlots))
+	for _, sl := range state.HardwareSlots {
+		hwSummaries = append(hwSummaries, summarizeHardwareSlot(sl))
+	}
+	return VaultIndex{
+		SchemaVersion:       vaultSchemaVersion,
+		VaultID:             state.VaultID,
+		Username:            state.Username,
+		CommitSeq:           commitSeq,
+		KeyEpoch:            state.KeyEpoch,
+		Settings:            state.Settings,
+		DefaultSigningKey:   payload.DefaultSigningKey,
+		RecoveryKeyHint:     state.RecoveryKeyHint,
+		UnusedRecoveryCodes: countUnusedRecoveryCodes(payload.RecoveryCodes),
+		HardwareSlots:       hwSummaries,
+		Keys:                keys,
+		UpdatedAt:           now,
+	}
+}
+
+func summarizeHardwareSlot(sl hwunlock.HardwareSlot) HardwareSlotSummary {
+	return HardwareSlotSummary{
+		SlotID:    sl.SlotID,
+		Label:     sl.Label,
+		Kind:      sl.Kind,
+		TrustTier: sl.TrustTier,
+		CreatedAt: sl.CreatedAt,
+	}
+}
+
+func hasHardwareTierSlot(slots []hwunlock.HardwareSlot, registry *hwunlock.Registry) bool {
+	for _, sl := range slots {
+		if sl.TrustTier != hwunlock.TrustTierHardware {
+			continue
+		}
+		if registry != nil {
+			p, err := registry.Get(sl.Kind)
+			if err != nil || p.TrustTier() != hwunlock.TrustTierHardware {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func countUnusedRecoveryCodes(records []auth.RecoveryCodeRecord) int {
+	n := 0
+	for _, r := range records {
+		if r.UsedAt == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func sanitizeSettings(in VaultSettings) VaultSettings {
+	if in.AutoLockMinutes < 0 {
+		in.AutoLockMinutes = 0
+	}
+	if in.AutoLockMinutes > 1440 {
+		in.AutoLockMinutes = 1440
+	}
+	if in.ClipboardClearSeconds <= 0 {
+		in.ClipboardClearSeconds = defaultClipClearSecs
+	}
+	if in.ClipboardClearSeconds > 600 {
+		in.ClipboardClearSeconds = 600
+	}
+	if in.ExpiryWarnDays <= 0 {
+		in.ExpiryWarnDays = defaultExpiryWarnDays
+	}
+	if in.ExpiryWarnDays > 365 {
+		in.ExpiryWarnDays = 365
+	}
+	if in.Language != "" && in.Language != "zh-CN" && in.Language != "en-US" {
+		in.Language = ""
+	}
+	return in
+}

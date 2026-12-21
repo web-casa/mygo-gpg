@@ -1,0 +1,27 @@
+# Build artifacts
+/build/
+/dist/
+/mygo-pgp
+/mygo-pgp-cli
+*.exe
+*.app
+*.dmg
+*.deb
+*.rpm
+*.sha256
+
+# Local vault / signing material (never commit secrets)
+*.key
+*.asc
+*.gpg
+*.rev
+*.gpgvault
+*.mygopgp
+profiles.json
+profiles.lock
+state.json
+vault.enc
+index.json
+audit.log
+CURRENT
+.lock

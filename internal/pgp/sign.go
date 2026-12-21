@@ -1,0 +1,358 @@
+package pgp
+
+import (
+	"bytes"
+	"crypto"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
+	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"github.com/web-casa/mygo-pgp/internal/fsutil"
+)
+
+const maxSignatureBytes = 1 << 20 // 1 MiB
+
+// IsStrongSignatureHash enforces a modern digest allowlist (SHA-256/384/512), rejecting MD5/SHA-1.
+func IsStrongSignatureHash(h crypto.Hash) bool {
+	switch h {
+	case crypto.SHA256, crypto.SHA384, crypto.SHA512:
+		return true
+	default:
+		return false
+	}
+}
+
+type VerifySignatureResult struct {
+	Valid             bool      `json:"valid"`
+	Status            string    `json:"status"` // OK, NOKEY, REVOKED, EXPIRED, FAILED
+	SignerFingerprint string    `json:"signer_fingerprint,omitempty"`
+	SignerKeyID       string    `json:"signer_key_id,omitempty"`
+	SignerUID         string    `json:"signer_uid,omitempty"`
+	SignedAt          time.Time `json:"signed_at,omitempty"`
+	Error             string    `json:"error,omitempty"`
+}
+
+type VerifyCleartextResult struct {
+	VerifySignatureResult
+	Plaintext string `json:"plaintext,omitempty"`
+}
+
+func signingPacketConfig(now time.Time) *packet.Config {
+	nonDet := false
+	return &packet.Config{
+		DefaultHash:                         crypto.SHA256,
+		Time:                                func() time.Time { return now },
+		NonDeterministicSignaturesViaNotation: &nonDet, // Maximize compatibility with gpgv / apt / rpm verifiers.
+	}
+}
+
+// SignDetached produces an ASCII-armored or binary OpenPGP v4 detached signature over src.
+func SignDetached(src io.Reader, signerKey *packet.PrivateKey, armored bool) ([]byte, error) {
+	if signerKey == nil {
+		return nil, errors.New("signing private key is required")
+	}
+	if signerKey.Encrypted {
+		return nil, errors.New("signing private key is locked")
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := signingPacketConfig(now)
+
+	h := crypto.SHA256.New()
+	if _, err := io.Copy(h, src); err != nil {
+		return nil, err
+	}
+	sig := &packet.Signature{
+		SigType:           packet.SigTypeBinary,
+		PubKeyAlgo:        signerKey.PubKeyAlgo,
+		Hash:              crypto.SHA256,
+		CreationTime:      now,
+		IssuerKeyId:       &signerKey.KeyId,
+		IssuerFingerprint: signerKey.Fingerprint,
+	}
+	if err := sig.Sign(h, signerKey, cfg); err != nil {
+		return nil, fmt.Errorf("create detached signature: %w", err)
+	}
+	var out bytes.Buffer
+	if armored {
+		w, err := armor.Encode(&out, openpgp.SignatureType, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := sig.Serialize(w); err != nil {
+			_ = w.Close()
+			return nil, err
+		}
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
+		out.WriteByte('\n')
+		return out.Bytes(), nil
+	}
+	if err := sig.Serialize(&out); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// VerifyDetached validates an armored or binary detached OpenPGP signature against keyring.
+func VerifyDetached(signed, signature io.Reader, keyring openpgp.EntityList) (*VerifySignatureResult, error) {
+	sigBytes, err := fsutil.ReadAllLimited(signature, maxSignatureBytes)
+	if err != nil {
+		return nil, err
+	}
+	sigReader := bytes.NewReader(sigBytes)
+	var sig *packet.Signature
+	var signer *openpgp.Entity
+	if bytes.Contains(sigBytes, []byte("-----BEGIN PGP SIGNATURE-----")) {
+		block, err := armor.Decode(sigReader)
+		if err != nil {
+			return &VerifySignatureResult{Status: "FAILED", Error: "invalid armored signature: " + err.Error()}, nil
+		}
+		sig, signer, err = openpgp.VerifyDetachedSignature(keyring, signed, block.Body, &packet.Config{})
+		return classifySigVerify(sig, signer, err, sigBytes), nil
+	}
+	sig, signer, err = openpgp.VerifyDetachedSignature(keyring, signed, sigReader, &packet.Config{})
+	return classifySigVerify(sig, signer, err, sigBytes), nil
+}
+
+// SignCleartext generates a standards-compliant RFC 4880 cleartext-signed document
+// with mandatory CRC24 armor checksum and trailing newline (required for universal
+// interoperability with Debian/Ubuntu gpgv 2.x and apt-get across RSA & Ed25519 keys).
+func SignCleartext(plaintext []byte, signerKey *packet.PrivateKey) ([]byte, error) {
+	if signerKey == nil {
+		return nil, errors.New("signing private key is required")
+	}
+	if signerKey.Encrypted {
+		return nil, errors.New("signing private key is locked")
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := signingPacketConfig(now)
+
+	// RFC 4880 Section 7.1 canonicalization:
+	// - Normalize CRLF -> LF, split into lines.
+	// - Hash each line trimmed of trailing SP/TAB, separated by CRLF (no CRLF after final line).
+	// - Output dash-escaped lines followed by a single LF separator before the armor header.
+	normalized := bytes.ReplaceAll(plaintext, []byte("\r\n"), []byte("\n"))
+	lines := bytes.Split(normalized, []byte("\n"))
+
+	h := crypto.SHA256.New()
+	var out bytes.Buffer
+	out.WriteString("-----BEGIN PGP SIGNED MESSAGE-----\n")
+	out.WriteString("Hash: SHA256\n\n")
+
+	for i, line := range lines {
+		if i > 0 {
+			_, _ = h.Write([]byte("\r\n"))
+		}
+		trimmed := bytes.TrimRight(line, " \t")
+		_, _ = h.Write(trimmed)
+
+		if bytes.HasPrefix(line, []byte("-")) {
+			out.WriteString("- ")
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+
+	sig := &packet.Signature{
+		Version:           signerKey.Version,
+		SigType:           packet.SigTypeText,
+		PubKeyAlgo:        signerKey.PubKeyAlgo,
+		Hash:              crypto.SHA256,
+		CreationTime:      now,
+		IssuerKeyId:       &signerKey.KeyId,
+		IssuerKeyVersion:  uint8(signerKey.Version),
+		IssuerFingerprint: signerKey.Fingerprint,
+	}
+	if err := sig.Sign(h, signerKey, cfg); err != nil {
+		return nil, fmt.Errorf("create cleartext signature: %w", err)
+	}
+
+	// Always include RFC 4880 CRC24 checksum (=XXXX) for full gpgv/apt compatibility.
+	w, err := armor.Encode(&out, openpgp.SignatureType, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := sig.Serialize(w); err != nil {
+		_ = w.Close()
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	out.WriteByte('\n')
+	return out.Bytes(), nil
+}
+
+// VerifyCleartext decodes and verifies an OpenPGP cleartext-signed message (such as APT InRelease).
+func VerifyCleartext(signed []byte, keyring openpgp.EntityList) (*VerifyCleartextResult, error) {
+	block, rest := clearsign.Decode(signed)
+	if block == nil {
+		return &VerifyCleartextResult{
+			VerifySignatureResult: VerifySignatureResult{
+				Status: "FAILED",
+				Error:  "no valid PGP clearsigned block found",
+			},
+		}, nil
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return &VerifyCleartextResult{
+			VerifySignatureResult: VerifySignatureResult{
+				Status: "FAILED",
+				Error:  "unexpected trailing data after PGP cleartext signature block",
+			},
+		}, nil
+	}
+	sig, signer, err := openpgp.VerifyDetachedSignature(keyring, bytes.NewReader(block.Bytes), block.ArmoredSignature.Body, &packet.Config{})
+	vr := classifySigVerify(sig, signer, err, nil)
+	if vr.Valid && sig != nil {
+		if hdrHashes := block.Headers.Values("Hash"); len(hdrHashes) > 0 {
+			wantName := strings.ToUpper(strings.ReplaceAll(sig.Hash.String(), "-", ""))
+			matched := false
+			for _, hVal := range hdrHashes {
+				if strings.EqualFold(strings.ReplaceAll(strings.TrimSpace(hVal), "-", ""), wantName) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				vr.Valid = false
+				vr.Status = "FAILED"
+				vr.Error = fmt.Sprintf("clearsign Hash header %v does not match signature hash %s", hdrHashes, sig.Hash)
+			}
+		}
+	}
+	return &VerifyCleartextResult{
+		VerifySignatureResult: *vr,
+		Plaintext:             string(block.Plaintext),
+	}, nil
+}
+
+func classifySigVerify(sig *packet.Signature, signer *openpgp.Entity, err error, rawSig []byte) *VerifySignatureResult {
+	res := &VerifySignatureResult{}
+	if sig != nil {
+		res.SignedAt = sig.CreationTime.UTC()
+		if sig.IssuerKeyId != nil {
+			res.SignerKeyID = strings.ToUpper(fmt.Sprintf("%016X", *sig.IssuerKeyId))
+		}
+		if len(sig.IssuerFingerprint) > 0 {
+			res.SignerFingerprint = strings.ToUpper(fmt.Sprintf("%X", sig.IssuerFingerprint))
+		}
+	} else if len(rawSig) > 0 {
+		if kid, fpr := extractSignatureIssuer(rawSig); kid != "" || fpr != "" {
+			res.SignerKeyID = kid
+			res.SignerFingerprint = fpr
+		}
+	}
+
+	if err != nil {
+		msg := err.Error()
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "unknown issuer") {
+			res.Status = "NOKEY"
+			res.Error = msg
+			return res
+		}
+		if strings.Contains(lower, "revoked") {
+			res.Status = "REVOKED"
+			res.Error = msg
+			return res
+		}
+		if strings.Contains(lower, "expired") {
+			res.Status = "EXPIRED"
+			res.Error = msg
+			return res
+		}
+		res.Status = "FAILED"
+		res.Error = msg
+		return res
+	}
+	if sig != nil && !IsStrongSignatureHash(sig.Hash) {
+		res.Status = "FAILED"
+		res.Error = fmt.Sprintf("weak or disallowed signature hash algorithm: %s", sig.Hash)
+		return res
+	}
+	if signer == nil {
+		res.Status = "NOKEY"
+		res.Error = "unknown signing key"
+		return res
+	}
+
+	now := time.Now().UTC()
+	res.SignerFingerprint = FingerprintHex(signer.PrimaryKey)
+	res.SignerKeyID = KeyIDHex(signer.PrimaryKey)
+	if id := signer.PrimaryIdentity(); id != nil {
+		res.SignerUID = SanitizeUIDDisplay(id.Name)
+	}
+	if signer.Revoked(now) {
+		res.Status = "REVOKED"
+		res.Error = "signing primary key is revoked"
+		return res
+	}
+	if primaryExpired(signer, now) {
+		res.Status = "EXPIRED"
+		res.Error = "signing primary key is expired"
+		return res
+	}
+	if sig != nil {
+		for _, sk := range signer.Subkeys {
+			matchedSub := false
+			if len(sig.IssuerFingerprint) > 0 {
+				matchedSub = bytes.Equal(sk.PublicKey.Fingerprint, sig.IssuerFingerprint)
+			} else if sig.IssuerKeyId != nil {
+				matchedSub = sk.PublicKey.KeyId == *sig.IssuerKeyId
+			}
+			if matchedSub {
+				res.SignerFingerprint = FingerprintHex(sk.PublicKey)
+				res.SignerKeyID = KeyIDHex(sk.PublicKey)
+				if sk.Revoked(now) {
+					res.Status = "REVOKED"
+					res.Error = "signing subkey is revoked"
+					return res
+				}
+				if subkeyExpired(sk, now) {
+					res.Status = "EXPIRED"
+					res.Error = "signing subkey is expired"
+					return res
+				}
+				break
+			}
+		}
+	}
+	res.Valid = true
+	res.Status = "OK"
+	return res
+}
+
+func extractSignatureIssuer(rawSig []byte) (keyID, fpr string) {
+	var r io.Reader = bytes.NewReader(rawSig)
+	if bytes.Contains(rawSig, []byte("-----BEGIN PGP SIGNATURE-----")) {
+		block, err := armor.Decode(r)
+		if err != nil {
+			return "", ""
+		}
+		r = block.Body
+	}
+	pr := packet.NewReader(r)
+	pkt, err := pr.Next()
+	if err != nil {
+		return "", ""
+	}
+	sig, ok := pkt.(*packet.Signature)
+	if !ok {
+		return "", ""
+	}
+	if sig.IssuerKeyId != nil {
+		keyID = strings.ToUpper(fmt.Sprintf("%016X", *sig.IssuerKeyId))
+	}
+	if len(sig.IssuerFingerprint) > 0 {
+		fpr = strings.ToUpper(fmt.Sprintf("%X", sig.IssuerFingerprint))
+	}
+	return keyID, fpr
+}
