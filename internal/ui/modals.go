@@ -1,0 +1,1089 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Cyenoch/mygoicons/lucide"
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
+	mui "github.com/egoist/mygo/ui"
+	"github.com/web-casa/mygo-pgp/internal/auth"
+	"github.com/web-casa/mygo-pgp/internal/backup"
+	"github.com/web-casa/mygo-pgp/internal/fsutil"
+	"github.com/web-casa/mygo-pgp/internal/i18n"
+	"github.com/web-casa/mygo-pgp/internal/pgp"
+	"github.com/web-casa/mygo-pgp/internal/vault"
+)
+
+func (a *App) renderModals() {
+	a.renderInitVaultModal()
+	a.renderGenerateKeyModal()
+	a.renderImportKeyModal()
+	a.renderWKDLookupModal()
+	a.renderExportPrivateKeyModal()
+	a.renderRotateSubkeyModal()
+	a.renderRevokeSubkeyModal()
+	a.renderRemoveHWSlotModal()
+	a.renderChangePasswordModal()
+	a.renderRotateTOTPModal()
+	a.renderRecoveryOutputModal()
+	a.renderOfflineRecoveryModal()
+	a.renderMigrateGPGToolsModal()
+	a.renderProfileModal()
+	a.renderDeleteConfirms()
+}
+
+func (a *App) renderInitVaultModal() {
+	mui.Dialog(a.modalInitOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.init.title")).Style(s.Width(540), s.MaxWidth(600), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		username := mui.NewSignal("admin")
+		pass1 := mui.NewSignal("")
+		pass2 := mui.NewSignal("")
+		genKey := mui.NewSignal(true)
+		keyName := mui.NewSignal("Release Signer")
+		keyEmail := mui.NewSignal("release@example.com")
+		formErr := mui.NewSignal("")
+		mui.OnCleanup(func() {
+			pass1.Set("")
+			pass2.Set("")
+		})
+
+		mui.Dynamic(func() {
+			res := a.initResult.Get()
+			if res != nil {
+				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG)
+				mui.Row().Style(stBannerWarning).Children(func() {
+					mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+					mui.Text(a.tr("modal.init.done_warn")).Style(s.FontSize(12), s.Grow(1))
+				})
+
+				if bmp := a.initQRBitmap.Get(); bmp != nil {
+					mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
+						mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
+							mui.Image(bmp).Style(s.Width(176), s.Height(176))
+						})
+					})
+				}
+
+				uiFormField(a.tr("modal.init.totp_secret"), func() {
+					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+						mui.Text(res.TOTPSecret).Style(stMonoBlock, s.Grow(1)).Selectable()
+						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.TOTPSecret) })
+					})
+				})
+				uiFormField(a.tr("modal.init.offline_key"), func() {
+					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+						mui.Text(res.OfflineRecoveryKey).Style(stMonoBlock, s.Grow(1)).Selectable()
+						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.OfflineRecoveryKey) })
+					})
+				})
+				uiFormField(a.tr("modal.init.recovery_codes"), func() {
+					joined := strings.Join(res.RecoveryCodes, "\n")
+					mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+						mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+						mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
+					})
+				})
+				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+					mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
+						a.initResult.Set(nil)
+						a.initQRBitmap.Set(nil)
+						a.modalInitOpen.Set(false)
+					})
+				})
+				return
+			}
+
+			mui.Text(a.tr("modal.init.title")).Style(stTitleLG)
+			mui.Show(func() bool { return formErr.Get() != "" }, func() {
+				mui.Row().Style(stBannerDanger).Children(func() {
+					mui.Text(formErr).Style(s.FontSize(12))
+				})
+			})
+			uiFormField(a.tr("modal.init.username"), func() {
+				mui.TextInput(username).Label(a.tr("modal.init.username")).Style(s.Width(s.Fill))
+			})
+			uiFormField(a.tr("modal.init.password"), func() {
+				mui.TextInput(pass1).Password(true).Label(a.tr("modal.init.password")).Style(s.Width(s.Fill))
+			})
+			uiFormField(a.tr("modal.init.password2"), func() {
+				mui.TextInput(pass2).Password(true).Label(a.tr("modal.init.password2")).Style(s.Width(s.Fill))
+			})
+			uiCheckboxRow(genKey, a.tr("modal.init.gen_key"))
+			mui.Show(genKey, func() {
+				mui.Row().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+					uiFormField(a.tr("modal.init.key_name"), func() {
+						mui.TextInput(keyName).Label(a.tr("modal.init.key_name")).Style(s.Width(s.Fill))
+					})
+					uiFormField(a.tr("modal.init.key_email"), func() {
+						mui.TextInput(keyEmail).Label(a.tr("modal.init.key_email")).Style(s.Width(s.Fill))
+					})
+				})
+			})
+			mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+				mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalInitOpen.Set(false) })
+				mui.PrimaryButton(a.tr("modal.init.submit")).Disabled(a.busy).OnClick(func() {
+					if pass1.Peek() != pass2.Peek() {
+						formErr.Set(a.t("modal.init.pass_mismatch"))
+						return
+					}
+					formErr.Set("")
+					opts := vault.InitOptions{
+						Username: strings.TrimSpace(username.Peek()),
+						Password: pass1.Peek(),
+					}
+					shouldGen := genKey.Peek()
+					kName := strings.TrimSpace(keyName.Peek())
+					kEmail := strings.TrimSpace(keyEmail.Peek())
+					a.runAsync("modal.init.submit", func(_ context.Context, post func(func())) error {
+						if shouldGen {
+							rec, _, err := pgp.GenerateKey(pgp.GenerateOptions{
+								Name:   kName,
+								Email:  kEmail,
+								Preset: pgp.PresetEd25519,
+							})
+							if err != nil {
+								return err
+							}
+							opts.InitialKeys = []pgp.StoredKeyRecord{*rec}
+							opts.DefaultSigningKey = rec.Fingerprint
+						}
+						res, err := a.svc.InitVault(opts)
+						if err != nil {
+							return err
+						}
+						var bmp *mui.Bitmap
+						if pngBytes, qErr := auth.RenderQRCodePNG(res.TOTPProvisionURL, 220); qErr == nil {
+							bmp, _ = mui.DecodeBitmap(pngBytes)
+						}
+						post(func() {
+							pass1.Set("")
+							pass2.Set("")
+							a.initQRBitmap.Set(bmp)
+							a.initResult.Set(res)
+							// Re-open if user accidentally dismissed via Escape during Argon2id/keygen.
+							a.modalInitOpen.Set(true)
+						})
+						return nil
+					}, func(err error) {
+						if err != nil {
+							formErr.Set(err.Error())
+							a.toastError(err)
+						}
+					})
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderGenerateKeyModal() {
+	mui.Dialog(a.modalGenKeyOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.genkey.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		name := mui.NewSignal("")
+		email := mui.NewSignal("")
+		comment := mui.NewSignal("")
+		preset := mui.NewSignal(string(pgp.PresetEd25519))
+		expiryYears := mui.NewSignal("3")
+		setDefault := mui.NewSignal(true)
+		formErr := mui.NewSignal("")
+
+		mui.Text(a.tr("modal.genkey.title")).Style(stTitleLG)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
+		})
+		uiFormField(a.tr("modal.genkey.name"), func() {
+			mui.TextInput(name).Label(a.tr("modal.genkey.name")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.genkey.email"), func() {
+			mui.TextInput(email).Label(a.tr("modal.genkey.email")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.genkey.comment"), func() {
+			mui.TextInput(comment).Label(a.tr("modal.genkey.comment")).Style(s.Width(s.Fill))
+		})
+		mui.Row().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+			mui.Column().Style(s.Grow(1), s.Gap(5)).Children(func() {
+				mui.Text(a.tr("modal.genkey.preset")).Style(stLabel)
+				mui.Select(preset, []string{string(pgp.PresetEd25519), string(pgp.PresetRSA3072), string(pgp.PresetRSA4096)}).
+					Label(a.tr("modal.genkey.preset")).Style(s.Width(s.Fill))
+			})
+			uiFormField(a.tr("modal.genkey.expiry"), func() {
+				mui.TextInput(expiryYears).Label(a.tr("modal.genkey.expiry")).Style(s.Width(s.Fill))
+			})
+		})
+		uiCheckboxRow(setDefault, a.tr("modal.genkey.set_default"))
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalGenKeyOpen.Set(false) })
+			mui.PrimaryButton(a.tr("modal.genkey.submit")).Disabled(a.busy).OnClick(func() {
+				yrs, err := a.parseIntInRange(expiryYears.Peek(), "modal.genkey.expiry", 0, 50)
+				if err != nil {
+					formErr.Set(err.Error())
+					return
+				}
+				formErr.Set("")
+				opts := pgp.GenerateOptions{
+					Name:    strings.TrimSpace(name.Peek()),
+					Email:   strings.TrimSpace(email.Peek()),
+					Comment: strings.TrimSpace(comment.Peek()),
+					Preset:  pgp.KeyPreset(preset.Peek()),
+				}
+				if yrs > 0 {
+					opts.PrimaryLifetime = time.Duration(yrs) * 365 * 24 * time.Hour
+				}
+				makeDef := setDefault.Peek()
+				a.runAsync("modal.genkey.submit", func(ctx context.Context, post func(func())) error {
+					sum, err := a.svc.GenerateKey(ctx, opts, makeDef)
+					if err != nil {
+						return err
+					}
+					post(func() {
+						if sum != nil {
+							a.selectedKeyFpr.Set(sum.Fingerprint)
+						}
+						a.modalGenKeyOpen.Set(false)
+					})
+					return nil
+				}, func(err error) {
+					if err != nil {
+						formErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderImportKeyModal() {
+	mui.Dialog(a.modalImportKeyOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.import.title")).Style(s.Width(540), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		rawText := mui.NewSignal("")
+		filePath := mui.NewSignal("")
+		trust := mui.NewSignal(false)
+		mui.OnCleanup(func() {
+			rawText.Set("")
+		})
+
+		mui.Text(a.tr("modal.import.title")).Style(stTitleLG)
+		mui.Text(a.tr("modal.import.desc")).Style(stMuted)
+		mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+			mui.TextInput(filePath).Placeholder(".asc / .gpg").Label(a.tr("modal.import.from_file")).Style(s.Grow(1))
+			mui.Button(a.tr("modal.import.from_file")).OnClick(func() {
+				a.openFileDialog(mygo.OpenDialogOptions{
+					Title:   a.t("modal.import.from_file"),
+					Filters: []mygo.FileFilter{{Name: "OpenPGP Keys", Extensions: []string{"asc", "gpg", "pgp", "key"}}},
+				}, func(paths []string) { filePath.Set(paths[0]) })
+			})
+		})
+		mui.TextArea(rawText).
+			Placeholder("-----BEGIN PGP PUBLIC KEY BLOCK-----").
+			Label(a.tr("modal.import.title")).
+			Style(s.Width(s.Fill), s.Height(160), s.Font("monospace"), s.FontSize(11))
+		uiCheckboxRow(trust, a.tr("modal.import.trust"))
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalImportKeyOpen.Set(false) })
+			mui.PrimaryButton(a.tr("modal.import.submit")).Disabled(a.busy).OnClick(func() {
+				fp := strings.TrimSpace(filePath.Peek())
+				txt := rawText.Peek()
+				tr := trust.Peek()
+				a.runAsync("modal.import.submit", func(ctx context.Context, post func(func())) error {
+					var data []byte
+					if fp != "" {
+						var err error
+						data, err = os.ReadFile(fp)
+						if err != nil {
+							return err
+						}
+					} else {
+						data = []byte(txt)
+					}
+					if len(strings.TrimSpace(string(data))) == 0 {
+						return errors.New("paste key material or select a key file")
+					}
+					imported, err := a.svc.ImportKeys(ctx, data, pgp.SourceImported, tr)
+					if err != nil {
+						return err
+					}
+					post(func() {
+						rawText.Set("")
+						if len(imported) > 0 {
+							a.selectedKeyFpr.Set(imported[0].Fingerprint)
+						}
+						a.modalImportKeyOpen.Set(false)
+					})
+					return nil
+				}, nil)
+			})
+		})
+	})
+}
+
+func (a *App) renderWKDLookupModal() {
+	mui.Dialog(a.modalWKDOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.wkd.title")).Style(s.Width(560), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		email := mui.NewSignal("")
+		conflictAck := mui.NewSignal(false)
+
+		mui.Text(a.tr("modal.wkd.title")).Style(stTitleLG)
+		mui.Text(a.tr("modal.wkd.desc")).Style(stMuted)
+		mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+			mui.TextInput(email).Label(a.tr("modal.wkd.email")).Placeholder("user@example.com").Style(s.Grow(1))
+			mui.PrimaryButton(a.tr("modal.wkd.lookup")).Disabled(a.busy).OnClick(func() {
+				em := strings.TrimSpace(email.Peek())
+				conflictAck.Set(false)
+				a.runAsync("modal.wkd.lookup", func(ctx context.Context, post func(func())) error {
+					res, err := a.svc.LookupKeyByEmail(ctx, em)
+					if err != nil {
+						return err
+					}
+					post(func() { a.wkdResult.Set(res) })
+					return nil
+				}, nil)
+			})
+		})
+
+		mui.Dynamic(func() {
+			res := a.wkdResult.Get()
+			if res == nil {
+				return
+			}
+			mui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+				if res.FingerprintConflict {
+					mui.Column().Style(stBannerDanger, s.Direction(s.Vertical), s.Align(s.Start), s.Gap(6)).Children(func() {
+						mui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+							mui.Icon(lucide.ShieldAlert()).Style(stIcon18)
+							mui.Text(a.tr("modal.wkd.conflict")).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Grow(1))
+						})
+						if res.ExistingFingerprint != "" {
+							mui.Text("Local:  " + formatFingerprint(res.ExistingFingerprint)).Style(s.Font("monospace"), s.FontSize(11))
+							mui.Text("Remote: " + formatFingerprint(res.Summary.Fingerprint)).Style(s.Font("monospace"), s.FontSize(11))
+						}
+					})
+					uiCheckboxRow(conflictAck, a.tr("modal.wkd.conflict_ack"))
+				}
+				mui.Column().Style(stSubCard).Children(func() {
+					mui.Text(res.Summary.UserID).Style(stTitleMD)
+					mui.Text(formatFingerprint(res.Summary.Fingerprint)).Style(s.Font("monospace"), s.FontSize(12)).Selectable()
+					mui.Row().Style(s.Gap(6)).Children(func() {
+						uiPill(string(res.Source), toneAccent)
+						uiPill(res.Summary.Algorithm, toneMuted)
+						uiPill(a.tr("common.untrusted"), toneWarning)
+					})
+				})
+				st := a.status.Get()
+				unlocked := st != nil && st.Unlocked
+				mui.PrimaryButton(a.tr("modal.wkd.import_untrusted")).
+					Disabled(func() bool {
+						return !unlocked || a.busy.Get() || (res.FingerprintConflict && !conflictAck.Get())
+					}).
+					OnClick(func() {
+						mat := []byte(res.Record.ArmoredMaterial)
+						src := res.Source
+						a.runAsync("modal.wkd.import_untrusted", func(ctx context.Context, post func(func())) error {
+							imported, err := a.svc.ImportKeys(ctx, mat, src, false)
+							if err != nil {
+								return err
+							}
+							post(func() {
+								if len(imported) > 0 {
+									a.selectedKeyFpr.Set(imported[0].Fingerprint)
+								}
+								a.modalWKDOpen.Set(false)
+							})
+							return nil
+						}, nil)
+					})
+			})
+		})
+
+		mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.close")).OnClick(func() { a.modalWKDOpen.Set(false) })
+		})
+	})
+}
+
+func (a *App) renderExportPrivateKeyModal() {
+	mui.Dialog(a.modalExportPrivOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.export_priv.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		keyPass := mui.NewSignal("")
+		pass1 := mui.NewSignal("")
+		pass2 := mui.NewSignal("")
+		outPath := mui.NewSignal("")
+		formErr := mui.NewSignal("")
+		mui.OnCleanup(func() {
+			keyPass.Set("")
+			pass1.Set("")
+			pass2.Set("")
+		})
+
+		mui.Text(a.tr("modal.export_priv.title")).Style(stTitleLG)
+		mui.Text(a.tr("modal.export_priv.desc")).Style(stMuted)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
+		})
+		uiFormField(a.tr("modal.export_priv.key_pass"), func() {
+			mui.TextInput(keyPass).Password(true).Label(a.tr("modal.export_priv.key_pass")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.export_priv.pass"), func() {
+			mui.TextInput(pass1).Password(true).Label(a.tr("modal.export_priv.pass")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.export_priv.pass2"), func() {
+			mui.TextInput(pass2).Password(true).Label(a.tr("modal.export_priv.pass2")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.export_priv.out_path"), func() {
+			mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+				mui.TextInput(outPath).Label(a.tr("modal.export_priv.out_path")).Style(s.Grow(1))
+				mui.Button(a.tr("common.browse")).OnClick(func() {
+					a.saveFileDialog(mygo.SaveDialogOptions{
+						Title:       a.t("modal.export_priv.out_path"),
+						DefaultPath: "private-key.asc",
+						Filters:     []mygo.FileFilter{{Name: "Armored Private Key", Extensions: []string{"asc"}}},
+					}, func(p string) { outPath.Set(p) })
+				})
+			})
+		})
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalExportPrivOpen.Set(false) })
+			mui.PrimaryButton(a.tr("modal.export_priv.submit")).Disabled(a.busy).OnClick(func() {
+				if pass1.Peek() == "" || pass1.Peek() != pass2.Peek() {
+					formErr.Set(a.t("modal.init.pass_mismatch"))
+					return
+				}
+				dest := strings.TrimSpace(outPath.Peek())
+				if dest == "" {
+					formErr.Set("output path is required")
+					return
+				}
+				fpr := a.selectedKeyFpr.Peek()
+				kp := keyPass.Peek()
+				ep := pass1.Peek()
+				a.runAsync("modal.export_priv.submit", func(ctx context.Context, post func(func())) error {
+					data, _, err := a.svc.ExportPrivateKey(ctx, fpr, kp, ep, false)
+					if err != nil {
+						return err
+					}
+					if _, err := fsutil.WriteFileAtomic(dest, data, 0o600); err != nil {
+						return err
+					}
+					post(func() {
+						keyPass.Set("")
+						pass1.Set("")
+						pass2.Set("")
+						a.modalExportPrivOpen.Set(false)
+						a.toastInfo(a.tf("keys.exported_to", dest))
+					})
+					return nil
+				}, func(err error) {
+					if err != nil {
+						formErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderRotateSubkeyModal() {
+	mui.DialogFor(a.modalRotateSubMode, func(mode string, panel mui.Element) {
+		titleKey := "modal.rot_sub.title_sign"
+		if mode == "encrypt" {
+			titleKey = "modal.rot_sub.title_enc"
+		}
+		panel.Label(a.tr(titleKey)).Style(s.Width(460), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		preset := mui.NewSignal(string(pgp.PresetEd25519))
+		days := mui.NewSignal("365")
+		keyPass := mui.NewSignal("")
+		formErr := mui.NewSignal("")
+		mui.OnCleanup(func() { keyPass.Set("") })
+
+		mui.Text(a.tr(titleKey)).Style(stTitleLG)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
+		})
+		mui.Select(preset, []string{string(pgp.PresetEd25519), string(pgp.PresetRSA3072), string(pgp.PresetRSA4096)}).
+			Label(a.tr("modal.genkey.preset")).Style(s.Width(s.Fill))
+		uiFormField(a.tr("pkg.apt.valid_days"), func() {
+			mui.TextInput(days).Label(a.tr("pkg.apt.valid_days")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("crypto.key_pass"), func() {
+			mui.TextInput(keyPass).Password(true).Label(a.tr("crypto.key_pass")).Style(s.Width(s.Fill))
+		})
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalRotateSubMode.Set("") })
+			mui.PrimaryButton(a.tr("modal.rot_sub.submit")).Disabled(a.busy).OnClick(func() {
+				d, err := a.parseIntInRange(days.Peek(), "pkg.apt.valid_days", 1, 3650)
+				if err != nil {
+					formErr.Set(err.Error())
+					return
+				}
+				formErr.Set("")
+				fpr := a.selectedKeyFpr.Peek()
+				pr := pgp.KeyPreset(preset.Peek())
+				kp := keyPass.Peek()
+				dur := time.Duration(d) * 24 * time.Hour
+				a.runAsync(titleKey, func(ctx context.Context, post func(func())) error {
+					var err error
+					if mode == "encrypt" {
+						_, err = a.svc.RotateEncryptionSubkey(ctx, fpr, pr, dur, kp)
+					} else {
+						_, err = a.svc.RotateSigningSubkey(ctx, fpr, pr, dur, kp)
+					}
+					if err != nil {
+						return err
+					}
+					post(func() {
+						keyPass.Set("")
+						a.modalRotateSubMode.Set("")
+					})
+					return nil
+				}, func(err error) {
+					if err != nil {
+						formErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderRevokeSubkeyModal() {
+	mui.DialogFor(a.modalRevokeSubFpr, func(subFpr string, panel mui.Element) {
+		panel.Label(a.tr("modal.rev_sub.title")).Style(s.Width(460), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		reason := mui.NewSignal("superseded")
+		desc := mui.NewSignal("Rotated via mygo-pgp")
+		keyPass := mui.NewSignal("")
+		mui.OnCleanup(func() { keyPass.Set("") })
+
+		mui.Text(a.tr("modal.rev_sub.title")).Style(stTitleLG)
+		mui.Text(formatFingerprint(subFpr)).Style(stMonoBlock)
+		mui.Select(reason, []string{"superseded", "compromised", "retired", "unspecified"}).
+			Label(a.tr("modal.rev_sub.reason")).Style(s.Width(s.Fill))
+		uiFormField(a.tr("modal.rev_sub.desc"), func() {
+			mui.TextInput(desc).Label(a.tr("modal.rev_sub.desc")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("crypto.key_pass"), func() {
+			mui.TextInput(keyPass).Password(true).Label(a.tr("crypto.key_pass")).Style(s.Width(s.Fill))
+		})
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalRevokeSubFpr.Set("") })
+			mui.Button(a.tr("modal.rev_sub.submit")).Style(stDangerBtn).Disabled(a.busy).OnClick(func() {
+				keyFpr := a.selectedKeyFpr.Peek()
+				r := reason.Peek()
+				d := desc.Peek()
+				kp := keyPass.Peek()
+				a.runAsync("modal.rev_sub.submit", func(ctx context.Context, post func(func())) error {
+					if _, err := a.svc.RevokeSubkey(ctx, keyFpr, subFpr, r, d, kp); err != nil {
+						return err
+					}
+					post(func() {
+						keyPass.Set("")
+						a.modalRevokeSubFpr.Set("")
+					})
+					return nil
+				}, nil)
+			})
+		})
+	})
+}
+
+func (a *App) renderRemoveHWSlotModal() {
+	mui.DialogFor(a.modalRemoveHWSlotID, func(slotID string, panel mui.Element) {
+		panel.Label(a.tr("modal.rm_hw.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		compromised := mui.NewSignal(false)
+		curPass := mui.NewSignal("")
+		formErr := mui.NewSignal("")
+		mui.OnCleanup(func() { curPass.Set("") })
+
+		mui.Text(a.tr("modal.rm_hw.title")).Style(stTitleLG)
+		mui.Text(slotID).Style(stMonoBlock)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
+		})
+		uiCheckboxRow(compromised, a.tr("modal.rm_hw.compromised"))
+		mui.Show(compromised, func() {
+			uiFormField(a.tr("modal.rm_hw.cur_pass"), func() {
+				mui.TextInput(curPass).Password(true).Label(a.tr("modal.rm_hw.cur_pass")).Style(s.Width(s.Fill))
+			})
+		})
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalRemoveHWSlotID.Set("") })
+			mui.Button(a.tr("modal.rm_hw.submit")).Style(stDangerBtn).Disabled(a.busy).OnClick(func() {
+				comp := compromised.Peek()
+				pw := curPass.Peek()
+				if comp && pw == "" {
+					formErr.Set("current master password is required for compromise rootKey rotation")
+					return
+				}
+				formErr.Set("")
+				a.runAsync("settings.hw.remove", func(ctx context.Context, post func(func())) error {
+					newOffKey, _, err := a.svc.RemoveHardwareSlot(ctx, slotID, comp, pw)
+					if err != nil {
+						return err
+					}
+					post(func() {
+						curPass.Set("")
+						a.modalRemoveHWSlotID.Set("")
+						if newOffKey != "" {
+							a.recoveryOutCodes.Set(nil)
+							a.recoveryOutOffline.Set(newOffKey)
+							a.modalRecoveryOutOpen.Set(true)
+						}
+					})
+					return nil
+				}, func(err error) {
+					if err != nil {
+						formErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderChangePasswordModal() {
+	mui.Dialog(a.modalChangePassOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.chpass.title")).Style(s.Width(460), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		curPwd := mui.NewSignal("")
+		newPwd1 := mui.NewSignal("")
+		newPwd2 := mui.NewSignal("")
+		rotRK := mui.NewSignal(false)
+		formErr := mui.NewSignal("")
+		mui.OnCleanup(func() {
+			curPwd.Set("")
+			newPwd1.Set("")
+			newPwd2.Set("")
+		})
+
+		mui.Text(a.tr("modal.chpass.title")).Style(stTitleLG)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
+		})
+		uiFormField(a.tr("modal.chpass.current"), func() {
+			mui.TextInput(curPwd).Password(true).Label(a.tr("modal.chpass.current")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.chpass.new1"), func() {
+			mui.TextInput(newPwd1).Password(true).Label(a.tr("modal.chpass.new1")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.chpass.new2"), func() {
+			mui.TextInput(newPwd2).Password(true).Label(a.tr("modal.chpass.new2")).Style(s.Width(s.Fill))
+		})
+		uiCheckboxRow(rotRK, a.tr("modal.chpass.rotate_rk"))
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalChangePassOpen.Set(false) })
+			mui.PrimaryButton(a.tr("modal.chpass.submit")).Disabled(a.busy).OnClick(func() {
+				if newPwd1.Peek() != newPwd2.Peek() {
+					formErr.Set(a.t("modal.init.pass_mismatch"))
+					return
+				}
+				c := curPwd.Peek()
+				n := newPwd1.Peek()
+				rk := rotRK.Peek()
+				a.runAsync("modal.chpass.submit", func(ctx context.Context, post func(func())) error {
+					newRecKey, _, err := a.svc.ChangePassword(ctx, c, n, rk, "")
+					if err != nil {
+						return err
+					}
+					post(func() {
+						curPwd.Set("")
+						newPwd1.Set("")
+						newPwd2.Set("")
+						a.modalChangePassOpen.Set(false)
+						if newRecKey != "" {
+							a.recoveryOutCodes.Set(nil)
+							a.recoveryOutOffline.Set(newRecKey)
+							a.modalRecoveryOutOpen.Set(true)
+						}
+					})
+					return nil
+				}, func(err error) {
+					if err != nil {
+						formErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderRotateTOTPModal() {
+	mui.Dialog(a.modalRotateTOTPOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.totp.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		verifyCode := mui.NewSignal("")
+		mui.OnCleanup(func() { verifyCode.Set("") })
+
+		mui.Text(a.tr("modal.totp.title")).Style(stTitleLG)
+		mui.Text(a.tr("modal.totp.step1_desc")).Style(stMuted)
+
+		mui.Dynamic(func() {
+			p := a.pendingTOTP.Get()
+			if p == nil {
+				return
+			}
+			if bmp := a.pendingTOTPBitmap.Get(); bmp != nil {
+				mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
+					mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
+						mui.Image(bmp).Style(s.Width(176), s.Height(176))
+					})
+				})
+			}
+			uiFormField(a.tr("modal.init.totp_secret"), func() {
+				mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+					mui.Text(p.Secret).Style(stMonoBlock, s.Grow(1)).Selectable()
+					mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(p.Secret) })
+				})
+			})
+		})
+
+		uiFormField(a.tr("modal.totp.verify_code"), func() {
+			mui.OneTimeCodeInput(verifyCode).Length(6).Label(a.tr("modal.totp.verify_code"))
+		})
+
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() {
+				a.pendingTOTP.Set(nil)
+				a.pendingTOTPBitmap.Set(nil)
+				a.modalRotateTOTPOpen.Set(false)
+			})
+			mui.PrimaryButton(a.tr("modal.totp.commit")).Disabled(a.busy).OnClick(func() {
+				p := a.pendingTOTP.Peek()
+				if p == nil {
+					return
+				}
+				code := strings.TrimSpace(verifyCode.Peek())
+				a.runAsync("modal.totp.commit", func(ctx context.Context, post func(func())) error {
+					if err := a.svc.CommitRotateTOTP(ctx, p.ExpectedCommitSeq, p.Secret, code); err != nil {
+						return err
+					}
+					post(func() {
+						verifyCode.Set("")
+						a.pendingTOTP.Set(nil)
+						a.pendingTOTPBitmap.Set(nil)
+						a.modalRotateTOTPOpen.Set(false)
+						a.toastInfo(a.t("common.done"))
+					})
+					return nil
+				}, nil)
+			})
+		})
+	})
+}
+
+func (a *App) renderRecoveryOutputModal() {
+	mui.Dialog(a.modalRecoveryOutOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.init.recovery_codes")).Style(s.Width(500), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG)
+		mui.Row().Style(stBannerWarning).Children(func() {
+			mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+			mui.Text(a.tr("modal.init.done_warn")).Style(s.FontSize(12), s.Grow(1))
+		})
+		mui.Dynamic(func() {
+			if off := a.recoveryOutOffline.Get(); off != "" {
+				uiFormField(a.tr("modal.init.offline_key"), func() {
+					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+						mui.Text(off).Style(stMonoBlock, s.Grow(1)).Selectable()
+						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(off) })
+					})
+				})
+			}
+			if codes := a.recoveryOutCodes.Get(); len(codes) > 0 {
+				joined := strings.Join(codes, "\n")
+				uiFormField(a.tr("modal.init.recovery_codes"), func() {
+					mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+						mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+						mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
+					})
+				})
+			}
+		})
+		mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
+				a.recoveryOutCodes.Set(nil)
+				a.recoveryOutOffline.Set("")
+				a.modalRecoveryOutOpen.Set(false)
+			})
+		})
+	})
+}
+
+func (a *App) renderOfflineRecoveryModal() {
+	mui.Dialog(a.modalOfflineRecOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.offline.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		offKey := mui.NewSignal("")
+		newPwd1 := mui.NewSignal("")
+		newPwd2 := mui.NewSignal("")
+		formErr := mui.NewSignal("")
+		mui.OnCleanup(func() {
+			offKey.Set("")
+			newPwd1.Set("")
+			newPwd2.Set("")
+		})
+
+		mui.Text(a.tr("modal.offline.title")).Style(stTitleLG)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
+		})
+		uiFormField(a.tr("modal.offline.key"), func() {
+			mui.TextInput(offKey).Password(true).Label(a.tr("modal.offline.key")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.offline.new_pass"), func() {
+			mui.TextInput(newPwd1).Password(true).Label(a.tr("modal.offline.new_pass")).Style(s.Width(s.Fill))
+		})
+		uiFormField(a.tr("modal.offline.new_pass2"), func() {
+			mui.TextInput(newPwd2).Password(true).Label(a.tr("modal.offline.new_pass2")).Style(s.Width(s.Fill))
+		})
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalOfflineRecOpen.Set(false) })
+			mui.PrimaryButton(a.tr("modal.offline.submit")).Disabled(a.busy).OnClick(func() {
+				if newPwd1.Peek() != newPwd2.Peek() {
+					formErr.Set(a.t("modal.init.pass_mismatch"))
+					return
+				}
+				opts := vault.OfflineRecoveryOptions{
+					OfflineRecoveryKey: strings.TrimSpace(offKey.Peek()),
+					NewPassword:        newPwd1.Peek(),
+					RotateRecoveryKey:  true,
+					ResetTOTP:          true,
+				}
+				a.runAsync("modal.offline.submit", func(_ context.Context, post func(func())) error {
+					res, err := a.svc.RecoverWithOfflineKey(opts)
+					if err != nil {
+						return err
+					}
+					post(func() {
+						offKey.Set("")
+						newPwd1.Set("")
+						newPwd2.Set("")
+						a.modalOfflineRecOpen.Set(false)
+						a.recoveryOutCodes.Set(res.NewRecoveryCodes)
+						a.recoveryOutOffline.Set(res.NewRecoveryKey)
+						a.modalRecoveryOutOpen.Set(true)
+					})
+					return nil
+				}, func(err error) {
+					if err != nil {
+						formErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderMigrateGPGToolsModal() {
+	mui.Dialog(a.modalMigrateOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.migrate.title")).Style(s.Width(540), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		legacyPath := mui.NewSignal("")
+		oldPass := mui.NewSignal("")
+		newPass := mui.NewSignal("")
+		force := mui.NewSignal(false)
+		mui.OnCleanup(func() {
+			oldPass.Set("")
+			newPass.Set("")
+		})
+
+		mui.Dynamic(func() {
+			res := a.migrateResult.Get()
+			if res != nil {
+				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG)
+				mui.Text(fmt.Sprintf("Imported %d keys (%d secret) for %s", res.ImportedKeys, res.SecretKeys, res.Username)).Style(stTitleMD)
+				if len(res.DroppedUnsafeFiles) > 0 {
+					mui.Row().Style(stBannerWarning).Children(func() {
+						mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
+						mui.Text(i18n.Tf(a.lang.Get(), "modal.migrate.dropped_warn", len(res.DroppedUnsafeFiles), strings.Join(res.DroppedUnsafeFiles, ", "))).Style(s.FontSize(12), s.Grow(1))
+					})
+				}
+				uiFormField(a.tr("modal.init.offline_key"), func() {
+					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+						mui.Text(res.NewOfflineKey).Style(stMonoBlock, s.Grow(1)).Selectable()
+						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.NewOfflineKey) })
+					})
+				})
+				uiFormField(a.tr("modal.init.recovery_codes"), func() {
+					joined := strings.Join(res.NewRecoveryCodes, "\n")
+					mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+						mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+						mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
+					})
+				})
+				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+					mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
+						a.migrateResult.Set(nil)
+						a.modalMigrateOpen.Set(false)
+					})
+				})
+				return
+			}
+
+			mui.Text(a.tr("modal.migrate.title")).Style(stTitleLG)
+			uiFormField(a.tr("modal.migrate.file"), func() {
+				mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+					mui.TextInput(legacyPath).Label(a.tr("modal.migrate.file")).Style(s.Grow(1))
+					mui.Button(a.tr("common.browse")).OnClick(func() {
+						a.openFileDialog(mygo.OpenDialogOptions{
+							Title:   a.t("modal.migrate.file"),
+							Filters: []mygo.FileFilter{{Name: "Legacy gpgtools Backup", Extensions: []string{"gpgvault"}}},
+						}, func(paths []string) { legacyPath.Set(paths[0]) })
+					})
+				})
+			})
+			uiFormField(a.tr("modal.migrate.old_pass"), func() {
+				mui.TextInput(oldPass).Password(true).Label(a.tr("modal.migrate.old_pass")).Style(s.Width(s.Fill))
+			})
+			uiFormField(a.tr("modal.migrate.new_pass"), func() {
+				mui.TextInput(newPass).Password(true).Label(a.tr("modal.migrate.new_pass")).Style(s.Width(s.Fill))
+			})
+			uiCheckboxRow(force, a.tr("modal.migrate.force"))
+			mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+				mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalMigrateOpen.Set(false) })
+				mui.PrimaryButton(a.tr("modal.migrate.submit")).Disabled(a.busy).OnClick(func() {
+					opts := backup.MigrateGPGToolsOptions{
+						LegacyBackupPath: strings.TrimSpace(legacyPath.Peek()),
+						Password:         oldPass.Peek(),
+						NewPassword:      newPass.Peek(),
+						ForceOverwrite:   force.Peek(),
+					}
+					a.runAsync("modal.migrate.submit", func(ctx context.Context, post func(func())) error {
+						res, err := a.svc.MigrateGPGToolsBackup(ctx, opts)
+						if err != nil {
+							return err
+						}
+						post(func() {
+							oldPass.Set("")
+							newPass.Set("")
+							a.scrubSensitiveUIState(true)
+							a.migrateResult.Set(res)
+							a.modalMigrateOpen.Set(true)
+						})
+						return nil
+					}, nil)
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderProfileModal() {
+	mui.DialogFor(a.modalProfileMode, func(mode string, panel mui.Element) {
+		titleKey := "modal.profile.create_title"
+		if mode == "rename" {
+			titleKey = "modal.profile.rename_title"
+		}
+		panel.Label(a.tr(titleKey)).Style(s.Width(420), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		name := mui.NewSignal("")
+		makeDef := mui.NewSignal(false)
+
+		mui.Text(a.tr(titleKey)).Style(stTitleLG)
+		uiFormField(a.tr("modal.profile.name"), func() {
+			mui.TextInput(name).Label(a.tr("modal.profile.name")).Style(s.Width(s.Fill))
+		})
+		if mode == "create" {
+			uiCheckboxRow(makeDef, a.tr("modal.profile.make_default"))
+		}
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalProfileMode.Set("") })
+			mui.PrimaryButton(a.tr("common.save")).Disabled(a.busy).OnClick(func() {
+				n := strings.TrimSpace(name.Peek())
+				if n == "" {
+					return
+				}
+				if mode == "rename" {
+					if _, err := a.svc.RenameProfile(a.modalProfileTargetID.Peek(), n, "", ""); err != nil {
+						a.toastError(err)
+						return
+					}
+					a.modalProfileMode.Set("")
+					a.RefreshAll()
+					return
+				}
+				prof, err := a.svc.CreateProfile(n, "shield", "#2563eb", makeDef.Peek())
+				if err != nil {
+					a.toastError(err)
+					return
+				}
+				if err := a.SwitchProfile(prof.ID); err != nil {
+					a.toastError(err)
+					return
+				}
+				a.modalProfileMode.Set("")
+			})
+		})
+	})
+}
+
+// renderDeleteConfirms uses reactive ui.Dialog instead of static AlertDialog so button labels
+// hot-switch immediately between zh-CN and en-US.
+func (a *App) renderDeleteConfirms() {
+	mui.Dialog(a.alertDeleteKeyOpen, func(panel mui.Element) {
+		panel.Label(a.tr("keys.delete.confirm_title")).Style(s.Width(420), s.Padding(22), s.Gap(12), s.Radius(14))
+		mui.Text(a.tr("keys.delete.confirm_title")).Style(stTitleLG)
+		mui.Text(func() string {
+			return i18n.Tf(a.lang.Get(), "keys.delete.confirm_msg", shortKeyID(a.alertDeleteKeyFpr.Get()))
+		}).Style(stMuted)
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.alertDeleteKeyOpen.Set(false) })
+			mui.Button(a.tr("common.delete")).Style(stDangerBtn).Disabled(a.busy).OnClick(func() {
+				fpr := a.alertDeleteKeyFpr.Peek()
+				a.alertDeleteKeyOpen.Set(false)
+				a.runAsync("keys.btn.delete", func(ctx context.Context, _ func(func())) error {
+					_, err := a.svc.DeleteKey(ctx, fpr)
+					return err
+				}, nil)
+			})
+		})
+	})
+
+	mui.Dialog(a.alertDeleteProfOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.profile.del_title")).Style(s.Width(420), s.Padding(22), s.Gap(12), s.Radius(14))
+		mui.Text(a.tr("modal.profile.del_title")).Style(stTitleLG)
+		mui.Text(func() string {
+			return i18n.Tf(a.lang.Get(), "modal.profile.del_msg", a.alertDeleteProfName.Get())
+		}).Style(stMuted)
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.alertDeleteProfOpen.Set(false) })
+			mui.Button(a.tr("common.delete")).Style(stDangerBtn).Disabled(a.busy).OnClick(func() {
+				id := a.alertDeleteProfID.Peek()
+				wasActive := false
+				if st := a.status.Peek(); st != nil && st.Profile != nil && st.Profile.ID == id {
+					wasActive = true
+				}
+				a.alertDeleteProfOpen.Set(false)
+				if wasActive {
+					a.invalidateInFlightOps()
+				}
+				if _, err := a.svc.DeleteProfile(id); err != nil {
+					a.toastError(err)
+					return
+				}
+				if wasActive {
+					a.scrubSensitiveUIState(false)
+					a.unlockUser.Set("")
+				}
+				a.RefreshAll()
+			})
+		})
+	})
+}

@@ -385,12 +385,17 @@ func (s *Service) EncryptFile(ctx context.Context, inputPath, outputPath string,
 }
 
 func (s *Service) DecryptFile(ctx context.Context, inputPath, outputPath, keyPassphrase, symmetricPassphrase string, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
+	return s.DecryptFileWithOptions(ctx, inputPath, outputPath, keyPassphrase, symmetricPassphrase, false, onProgress)
+}
+
+func (s *Service) DecryptFileWithOptions(ctx context.Context, inputPath, outputPath, keyPassphrase, symmetricPassphrase string, requireValidSig bool, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
 	var res *pgp.DecryptResult
 	err := s.withSensitiveSession(ctx, "Decrypt file", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
 		opts, err := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		if err != nil {
 			return err
 		}
+		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
 		r, err := pgp.DecryptFileSafe(ctx, inputPath, outputPath, opts)
 		if err != nil {

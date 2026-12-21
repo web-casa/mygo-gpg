@@ -38,10 +38,11 @@ type EncryptOptions struct {
 }
 
 type DecryptOptions struct {
-	KeyRing             openpgp.EntityList
-	SymmetricPassphrase string
-	VerifyKeyRing       openpgp.EntityList
-	OnProgress          ProgressFunc
+	KeyRing               openpgp.EntityList
+	SymmetricPassphrase   string
+	VerifyKeyRing         openpgp.EntityList
+	RequireValidSignature bool
+	OnProgress            ProgressFunc
 }
 
 type DecryptResult struct {
@@ -235,6 +236,13 @@ func DecryptFileSafe(ctx context.Context, inputPath, outputPath string, opts Dec
 	if err != nil {
 		_ = tmp.Close()
 		return nil, err
+	}
+	if opts.RequireValidSignature && (!res.IsSigned || !res.SignatureValid) {
+		_ = tmp.Close()
+		if !res.IsSigned {
+			return nil, errors.New("decrypted file is unsigned, but valid signature is required")
+		}
+		return nil, fmt.Errorf("decrypted file signature is invalid (%s), aborting before commit", res.SignatureError)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()

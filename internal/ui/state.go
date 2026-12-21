@@ -1,0 +1,912 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	mui "github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/command"
+	"github.com/web-casa/mygo-pgp/internal/app"
+	"github.com/web-casa/mygo-pgp/internal/apt"
+	"github.com/web-casa/mygo-pgp/internal/audit"
+	"github.com/web-casa/mygo-pgp/internal/backup"
+	"github.com/web-casa/mygo-pgp/internal/buildinfo"
+	"github.com/web-casa/mygo-pgp/internal/i18n"
+	"github.com/web-casa/mygo-pgp/internal/pgp"
+	"github.com/web-casa/mygo-pgp/internal/rpm"
+	"github.com/web-casa/mygo-pgp/internal/vault"
+)
+
+// verifyBannerKind distinguishes valid, invalid, and unsigned text crypto verification states.
+type verifyBannerKind int
+
+const (
+	verifyNone verifyBannerKind = iota
+	verifyValid
+	verifyUnsigned
+	verifyInvalid
+)
+
+// PlatformHooks decouples OS dialogs, clipboard, tray refresh, and window callbacks
+// from the view layer so headless tests run cleanly without a display server.
+type PlatformHooks struct {
+	Clipboard        ClipboardBackend
+	OpenDialog       func(opts mygo.OpenDialogOptions) ([]string, error)
+	SaveDialog       func(opts mygo.SaveDialogOptions) (string, error)
+	OnTrayRefresh    func()
+	InitialLocale    string
+	SyncAsyncForTest bool // when true, runAsync runs inline for deterministic fast tests
+}
+
+// DefaultPlatformHooks binds native MyGo OS services for the desktop executable.
+func DefaultPlatformHooks() PlatformHooks {
+	return PlatformHooks{
+		Clipboard:  MyGoClipboard{},
+		OpenDialog: mygo.Dialog.Open,
+		SaveDialog: mygo.Dialog.Save,
+	}
+}
+
+// App holds all reactive UI state and orchestrates non-blocking calls into *app.Service.
+type App struct {
+	svc   *app.Service
+	hooks PlatformHooks
+	clip  *SecureClipboard
+
+	ctxMu       sync.Mutex
+	uiCtx       *mui.Context
+	lockCancel  func()
+	lockTickGen uint64
+
+	opMu     sync.Mutex
+	opGen    uint64 // Monotonic generation incremented on LockNow() / SwitchProfile() to reject stale async results
+	opCancel context.CancelFunc
+
+	// Core navigation & chrome state
+	lang             *mui.Signal[i18n.Lang]
+	route            *mui.Signal[string]
+	sidebarCollapsed *mui.Signal[bool]
+	pal              *command.State
+
+	// Vault & Backend Snapshot Signals
+	status            *mui.Signal[*app.Status]
+	profiles          *mui.Signal[*vault.ProfilesIndex]
+	activeProfileID   *mui.Signal[string]
+	keys              *mui.Signal[[]pgp.KeySummary]
+	defaultSigningKey *mui.Signal[string]
+	selectedKeyFpr    *mui.Signal[string]
+	keySearch         *mui.Signal[string]
+	auditEntries      *mui.Signal[[]audit.Event]
+	auditFilter       *mui.Signal[string]
+	auditMalformed    *mui.Signal[int]
+	autoLockSeconds   *mui.Signal[int]
+	closeToTray       *mui.Signal[bool]
+	clipTTLSeconds    *mui.Signal[int]
+
+	// Busy / Progress / Update Check
+	busy       *mui.Signal[bool]
+	busyLabel  *mui.Signal[string]
+	progress   *mui.Signal[float64]
+	updateInfo *mui.Signal[*buildinfo.ReleaseInfo]
+
+	// Unlock Gate State (wiped on Lock/Unlock)
+	unlockUser        *mui.Signal[string]
+	unlockPass        *mui.Signal[string]
+	unlockShowPass    *mui.Signal[bool]
+	unlockCode        *mui.Signal[string]
+	unlockUseRecovery *mui.Signal[bool]
+	unlockError       *mui.Signal[string]
+
+	// Crypto Workbench State
+	cryptoTab        *mui.Signal[int]
+	textInput        *mui.Signal[string]
+	textOutput       *mui.Signal[string]
+	textRecipient    *mui.Signal[string]
+	textSigner       *mui.Signal[string]
+	textSymPass      *mui.Signal[string]
+	textKeyPass      *mui.Signal[string]
+	textVerifyStatus *mui.Signal[string]
+	textVerifyKind   *mui.Signal[verifyBannerKind]
+	fileDropOver     *mui.Signal[bool]
+	fileInputPath    *mui.Signal[string]
+	fileOutputPath   *mui.Signal[string]
+	fileSigPath      *mui.Signal[string]
+	fileArmor        *mui.Signal[bool]
+	fileRequireSig   *mui.Signal[bool]
+	fileResultText   *mui.Signal[string]
+
+	// Package Signing Studio (RPM & DEB/APT)
+	pkgTab           *mui.Signal[int]
+	rpmDropOver      *mui.Signal[bool]
+	rpmFiles         *mui.Signal[[]string]
+	rpmSigner        *mui.Signal[string]
+	rpmKeyPass       *mui.Signal[string]
+	rpmResults       *mui.Signal[[]string]
+	repomdPath       *mui.Signal[string]
+	repomdResult     *mui.Signal[string]
+	debInspectPath   *mui.Signal[string]
+	debInspectResult *mui.Signal[*apt.DebPackage]
+	aptDropOver      *mui.Signal[bool]
+	aptDebFiles      *mui.Signal[[]string]
+	aptSigner        *mui.Signal[string]
+	aptKeyPass       *mui.Signal[string]
+	aptLayout        *mui.Signal[string]
+	aptSuite         *mui.Signal[string]
+	aptCodename      *mui.Signal[string]
+	aptComponent     *mui.Signal[string]
+	aptOrigin        *mui.Signal[string]
+	aptLabel         *mui.Signal[string]
+	aptValidDays     *mui.Signal[string]
+	aptOutDir        *mui.Signal[string]
+	aptExportPubKey  *mui.Signal[bool]
+	aptBuildResult   *mui.Signal[string]
+	aptVerifyDir     *mui.Signal[string]
+	aptVerifySuite   *mui.Signal[string]
+	aptVerifyDebs    *mui.Signal[bool]
+	aptVerifyResult  *mui.Signal[string]
+
+	// Backup & Restore State
+	backupExportPath      *mui.Signal[string]
+	backupExportPass      *mui.Signal[string]
+	backupExportTOTP      *mui.Signal[string]
+	backupExportOffline   *mui.Signal[string]
+	backupExportOverwrite *mui.Signal[bool]
+	backupRestorePath     *mui.Signal[string]
+	backupRestoreMode     *mui.Signal[string]
+	backupRestoreUser     *mui.Signal[string]
+	backupRestorePass     *mui.Signal[string]
+	backupRestoreTOTP     *mui.Signal[string]
+	backupRestoreOffKey   *mui.Signal[string]
+	backupRestoreNewPwd   *mui.Signal[string]
+	backupStatusMsg       *mui.Signal[string]
+
+	// Audit & Settings Tab + Editable Settings Form
+	auditTab        *mui.Signal[int]
+	setAutoLockMin  *mui.Signal[string]
+	setClipClearSec *mui.Signal[string]
+	setCloseToTray  *mui.Signal[bool]
+	setHighSecPerOp *mui.Signal[bool]
+	settingsErr     *mui.Signal[string]
+
+	// Modals & Wizards
+	modalInitOpen        *mui.Signal[bool]
+	initResult           *mui.Signal[*vault.InitResult]
+	initQRBitmap         *mui.Signal[*mui.Bitmap]
+	modalGenKeyOpen      *mui.Signal[bool]
+	modalImportKeyOpen   *mui.Signal[bool]
+	modalWKDOpen         *mui.Signal[bool]
+	wkdResult            *mui.Signal[*pgp.LookupResult]
+	modalExportPrivOpen  *mui.Signal[bool]
+	modalRotateSubMode   *mui.Signal[string] // "", "sign", "encrypt"
+	modalRevokeSubFpr    *mui.Signal[string]
+	modalRemoveHWSlotID  *mui.Signal[string]
+	modalChangePassOpen  *mui.Signal[bool]
+	modalRotateTOTPOpen  *mui.Signal[bool]
+	pendingTOTP          *mui.Signal[*app.PendingTOTPRotation]
+	pendingTOTPBitmap    *mui.Signal[*mui.Bitmap]
+	modalRecoveryOutOpen *mui.Signal[bool]
+	recoveryOutCodes     *mui.Signal[[]string]
+	recoveryOutOffline   *mui.Signal[string]
+	modalOfflineRecOpen  *mui.Signal[bool]
+	modalMigrateOpen     *mui.Signal[bool]
+	migrateResult        *mui.Signal[*backup.MigrateGPGToolsResult]
+	migrateQRBitmap      *mui.Signal[*mui.Bitmap]
+	modalProfileMode     *mui.Signal[string] // "", "create", "rename"
+	modalProfileTargetID *mui.Signal[string]
+	alertDeleteKeyOpen   *mui.Signal[bool]
+	alertDeleteKeyFpr    *mui.Signal[string]
+	alertDeleteProfOpen  *mui.Signal[bool]
+	alertDeleteProfID    *mui.Signal[string]
+	alertDeleteProfName  *mui.Signal[string]
+}
+
+// NewApp constructs the reactive UI controller backed by svc.
+func NewApp(svc *app.Service, hooks PlatformHooks) *App {
+	lang := i18n.DetectOSLocale(hooks.InitialLocale)
+	a := &App{
+		svc:   svc,
+		hooks: hooks,
+
+		lang:             mui.NewSignal(lang),
+		route:            mui.NewSignal("overview"),
+		sidebarCollapsed: mui.NewSignal(false),
+		pal:              command.NewState(),
+
+		status:            mui.NewSignal[*app.Status](nil),
+		profiles:          mui.NewSignal[*vault.ProfilesIndex](nil),
+		activeProfileID:   mui.NewSignal(""),
+		keys:              mui.NewSignalFunc[[]pgp.KeySummary](nil, nil),
+		defaultSigningKey: mui.NewSignal(""),
+		selectedKeyFpr:    mui.NewSignal(""),
+		keySearch:         mui.NewSignal(""),
+		auditEntries:      mui.NewSignalFunc[[]audit.Event](nil, nil),
+		auditFilter:       mui.NewSignal(""),
+		auditMalformed:    mui.NewSignal(0),
+		autoLockSeconds:   mui.NewSignal(0),
+		closeToTray:       mui.NewSignal(true),
+		clipTTLSeconds:    mui.NewSignal(30),
+
+		busy:       mui.NewSignal(false),
+		busyLabel:  mui.NewSignal(""),
+		progress:   mui.NewSignal(0.0),
+		updateInfo: mui.NewSignal[*buildinfo.ReleaseInfo](nil),
+
+		unlockUser:        mui.NewSignal(""),
+		unlockPass:        mui.NewSignal(""),
+		unlockShowPass:    mui.NewSignal(false),
+		unlockCode:        mui.NewSignal(""),
+		unlockUseRecovery: mui.NewSignal(false),
+		unlockError:       mui.NewSignal(""),
+
+		cryptoTab:        mui.NewSignal(0),
+		textInput:        mui.NewSignal(""),
+		textOutput:       mui.NewSignal(""),
+		textRecipient:    mui.NewSignal(""),
+		textSigner:       mui.NewSignal("__default__"),
+		textSymPass:      mui.NewSignal(""),
+		textKeyPass:      mui.NewSignal(""),
+		textVerifyStatus: mui.NewSignal(""),
+		textVerifyKind:   mui.NewSignal(verifyNone),
+		fileDropOver:     mui.NewSignal(false),
+		fileInputPath:    mui.NewSignal(""),
+		fileOutputPath:   mui.NewSignal(""),
+		fileSigPath:      mui.NewSignal(""),
+		fileArmor:        mui.NewSignal(false),
+		fileRequireSig:   mui.NewSignal(false),
+		fileResultText:   mui.NewSignal(""),
+
+		pkgTab:           mui.NewSignal(0),
+		rpmDropOver:      mui.NewSignal(false),
+		rpmFiles:         mui.NewSignalFunc[[]string](nil, slices.Equal),
+		rpmSigner:        mui.NewSignal("__default__"),
+		rpmKeyPass:       mui.NewSignal(""),
+		rpmResults:       mui.NewSignalFunc[[]string](nil, slices.Equal),
+		repomdPath:       mui.NewSignal(""),
+		repomdResult:     mui.NewSignal(""),
+		debInspectPath:   mui.NewSignal(""),
+		debInspectResult: mui.NewSignal[*apt.DebPackage](nil),
+		aptDropOver:      mui.NewSignal(false),
+		aptDebFiles:      mui.NewSignalFunc[[]string](nil, slices.Equal),
+		aptSigner:        mui.NewSignal("__default__"),
+		aptKeyPass:       mui.NewSignal(""),
+		aptLayout:        mui.NewSignal(string(apt.LayoutStandard)),
+		aptSuite:         mui.NewSignal("stable"),
+		aptCodename:      mui.NewSignal("stable"),
+		aptComponent:     mui.NewSignal("main"),
+		aptOrigin:        mui.NewSignal("mygo-pgp"),
+		aptLabel:         mui.NewSignal("mygo-pgp"),
+		aptValidDays:     mui.NewSignal("30"),
+		aptOutDir:        mui.NewSignal(""),
+		aptExportPubKey:  mui.NewSignal(true),
+		aptBuildResult:   mui.NewSignal(""),
+		aptVerifyDir:     mui.NewSignal(""),
+		aptVerifySuite:   mui.NewSignal("stable"),
+		aptVerifyDebs:    mui.NewSignal(true),
+		aptVerifyResult:  mui.NewSignal(""),
+
+		backupExportPath:      mui.NewSignal(""),
+		backupExportPass:      mui.NewSignal(""),
+		backupExportTOTP:      mui.NewSignal(""),
+		backupExportOffline:   mui.NewSignal(""),
+		backupExportOverwrite: mui.NewSignal(false),
+		backupRestorePath:     mui.NewSignal(""),
+		backupRestoreMode:     mui.NewSignal(string(backup.ModeNormal)),
+		backupRestoreUser:     mui.NewSignal(""),
+		backupRestorePass:     mui.NewSignal(""),
+		backupRestoreTOTP:     mui.NewSignal(""),
+		backupRestoreOffKey:   mui.NewSignal(""),
+		backupRestoreNewPwd:   mui.NewSignal(""),
+		backupStatusMsg:       mui.NewSignal(""),
+
+		auditTab:        mui.NewSignal(0),
+		setAutoLockMin:  mui.NewSignal("15"),
+		setClipClearSec: mui.NewSignal("30"),
+		setCloseToTray:  mui.NewSignal(true),
+		setHighSecPerOp: mui.NewSignal(false),
+		settingsErr:     mui.NewSignal(""),
+
+		modalInitOpen:        mui.NewSignal(false),
+		initResult:           mui.NewSignal[*vault.InitResult](nil),
+		initQRBitmap:         mui.NewSignal[*mui.Bitmap](nil),
+		modalGenKeyOpen:      mui.NewSignal(false),
+		modalImportKeyOpen:   mui.NewSignal(false),
+		modalWKDOpen:         mui.NewSignal(false),
+		wkdResult:            mui.NewSignal[*pgp.LookupResult](nil),
+		modalExportPrivOpen:  mui.NewSignal(false),
+		modalRotateSubMode:   mui.NewSignal(""),
+		modalRevokeSubFpr:    mui.NewSignal(""),
+		modalRemoveHWSlotID:  mui.NewSignal(""),
+		modalChangePassOpen:  mui.NewSignal(false),
+		modalRotateTOTPOpen:  mui.NewSignal(false),
+		pendingTOTP:          mui.NewSignal[*app.PendingTOTPRotation](nil),
+		pendingTOTPBitmap:    mui.NewSignal[*mui.Bitmap](nil),
+		modalRecoveryOutOpen: mui.NewSignal(false),
+		recoveryOutCodes:     mui.NewSignalFunc[[]string](nil, slices.Equal),
+		recoveryOutOffline:   mui.NewSignal(""),
+		modalOfflineRecOpen:  mui.NewSignal(false),
+		modalMigrateOpen:     mui.NewSignal(false),
+		migrateResult:        mui.NewSignal[*backup.MigrateGPGToolsResult](nil),
+		migrateQRBitmap:      mui.NewSignal[*mui.Bitmap](nil),
+		modalProfileMode:     mui.NewSignal(""),
+		modalProfileTargetID: mui.NewSignal(""),
+		alertDeleteKeyOpen:   mui.NewSignal(false),
+		alertDeleteKeyFpr:    mui.NewSignal(""),
+		alertDeleteProfOpen:  mui.NewSignal(false),
+		alertDeleteProfID:    mui.NewSignal(""),
+		alertDeleteProfName:  mui.NewSignal(""),
+	}
+	a.syncPaletteLocale(lang)
+	a.clip = NewSecureClipboard(hooks.Clipboard, func() {
+		a.toastInfo(a.t("common.clipboard_cleared"))
+	})
+	a.RefreshAll()
+	return a
+}
+
+// SetTrayRefreshHook attaches the TrayController refresh callback after window creation.
+func (a *App) SetTrayRefreshHook(fn func()) {
+	a.hooks.OnTrayRefresh = fn
+}
+
+// CloseToTrayEnabled reports whether closing the main window should hide to tray instead of quitting.
+func (a *App) CloseToTrayEnabled() bool {
+	return a.closeToTray.Peek()
+}
+
+// SecureClipboard exposes the clipboard controller (also used by tests and shutdown hooks).
+func (a *App) SecureClipboard() *SecureClipboard {
+	return a.clip
+}
+
+// SetLanguage changes the runtime UI language immediately and updates Command Palette strings.
+func (a *App) SetLanguage(l i18n.Lang) {
+	a.lang.Set(l)
+	a.syncPaletteLocale(l)
+	a.notifyTray()
+}
+
+func (a *App) syncPaletteLocale(l i18n.Lang) {
+	a.pal.Label = i18n.T(l, "cmd.palette.label")
+	a.pal.Placeholder = i18n.T(l, "cmd.palette.placeholder")
+	a.pal.EmptyText = i18n.T(l, "cmd.palette.empty")
+}
+
+// OpenCommandPalette updates localized palette copy and opens the Command Palette.
+func (a *App) OpenCommandPalette() {
+	a.syncPaletteLocale(a.lang.Peek())
+	a.pal.Open.Set(true)
+}
+
+// Language returns the active language signal.
+func (a *App) Language() *mui.Signal[i18n.Lang] {
+	return a.lang
+}
+
+func (a *App) t(key string) string {
+	return i18n.T(a.lang.Peek(), key)
+}
+
+func (a *App) tf(key string, args ...any) string {
+	return i18n.Tf(a.lang.Peek(), key, args...)
+}
+
+// tr returns a reactive string closure suitable for ui.Text / ui.Button / Label / Placeholder.
+func (a *App) tr(key string) func() string {
+	return func() string { return i18n.T(a.lang.Get(), key) }
+}
+
+func (a *App) bindContext(c *mui.Context) {
+	a.ctxMu.Lock()
+	a.uiCtx = c
+	a.ctxMu.Unlock()
+
+	if a.hooks.InitialLocale == "" {
+		if loc := c.Locale(); loc != "" {
+			l := i18n.DetectOSLocale(loc)
+			a.lang.Set(l)
+			a.syncPaletteLocale(l)
+		}
+	}
+	a.clip.BindScheduler(c.After)
+	a.syncAutoLockTimer()
+}
+
+func (a *App) postUI(fn func()) {
+	a.ctxMu.Lock()
+	c := a.uiCtx
+	a.ctxMu.Unlock()
+	if c != nil {
+		c.Post(fn)
+		return
+	}
+	fn()
+}
+
+func (a *App) toastInfo(msg string) {
+	a.ctxMu.Lock()
+	c := a.uiCtx
+	a.ctxMu.Unlock()
+	if c != nil {
+		c.AddToast(mui.Toast{Title: msg, Timeout: 4 * time.Second})
+	}
+}
+
+func (a *App) toastError(err error) {
+	if err == nil {
+		return
+	}
+	a.ctxMu.Lock()
+	c := a.uiCtx
+	a.ctxMu.Unlock()
+	if c != nil {
+		c.AddToast(mui.Toast{Title: err.Error(), Type: "error", Timeout: 6 * time.Second})
+	}
+}
+
+func (a *App) notifyTray() {
+	if a.hooks.OnTrayRefresh != nil {
+		a.hooks.OnTrayRefresh()
+	}
+}
+
+// RefreshAll reloads non-sensitive vault status, profiles, key index, and audit entries.
+func (a *App) RefreshAll() {
+	if profs, err := a.svc.ListProfiles(); err == nil {
+		a.profiles.Set(profs)
+	}
+	st, err := a.svc.Status()
+	if err == nil && st != nil {
+		a.status.Set(st)
+		if st.Profile != nil {
+			a.activeProfileID.Set(st.Profile.ID)
+		} else {
+			a.activeProfileID.Set("")
+		}
+		a.autoLockSeconds.Set(st.AutoLockRemaining)
+		if st.Index != nil {
+			a.keys.Set(st.Index.Keys)
+			a.defaultSigningKey.Set(st.Index.DefaultSigningKey)
+			if a.unlockUser.Peek() == "" && st.Index.Username != "" {
+				a.unlockUser.Set(st.Index.Username)
+			}
+			curSel := a.selectedKeyFpr.Peek()
+			found := false
+			for _, k := range st.Index.Keys {
+				if k.Fingerprint == curSel {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if len(st.Index.Keys) > 0 {
+					a.selectedKeyFpr.Set(st.Index.Keys[0].Fingerprint)
+				} else {
+					a.selectedKeyFpr.Set("")
+				}
+			}
+			a.applySettingsSignals(st.Index.Settings)
+		} else {
+			a.keys.Set(nil)
+			a.defaultSigningKey.Set("")
+			a.selectedKeyFpr.Set("")
+		}
+		if st.Initialized {
+			if aud, aErr := a.svc.ListAudit(200); aErr == nil {
+				a.auditEntries.Set(aud.Events)
+				a.auditMalformed.Set(aud.SkippedLines)
+			}
+		} else {
+			a.auditEntries.Set(nil)
+			a.auditMalformed.Set(0)
+		}
+	}
+	a.syncAutoLockTimer()
+	a.notifyTray()
+}
+
+func (a *App) applySettingsSignals(cfg vault.VaultSettings) {
+	if cfg.AutoLockMinutes >= 0 {
+		a.setAutoLockMin.Set(fmt.Sprintf("%d", cfg.AutoLockMinutes))
+	}
+	ttl := cfg.ClipboardClearSeconds
+	if ttl <= 0 {
+		ttl = 30
+	}
+	a.clipTTLSeconds.Set(ttl)
+	a.setClipClearSec.Set(fmt.Sprintf("%d", ttl))
+	a.closeToTray.Set(cfg.CloseToTray)
+	a.setCloseToTray.Set(cfg.CloseToTray)
+	a.setHighSecPerOp.Set(cfg.HighSecurityPerOp)
+}
+
+func (a *App) syncAutoLockTimer() {
+	a.ctxMu.Lock()
+	if a.lockCancel != nil {
+		a.lockCancel()
+		a.lockCancel = nil
+	}
+	a.lockTickGen++
+	gen := a.lockTickGen
+	c := a.uiCtx
+	a.ctxMu.Unlock()
+
+	st := a.status.Peek()
+	if c == nil || st == nil || !st.Unlocked || st.AutoLockRemaining <= 0 {
+		return
+	}
+	a.scheduleAutoLockTick(gen)
+}
+
+func (a *App) scheduleAutoLockTick(gen uint64) {
+	a.ctxMu.Lock()
+	c := a.uiCtx
+	if c == nil || a.lockTickGen != gen {
+		a.ctxMu.Unlock()
+		return
+	}
+	a.ctxMu.Unlock()
+
+	cancel := c.After(time.Second, func() {
+		a.ctxMu.Lock()
+		if a.lockTickGen != gen {
+			a.ctxMu.Unlock()
+			return
+		}
+		a.lockCancel = nil
+		a.ctxMu.Unlock()
+
+		rem := a.autoLockSeconds.Peek() - 1
+		if rem <= 0 {
+			a.LockNow()
+			return
+		}
+		a.autoLockSeconds.Set(rem)
+		a.notifyTray()
+		a.scheduleAutoLockTick(gen)
+	})
+
+	a.ctxMu.Lock()
+	if a.lockTickGen == gen {
+		a.lockCancel = cancel
+	} else if cancel != nil {
+		cancel()
+	}
+	a.ctxMu.Unlock()
+}
+
+func (a *App) invalidateInFlightOps() {
+	a.opMu.Lock()
+	a.opGen++
+	cancel := a.opCancel
+	a.opCancel = nil
+	a.opMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *App) isOpCurrent(gen uint64) bool {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	return a.opGen == gen
+}
+
+// scrubSensitiveUIState clears all in-memory UI plaintexts, passphrases, open modals, and owned clipboard.
+func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
+	a.clip.ClearNowIfOwned()
+
+	a.busy.Set(false)
+	a.busyLabel.Set("")
+	a.progress.Set(0)
+
+	// Close all sensitive modals so their OnCleanup hooks also scrub local password signals.
+	a.modalGenKeyOpen.Set(false)
+	a.modalImportKeyOpen.Set(false)
+	a.modalWKDOpen.Set(false)
+	a.modalExportPrivOpen.Set(false)
+	a.modalRotateSubMode.Set("")
+	a.modalRevokeSubFpr.Set("")
+	a.modalRemoveHWSlotID.Set("")
+	a.modalChangePassOpen.Set(false)
+	a.modalRotateTOTPOpen.Set(false)
+	a.modalOfflineRecOpen.Set(false)
+	a.modalProfileMode.Set("")
+	a.alertDeleteKeyOpen.Set(false)
+	a.alertDeleteProfOpen.Set(false)
+
+	// Scrub shared UI draft/secret signals.
+	a.unlockPass.Set("")
+	a.unlockShowPass.Set(false)
+	a.unlockCode.Set("")
+	a.unlockError.Set("")
+	a.textInput.Set("")
+	a.textOutput.Set("")
+	a.textVerifyStatus.Set("")
+	a.textVerifyKind.Set(verifyNone)
+	a.textSymPass.Set("")
+	a.textKeyPass.Set("")
+	a.fileResultText.Set("")
+	a.rpmKeyPass.Set("")
+	a.rpmResults.Set(nil)
+	a.repomdResult.Set("")
+	a.aptKeyPass.Set("")
+	a.aptBuildResult.Set("")
+	a.aptVerifyResult.Set("")
+	a.backupExportPass.Set("")
+	a.backupExportTOTP.Set("")
+	a.backupExportOffline.Set("")
+	a.backupRestorePass.Set("")
+	a.backupRestoreTOTP.Set("")
+	a.backupRestoreOffKey.Set("")
+	a.backupRestoreNewPwd.Set("")
+	a.backupStatusMsg.Set("")
+	a.wkdResult.Set(nil)
+	a.pendingTOTP.Set(nil)
+	a.pendingTOTPBitmap.Set(nil)
+	a.autoLockSeconds.Set(0)
+
+	if !keepOneTimeRecovery {
+		a.modalInitOpen.Set(false)
+		a.initResult.Set(nil)
+		a.initQRBitmap.Set(nil)
+		a.modalMigrateOpen.Set(false)
+		a.migrateResult.Set(nil)
+		a.migrateQRBitmap.Set(nil)
+		a.modalRecoveryOutOpen.Set(false)
+		a.recoveryOutCodes.Set(nil)
+		a.recoveryOutOffline.Set("")
+	}
+}
+
+// LockNow immediately invalidates in-flight async work, locks the vault, zeros RAM rootKey,
+// closes open modals, clears owned concealed clipboard, and scrubs all sensitive UI buffers.
+// Must run on the UI main thread.
+func (a *App) LockNow() {
+	a.invalidateInFlightOps()
+	a.svc.Lock()
+	a.scrubSensitiveUIState(false)
+	a.RefreshAll()
+	a.route.Set("overview")
+	a.toastInfo(a.t("common.vault_locked_msg"))
+}
+
+// LockNowSafe can be invoked from OS power/tray/quit callbacks on any thread: it immediately
+// zeros backend rootKey + owned clipboard synchronously, then posts full UI scrubbing onto the main thread.
+func (a *App) LockNowSafe() {
+	a.invalidateInFlightOps()
+	a.svc.Lock()
+	a.clip.ClearNowIfOwned()
+	a.postUI(func() {
+		a.scrubSensitiveUIState(false)
+		a.RefreshAll()
+		a.route.Set("overview")
+	})
+}
+
+// SwitchProfile safely switches active vault profiles with full session invalidation,
+// in-flight op cancellation, sensitive UI scrubbing, and clipboard clearing.
+func (a *App) SwitchProfile(profileID string) error {
+	if strings.TrimSpace(profileID) == "" {
+		return errors.New("profile ID is required")
+	}
+	if a.busy.Peek() {
+		return errors.New("cannot switch profile while an operation is in progress")
+	}
+	a.invalidateInFlightOps()
+	if err := a.svc.SelectProfile(profileID); err != nil {
+		a.RefreshAll()
+		return err
+	}
+	a.scrubSensitiveUIState(false)
+	a.unlockUser.Set("")
+	a.RefreshAll()
+	a.route.Set("overview")
+	return nil
+}
+
+// CopyConcealed writes sensitive text via SecureClipboard with configured TTL and displays a toast.
+func (a *App) CopyConcealed(text string) {
+	if text == "" {
+		return
+	}
+	ttl := a.clipTTLSeconds.Peek()
+	if ttl <= 0 {
+		ttl = 30
+	}
+	if err := a.clip.CopySensitive(text, ttl); err != nil {
+		a.toastError(err)
+		return
+	}
+	a.toastInfo(a.tf("common.copied_concealed", ttl))
+}
+
+// runAsync executes heavy crypto/IO work off the UI main thread, passing a generation-guarded
+// post helper so stale results arriving after LockNow() or SwitchProfile() can NEVER re-populate UI fields.
+func (a *App) runAsync(labelKey string, work func(ctx context.Context, post func(func())) error, onDone func(err error)) {
+	if a.busy.Peek() {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.opMu.Lock()
+	a.opGen++
+	gen := a.opGen
+	a.opCancel = cancel
+	a.opMu.Unlock()
+
+	a.busy.Set(true)
+	a.busyLabel.Set(a.t(labelKey))
+	a.progress.Set(0)
+
+	postIfCurrent := func(fn func()) {
+		if ctx.Err() != nil || !a.isOpCurrent(gen) {
+			return
+		}
+		if a.hooks.SyncAsyncForTest {
+			if a.isOpCurrent(gen) {
+				fn()
+			}
+			return
+		}
+		a.postUI(func() {
+			if ctx.Err() != nil || !a.isOpCurrent(gen) {
+				return
+			}
+			fn()
+		})
+	}
+
+	finish := func(err error) {
+		cancel()
+		a.opMu.Lock()
+		current := a.opGen == gen
+		if current {
+			a.opCancel = nil
+		}
+		a.opMu.Unlock()
+
+		// CRITICAL: drop stale completion callbacks if LockNow() or SwitchProfile() ran in the meantime!
+		if !current {
+			return
+		}
+
+		a.busy.Set(false)
+		a.busyLabel.Set("")
+		a.RefreshAll()
+		if onDone != nil {
+			onDone(err)
+		} else if err != nil {
+			a.toastError(err)
+		}
+	}
+
+	if a.hooks.SyncAsyncForTest {
+		err := work(ctx, postIfCurrent)
+		finish(err)
+		return
+	}
+
+	go func() {
+		err := work(ctx, postIfCurrent)
+		a.postUI(func() { finish(err) })
+	}()
+}
+
+// openFileDialog invokes the platform open dialog off the UI thread and posts the selected paths back.
+func (a *App) openFileDialog(opts mygo.OpenDialogOptions, onPicked func([]string)) {
+	if a.hooks.OpenDialog == nil {
+		a.toastInfo(a.t("common.no_dialog_support"))
+		return
+	}
+	a.opMu.Lock()
+	gen := a.opGen
+	a.opMu.Unlock()
+	go func() {
+		paths, err := a.hooks.OpenDialog(opts)
+		a.postUI(func() {
+			if !a.isOpCurrent(gen) {
+				return
+			}
+			if err != nil {
+				a.toastError(err)
+				return
+			}
+			if len(paths) > 0 && onPicked != nil {
+				onPicked(paths)
+			}
+		})
+	}()
+}
+
+// saveFileDialog invokes the platform save dialog off the UI thread and posts the chosen path back.
+func (a *App) saveFileDialog(opts mygo.SaveDialogOptions, onPicked func(string)) {
+	if a.hooks.SaveDialog == nil {
+		a.toastInfo(a.t("common.no_dialog_support"))
+		return
+	}
+	a.opMu.Lock()
+	gen := a.opGen
+	a.opMu.Unlock()
+	go func() {
+		path, err := a.hooks.SaveDialog(opts)
+		a.postUI(func() {
+			if !a.isOpCurrent(gen) {
+				return
+			}
+			if err != nil {
+				a.toastError(err)
+				return
+			}
+			if strings.TrimSpace(path) != "" && onPicked != nil {
+				onPicked(path)
+			}
+		})
+	}()
+}
+
+func (a *App) parseIntInRange(raw, labelKey string, minVal, maxVal int) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("%s", a.tf("common.invalid_number", a.t(labelKey), minVal, maxVal))
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("%s", a.tf("common.invalid_number", a.t(labelKey), minVal, maxVal))
+	}
+	return n, nil
+}
+
+// helper to format 40-char fingerprints into 10 space-separated 4-char blocks.
+func formatFingerprint(fpr string) string {
+	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(fpr), " ", ""))
+	if len(s) < 8 {
+		return s
+	}
+	var parts []string
+	for i := 0; i < len(s); i += 4 {
+		end := min(i+4, len(s))
+		parts = append(parts, s[i:end])
+	}
+	return strings.Join(parts, " ")
+}
+
+func shortKeyID(fpr string) string {
+	s := strings.ToUpper(strings.TrimSpace(fpr))
+	if len(s) > 16 {
+		return s[len(s)-16:]
+	}
+	return s
+}
+
+func countExpiringKeys(keys []pgp.KeySummary) int {
+	n := 0
+	for _, k := range keys {
+		if k.Status == "expired" || k.ExpiringSoon {
+			n++
+			continue
+		}
+		for _, sub := range k.Subkeys {
+			if sub.Status != "revoked" && (sub.Status == "expired" || sub.ExpiringSoon) {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
+func formatRPMVerifyLine(path string, vr *rpm.VerifyResult) string {
+	var sigParts []string
+	for _, sd := range vr.Signatures {
+		sigParts = append(sigParts, fmt.Sprintf("%s=%s(%s)", sd.Tag, sd.Status, shortKeyID(sd.SignerFingerprint)))
+	}
+	return fmt.Sprintf("[%s] %s (%s-%s-%s.%s) | Sigs: %s",
+		vr.OverallStatus, path, vr.Package.Name, vr.Package.Version, vr.Package.Release, vr.Package.Arch,
+		strings.Join(sigParts, ", "))
+}
