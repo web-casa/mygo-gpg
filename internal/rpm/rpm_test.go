@@ -196,6 +196,8 @@ func TestPureGoRPMSignAndVerifyBidirectionalWithRealRPM(t *testing.T) {
 				}()
 				_ = os.Chmod(shortGPG, 0o700)
 
+				_ = os.WriteFile(filepath.Join(shortGPG, "gpg.conf"), []byte("batch\npinentry-mode loopback\n"), 0o600)
+
 				rawPriv, err := pgp.ExportPrivateKey(*rec, "", "", true)
 				if err != nil {
 					t.Fatal(err)
@@ -213,10 +215,10 @@ func TestPureGoRPMSignAndVerifyBidirectionalWithRealRPM(t *testing.T) {
 				origBytes, _ := os.ReadFile(unsignedRPM)
 				_ = os.WriteFile(rpmSignCopy, origBytes, 0o644)
 
+				// Use host RPM's native __gpg_sign_cmd (avoids RPM 4.x argv[0] vs RPM 6.0 argv incompatibility).
 				rsCmd := exec.Command(rpmsignBin,
 					"--define", "_gpg_name "+rec.Fingerprint,
 					"--define", "_gpg_path "+shortGPG,
-					"--define", "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --no-secmem-warning -u \"%{_gpg_name}\" -sbo %{__signature_filename} %{__plaintext_filename}",
 					"--addsign", rpmSignCopy,
 				)
 				rsCmd.Env = append(os.Environ(), "GNUPGHOME="+shortGPG)
