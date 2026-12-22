@@ -71,12 +71,7 @@ func TestPiP104ExportRejectsRolledBackVault(t *testing.T) {
 func TestPiP105BackupExportAndRestoreTOTPReplay(t *testing.T) {
 	ps, s1, dataDir, v1Dir, initRes, _ := setupInitializedVault(t)
 	const goodPass = "MasterBackup#2026!"
-	now := time.Now().UTC()
-	codeExport, err := totp.GenerateCode(initRes.TOTPSecret, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	codeRestore, err := totp.GenerateCode(initRes.TOTPSecret, now.Add(-30*time.Second))
+	codeExport, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,9 +105,15 @@ func TestPiP105BackupExportAndRestoreTOTPReplay(t *testing.T) {
 	}
 
 	// First-time Restore into a non-existent TargetStore directory MUST succeed cleanly.
+	// Generate codeRestore right before Restore (never using now-30s before slow Argon2id Export,
+	// which would cross a 30s TOTP step boundary and land at -2 steps).
 	freshID, _ := crypto.NewUUIDv4()
 	freshDir := filepath.Join(t.TempDir(), "nonexistent-yet", "vault")
 	target1, err := vault.NewStore(freshID, freshDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codeRestore, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,11 +287,7 @@ func TestPiP212RestoreCleansUpTargetHardwareSlots(t *testing.T) {
 		t.Fatalf("expected old dstInit.RootKey not to decrypt after restore rotated rootKey")
 	}
 	_ = snapRe
-	code2, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC().Add(30*time.Second))
-	if err != nil {
-		t.Fatal(err)
-	}
-	uRes, err := sDst.UnlockWithPassword("admin", goodPass, code2)
+	uRes, err := sDst.UnlockWithPassword("admin", goodPass, freshTOTP())
 	if err != nil {
 		t.Fatal(err)
 	}

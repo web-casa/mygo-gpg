@@ -237,9 +237,7 @@ func TestGAP104CrossProcessHighSecUpgradeSnapshotsBeforeHardwareUnlock(t *testin
 		if _, err := svcA.UpdateSettings(ctx, cfg); err != nil {
 			t.Fatal(err)
 		}
-		code2, _ := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC().Add(30*time.Second))
 		// Use a recovery code instead to stay within current wall clock.
-		_ = code2
 		if _, err := svcC.UnlockPassword("bob", "StrongMasterPass#2026!", initRes.RecoveryCodes[0]); err != nil {
 			t.Fatal(err)
 		}

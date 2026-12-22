@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -52,8 +53,13 @@ func TestGAP103SignFileWithOptionsOutputMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := st.Mode().Perm(); got != 0o644 {
-		t.Fatalf("GA-P1-03: expected output RPM mode 0644 (even under umask 077), got %04o", got)
+	if st.Size() == 0 {
+		t.Fatalf("GA-P1-03: expected non-empty output RPM")
+	}
+	if runtime.GOOS != "windows" {
+		if got := st.Mode().Perm(); got != 0o644 {
+			t.Fatalf("GA-P1-03: expected output RPM mode 0644 (even under umask 077), got %04o", got)
+		}
 	}
 }
 
