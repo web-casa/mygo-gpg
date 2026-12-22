@@ -4,16 +4,24 @@
 
 - **Zero external CLI dependencies**: No `gpg`, `gpg-agent`, `rpmsign`, `dpkg-scanpackages`, or `apt-ftparchive` required at runtime.
 - **Native GPU Desktop App + Dual-Mode CLI**: 1Password-style native vibrancy sidebar on macOS/Windows (clean fallback on Linux), bilingual `zh-CN` / `en-US` hot-switch, `⌘K`/`Ctrl+K` Command Palette, drag-and-drop file/folder/package workflows, concealed 30-second auto-clearing clipboard, and system tray + OS sleep/screen-lock auto-locking.
-- **Strict Cryptographic Architecture**:
-  - Multi-Vault immutable generation storage (`CURRENT` atomic pointer + Argon2id + XChaCha20-Poly1305 with canonical AAD binding Vault policy & slots).
-  - *Anti-rollback threat-model boundary*: monotonic `commit_seq` and generation checks detect accidental corruption or torn writes on the local filesystem, while an attacker with full offline write access to the vault directory (and ability to replace `CURRENT` with an older intact snapshot) is outside the local-filesystem anti-rollback boundary.
-  - Mandatory TOTP 2FA + 80-bit Argon2id one-time recovery codes + Offline Root Recovery Key.
-  - **High-Security Per-Operation Mode**: `rootKey` is **never cached in RAM**; every sensitive signing/decryption/policy change prompts a genuine hardware authenticator (`TrustTierHardware`).
+- **Post-Quantum OpenPGP v6 (RFC 9580 / RFC 9980)**:
+  - `pqc-hybrid` — OpenPGP v6 (`ML-DSA-65 + Ed25519` signing, `ML-KEM-768 + X25519` encryption, NIST Level 3, SHA-256), `SEIPDv2 AES-256-OCB`, Argon2id + AEAD private key protection, and RFC 9580 §6.1 CRC-free v6 ASCII armor.
+  - `pqc-high` — OpenPGP v6 (`ML-DSA-87 + Ed448` signing, `ML-KEM-1024 + X448` encryption, NIST Level 5, SHA-512), `SEIPDv2 AES-256-OCB`, Argon2id + AEAD private key protection, and CRC-free v6 armor.
+  - Classical OpenPGP v4 presets (`ed25519`, `rsa3072`, `rsa4096`) are retained for universal `rpm 4.x`, `apt`, and `gpgv` interoperability.
+  - **Anti-downgrade encryption guard**: mixing post-quantum (`ML-KEM`) and classical or non-`SEIPDv2` recipients in a single ciphertext is rejected fail-closed.
+  - **RPM/APT v6 ecosystem safety guard**: v6/PQC keys are rejected by default for RPM, `repomd.xml`, and APT repository signing so existing `rpm`/`apt`/`gpgv` verifiers are never accidentally broken; pass `--allow-v6-experimental` explicitly on CLI signing commands (`rpm sign`, `rpm sign-repomd`, `apt build-repo`, and their `ci` counterparts) to opt in. For RPM v6 packages with a strong `PAYLOADDIGEST`, signing writes `RPMSIGTAG_OPENPGP` (tag 278).
+- **Strict Cryptographic Architecture & AI-Era Local Security**:
+  - Multi-Vault immutable generation storage (`CURRENT` atomic pointer + Argon2id + XChaCha20-Poly1305 with canonical `policy-v4` AAD binding Vault policy, slots, `HighWaterRequired`, `PrevHighWaterSHA256`, and `IndexDigest`).
+  - Persistent TOTP anti-replay tracking in `totp_replay.json` (`0600`, storing only SHA-256 digests under `vault.lock`), mandatory TOTP 2FA, 80-bit Argon2id one-time recovery codes, and Offline Root Recovery Key.
+  - Strict restricted-secret-file validation: rejects symlinks, reparse points, and directories, enforcing `0600` on Unix and owner + allowlisted SID/ACE DACL checks on live Windows handles (`GetSecurityInfo`).
+  - *Anti-rollback threat-model boundary*: `policy-v4` AEAD-authenticated high-water state, `commit_seq`, `IndexDigest`, and `highwater.json` checks detect corruption, torn writes, deleted high-water files, and partial file rollbacks on the local filesystem. An attacker with full offline write access able to restore an older intact whole-directory snapshot (replacing `CURRENT`, generations, and `highwater.json` together) remains outside the local-filesystem anti-rollback boundary.
+  - **High-Security Per-Operation Mode**: `rootKey` is **never cached in RAM**; every sensitive signing, decryption, or policy change prompts a genuine hardware authenticator (`TrustTierHardware`), snapshots regular input files once into a `0600` file inside the vault-private `0700` `.tmp-intent` directory (rejecting symlinks/reparse points/non-regular files) to bind the full 64-char SHA-256 digest and eliminate hash-vs-sign TOCTOU, generates sanitized intent summaries, and records honest display capability in the audit log (`os_biometric_dialog` on macOS Touch ID where `DisplaysPromptReason=true`, `app_ui_only` for the desktop UI, `cli_stderr` for the CLI, or `none` when no observer channel is attached).
+  - **Non-Interactive Fail-Fast Mode**: Global `--non-interactive` flag and `MYGO_GPG_NON_INTERACTIVE=1` env var (`--non-interactive=false` overrides the env var) fail immediately on interactive prompts, confirmations, hardware unlock, and FIDO2 PIN requests so CI pipelines and AI agents never hang.
   - Native hardware unlock drivers (`CGO_ENABLED=0`):
-    - **macOS Touch ID** — Apple Secure Enclave P-256 ECIES + `LocalAuthentication` (`purego`, zero reuse duration, `TrustTierHardware`).
+    - **macOS Touch ID** — Apple Secure Enclave P-256 ECIES + `LocalAuthentication` (`purego`, zero reuse duration, `TrustTierHardware`, displays prompt reason).
     - **Windows Hello (WebAuthn PRF)** & **Windows FIDO2** — `webauthn.dll` `hmac-secret` (`TrustTierHardware`), plus DPAPI convenience fallback (`TrustTierOSConvenience`).
     - **Linux FIDO2 / Passkey** — Pure Go CTAP2 `hmac-secret` over `/dev/hidraw*` (`TrustTierHardware`), plus Secret Service D-Bus (`TrustTierOSConvenience`).
-  - **Pure Go RPM v4 & RPM v6 Signing** (RPM v4 RSA `SIG_RSA+SIG_PGP`, Ed25519 `SIG_DSA+SIG_GPG`; RPM v6 `RPMSIGTAG_OPENPGP`, SHA3-256/SHA-512/SHA-256; plus `repomd.xml.asc`) and **Pure Go DEB/APT Repository Signing** (Standard `dists/` & Flat layouts, `InRelease` + `Release.gpg` + `repo.asc`/`repo.gpg`), cross-verified against real Debian `rpm`, `rpmsign`, `dpkg-deb`, `gpgv`, and `apt-get`.
+  - **Pure Go RPM v4 & RPM v6 Signing** (RPM v4 RSA `SIG_RSA+SIG_PGP`, Ed25519 `SIG_DSA+SIG_GPG`; RPM v6 `RPMSIGTAG_OPENPGP` tag 278, SHA3-256/SHA-512/SHA-256; plus `repomd.xml.asc`) and **Pure Go DEB/APT Repository Signing** (Standard `dists/` & Flat layouts, `InRelease` + `Release.gpg` + `repo.asc`/`repo.gpg`), cross-verified against real Debian `rpm`, `rpmsign`, `dpkg-deb`, `gpgv`, and `apt-get`.
   - **Single-File `.mygogpg` Backup/Restore** (3 modes) & **Safe Whitelist Migration from legacy `gpgtools` `.gpgvault`** (dropping untrusted `*.conf` files).
 
 ---
@@ -34,6 +42,22 @@ CGO_ENABLED=0 go build -o mygo-gpg-cli ./cmd/mygo-gpg-cli
 
 ```bash
 go test -race -count=1 ./...
+```
+
+---
+
+## Verify Release Artifacts (SHA-256 + SLSA Provenance)
+
+Every GitHub Release publishes `SHA256SUMS.txt` and SLSA Build Provenance attestations generated via `actions/attest-build-provenance`. All GitHub Actions workflows in this repository (`ci.yml`, `release.yml`, `deep-qa.yml`) run on native Node 24 actions pinned to immutable 40-character commit SHAs.
+
+```bash
+# 1. Verify SHA-256 checksums for downloaded release assets
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# 2. Verify SLSA Build Provenance attestation (requires GitHub CLI)
+gh attestation verify mygo-gpg-<tag>-linux-amd64.tar.gz -R web-casa/mygo-gpg
+gh attestation verify mygo-gpg-<tag>-darwin-universal.dmg -R web-casa/mygo-gpg
+gh attestation verify mygo-gpg-<tag>-windows-amd64.zip -R web-casa/mygo-gpg
 ```
 
 ---
@@ -78,11 +102,13 @@ If these secrets are not yet configured, `release.yml` automatically falls back 
 ## CLI Overview
 
 ```bash
-# Initialize vault & manage keys
+# Initialize vault & manage keys (v4 and v6/PQC)
 mygo-gpg-cli vault init --username admin
 mygo-gpg-cli key generate --name "Release" --email "release@example.com" --preset ed25519
+mygo-gpg-cli key generate --name "PQC Archive" --email "pqc@example.com" --preset pqc-hybrid
 mygo-gpg-cli key list
 mygo-gpg-cli key rotate-subkey <fpr> --role sign
+# Auto-infers --preset for both v4 and v6/PQC keys (or pass --preset explicitly)
 
 # File & directory crypto
 mygo-gpg-cli pgp encrypt -r <fpr> -o secret.txt.gpg secret.txt
@@ -91,6 +117,7 @@ mygo-gpg-cli pgp decrypt-dir --require-valid-sig -o ./out archive.tar.gz.gpg
 
 # Pure Go RPM & DEB/APT signing
 mygo-gpg-cli rpm sign pkg.rpm
+mygo-gpg-cli rpm sign --allow-v6-experimental pkg.rpm
 mygo-gpg-cli rpm verify pkg.rpm
 mygo-gpg-cli apt build-repo --layout standard --suite stable --component main --deb ./debs ./apt-repo
 mygo-gpg-cli apt verify-repo --suite stable ./apt-repo
@@ -99,8 +126,10 @@ mygo-gpg-cli apt verify-repo --suite stable ./apt-repo
 mygo-gpg-cli backup export vault.mygogpg
 mygo-gpg-cli backup restore --force vault.mygogpg
 
-# Stateless CI mode (no vault / TOTP prompts; reads key & passphrase from 0600 files or env)
+# Stateless CI mode (no vault / TOTP prompts; reads key & passphrase from restricted files or env)
 mygo-gpg-cli ci sign --key-file key.asc --passphrase-file pass.txt -o file.asc file.bin
+# Non-interactive JSON decrypt; supplying --pubkey fails closed unless --allow-unverified-sig is set
+mygo-gpg-cli --non-interactive --json ci decrypt --key-file key.asc --pubkey signer.asc -o out.bin payload.gpg
 ```
 
-Commands that unlock a private key with an optional independent passphrase accept `--key-passphrase-file <0600-path>` or `--key-passphrase` (interactive prompt; raw secret CLI flags are forbidden). When neither flag is supplied on a TTY and a locked key is encountered, the CLI prompts once interactively.
+Commands that unlock a private key with an optional independent passphrase accept `--key-passphrase-file <0600-path>` or `--key-passphrase` (interactive prompt; raw secret CLI flags are forbidden). When neither flag is supplied on a TTY (and `--non-interactive` / `MYGO_GPG_NON_INTERACTIVE=1` is not active) and a locked key is encountered, the CLI prompts once interactively.

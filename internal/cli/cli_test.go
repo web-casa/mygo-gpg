@@ -120,13 +120,16 @@ func TestREADMECommandTreeAndFlags(t *testing.T) {
 	cases := [][]string{
 		{"vault", "init", "--username", "admin"},
 		{"key", "generate", "--name", "Release", "--email", "release@example.com", "--preset", "ed25519"},
+		{"key", "generate", "--preset", "pqc-hybrid"},
 		{"key", "list"},
+		{"key", "rotate-subkey", "deadbeef", "--role", "sign"},
 		{"key", "rotate-subkey", "deadbeef", "--role", "sign", "--preset", "ed25519", "--expire-days", "365", "--key-passphrase"},
 		{"pgp", "encrypt", "-r", "deadbeef", "--sign-as", "deadbeef", "--key-passphrase-file", "p", "-o", "secret.txt.gpg", "secret.txt"},
 		{"pgp", "decrypt", "--require-valid-sig", "--key-passphrase-file", "p", "-o", "secret.txt", "secret.txt.gpg"},
 		{"pgp", "encrypt-dir", "-r", "deadbeef", "--sign-as", "deadbeef", "--key-passphrase", "-o", "archive.tar.gz.gpg", "./src"},
 		{"pgp", "decrypt-dir", "--require-valid-sig", "--key-passphrase", "-o", "./out", "archive.tar.gz.gpg"},
 		{"rpm", "sign", "--key-passphrase-file", "p", "pkg.rpm"},
+		{"rpm", "sign", "--allow-v6-experimental", "pkg.rpm"},
 		{"rpm", "verify", "pkg.rpm"},
 		{"rpm", "sign-repomd", "--key-passphrase", "repomd.xml"},
 		{"apt", "build-repo", "--layout", "standard", "--suite", "stable", "--component", "main", "--deb", "./debs", "--key-passphrase-file", "p", "./apt-repo"},
@@ -134,6 +137,7 @@ func TestREADMECommandTreeAndFlags(t *testing.T) {
 		{"backup", "export", "vault.mygogpg"},
 		{"backup", "restore", "--force", "vault.mygogpg"},
 		{"ci", "sign", "--key-file", "key.asc", "--passphrase-file", "pass.txt", "-o", "file.asc", "file.bin"},
+		{"--non-interactive", "--json", "ci", "decrypt", "--key-file", "key.asc", "--pubkey", "signer.asc", "-o", "out.bin", "payload.gpg"},
 	}
 
 	for _, args := range cases {

@@ -404,24 +404,25 @@ func (s *Service) EncryptFile(ctx context.Context, inputPath, outputPath string,
 	if strings.TrimSpace(req.SignerKey) != "" {
 		keyHint = s.effectiveKeyHint(req.SignerKey)
 	}
-	if s.isHighSecurityActive() {
-		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+	baseName := filepath.Base(inputPath)
+	intent := formatOpIntent("Encrypt file", baseName, "", keyHint)
+	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
-			s.auditSnapshotError("pgp.encrypt_file", formatOpIntent("Encrypt file", filepath.Base(inputPath), "", keyHint), err)
-			return 0, err
+			s.auditSnapshotErrorWithStore(store, "pgp.encrypt_file", intent, err)
+			return "", nil, err
 		}
-		defer cleanup()
 		srcPath = snapPath
 		inputSHA = fullSHA
+		return formatOpIntent("Encrypt file", baseName, fullSHA, keyHint), cleanup, nil
 	}
-	intent := formatOpIntent("Encrypt file", filepath.Base(inputPath), inputSHA, keyHint)
 	var n int64
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, err := buildEncryptOpts(payload, req)
 		if err != nil {
 			return err
 		}
-		opts.FileName = filepath.Base(inputPath)
+		opts.FileName = baseName
 		opts.OnProgress = onProgress
 		written, err := pgp.EncryptFile(ctx, srcPath, outputPath, opts)
 		if err != nil {
@@ -442,19 +443,20 @@ func (s *Service) DecryptFile(ctx context.Context, inputPath, outputPath, keyPas
 func (s *Service) DecryptFileWithOptions(ctx context.Context, inputPath, outputPath, keyPassphrase, symmetricPassphrase string, requireValidSig bool, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
 	srcPath := inputPath
 	inputSHA := ""
-	if s.isHighSecurityActive() {
-		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+	baseName := filepath.Base(inputPath)
+	intent := formatOpIntent("Decrypt file", baseName, "", "")
+	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
-			s.auditSnapshotError("pgp.decrypt_file", formatOpIntent("Decrypt file", filepath.Base(inputPath), "", ""), err)
-			return nil, err
+			s.auditSnapshotErrorWithStore(store, "pgp.decrypt_file", intent, err)
+			return "", nil, err
 		}
-		defer cleanup()
 		srcPath = snapPath
 		inputSHA = fullSHA
+		return formatOpIntent("Decrypt file", baseName, fullSHA, ""), cleanup, nil
 	}
-	intent := formatOpIntent("Decrypt file", filepath.Base(inputPath), inputSHA, "")
 	var res *pgp.DecryptResult
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
@@ -499,19 +501,20 @@ func (s *Service) EncryptDirectory(ctx context.Context, srcDir, outputPath strin
 func (s *Service) DecryptDirectory(ctx context.Context, inputPath, targetDir, keyPassphrase, symmetricPassphrase string, requireValidSig bool, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
 	srcPath := inputPath
 	inputSHA := ""
-	if s.isHighSecurityActive() {
-		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+	baseName := filepath.Base(inputPath)
+	intent := formatOpIntent("Decrypt directory", baseName, "", "")
+	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
-			s.auditSnapshotError("pgp.decrypt_dir", formatOpIntent("Decrypt directory", filepath.Base(inputPath), "", ""), err)
-			return nil, err
+			s.auditSnapshotErrorWithStore(store, "pgp.decrypt_dir", intent, err)
+			return "", nil, err
 		}
-		defer cleanup()
 		srcPath = snapPath
 		inputSHA = fullSHA
+		return formatOpIntent("Decrypt directory", baseName, fullSHA, ""), cleanup, nil
 	}
-	intent := formatOpIntent("Decrypt directory", filepath.Base(inputPath), inputSHA, "")
 	var res *pgp.DecryptResult
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
@@ -583,18 +586,19 @@ func (s *Service) SignFileDetached(ctx context.Context, inputPath, sigOutputPath
 	srcPath := inputPath
 	inputSHA := ""
 	keyHint := s.effectiveKeyHint(keyQuery)
-	if s.isHighSecurityActive() {
-		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+	baseName := filepath.Base(inputPath)
+	intent := formatOpIntent("Sign file", baseName, "", keyHint)
+	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
-			s.auditSnapshotError("pgp.sign_detached", formatOpIntent("Sign file", filepath.Base(inputPath), "", keyHint), err)
-			return "", err
+			s.auditSnapshotErrorWithStore(store, "pgp.sign_detached", intent, err)
+			return "", nil, err
 		}
-		defer cleanup()
 		srcPath = snapPath
 		inputSHA = fullSHA
+		return formatOpIntent("Sign file", baseName, fullSHA, keyHint), cleanup, nil
 	}
-	intent := formatOpIntent("Sign file", filepath.Base(inputPath), inputSHA, keyHint)
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
@@ -658,25 +662,37 @@ func (s *Service) SignRPMWithOptions(ctx context.Context, inputPath, outputPath,
 	}
 	srcPath := inputPath
 	inputSHA := ""
+	var snapMode os.FileMode
 	keyHint := s.effectiveKeyHint(keyQuery)
-	if s.isHighSecurityActive() {
-		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+	baseName := filepath.Base(inputPath)
+	intent := formatOpIntent("Sign RPM", baseName, "", keyHint)
+	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+		snapPath, origMode, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
-			s.auditSnapshotError("rpm.sign", formatOpIntent("Sign RPM", filepath.Base(inputPath), "", keyHint), err)
-			return nil, err
+			s.auditSnapshotErrorWithStore(store, "rpm.sign", intent, err)
+			return "", nil, err
 		}
-		defer cleanup()
 		srcPath = snapPath
+		snapMode = origMode
 		inputSHA = fullSHA
+		return formatOpIntent("Sign RPM", baseName, fullSHA, keyHint), cleanup, nil
 	}
-	intent := formatOpIntent("Sign RPM", filepath.Base(inputPath), inputSHA, keyHint)
 	var res *rpm.SignResult
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
-		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+		ent, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
 		}
-		r, err := rpm.SignFileWithOptions(ctx, srcPath, outPath, priv, opts)
+		if !opts.AllowV6Experimental && ((ent != nil && pgp.IsV6OrPostQuantumKey(ent.PrimaryKey)) || pgp.IsV6OrPostQuantumKey(&priv.PublicKey)) {
+			err := pgp.ErrV6PackageSigningUnsupported
+			s.auditLog(store, snap.State.Username, "rpm.sign", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, inputSHA))
+			return err
+		}
+		signOpts := opts
+		if snapMode != 0 && signOpts.OutputMode == 0 {
+			signOpts.OutputMode = snapMode
+		}
+		r, err := rpm.SignFileWithOptions(ctx, srcPath, outPath, priv, signOpts)
 		if err != nil {
 			details := map[string]string{"error": err.Error()}
 			if opts.AllowV6Experimental {
@@ -729,21 +745,27 @@ func (s *Service) SignRepomdWithOptions(ctx context.Context, repomdPath, outPath
 	srcPath := repomdPath
 	inputSHA := ""
 	keyHint := s.effectiveKeyHint(keyQuery)
-	if s.isHighSecurityActive() {
-		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, repomdPath, maxIntentSnapshotBytes)
+	baseName := filepath.Base(repomdPath)
+	intent := formatOpIntent("Sign repomd", baseName, "", keyHint)
+	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, repomdPath, maxIntentSnapshotBytes)
 		if err != nil {
-			s.auditSnapshotError("rpm.sign_repomd", formatOpIntent("Sign repomd", filepath.Base(repomdPath), "", keyHint), err)
-			return "", err
+			s.auditSnapshotErrorWithStore(store, "rpm.sign_repomd", intent, err)
+			return "", nil, err
 		}
-		defer cleanup()
 		srcPath = snapPath
 		inputSHA = fullSHA
+		return formatOpIntent("Sign repomd", baseName, fullSHA, keyHint), cleanup, nil
 	}
-	intent := formatOpIntent("Sign repomd", filepath.Base(repomdPath), inputSHA, keyHint)
 	var sigPath string
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
-		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+		ent, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
+			return err
+		}
+		if !opts.AllowV6Experimental && ((ent != nil && pgp.IsV6OrPostQuantumKey(ent.PrimaryKey)) || pgp.IsV6OrPostQuantumKey(&priv.PublicKey)) {
+			err := pgp.ErrV6PackageSigningUnsupported
+			s.auditLog(store, snap.State.Username, "rpm.sign_repomd", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, inputSHA))
 			return err
 		}
 		p, err := rpm.SignRepomdWithOptions(srcPath, sigOutPath, priv, opts)
@@ -801,8 +823,13 @@ func (s *Service) BuildAndSignAPTRepo(ctx context.Context, opts apt.BuildRepoOpt
 	intent := formatOpIntent("Build & sign APT repo", target, "", s.effectiveKeyHint(keyQuery))
 	var res *apt.BuildRepoResult
 	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
-		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
+		ent, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
+			return err
+		}
+		if !opts.AllowV6Experimental && ((ent != nil && pgp.IsV6OrPostQuantumKey(ent.PrimaryKey)) || pgp.IsV6OrPostQuantumKey(&priv.PublicKey)) {
+			err := pgp.ErrV6PackageSigningUnsupported
+			s.auditLog(store, snap.State.Username, "apt.build_repo", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, ""))
 			return err
 		}
 		if opts.PubKeyArmorName != "" || opts.PubKeyBinName != "" {
@@ -895,6 +922,9 @@ func buildEncryptOpts(payload *vault.VaultPayload, req EncryptRequest) (pgp.Encr
 		}
 		opts.Recipients = recipients
 	}
+	if len(opts.Recipients) == 0 && opts.SymmetricPassphrase != "" && strings.TrimSpace(req.SignerKey) != "" {
+		return opts, errors.New("symmetric encryption cannot be combined with signing")
+	}
 	if strings.TrimSpace(req.SignerKey) != "" {
 		ent, priv, _, err := pgp.SelectSigningKey(payload.Keys, req.SignerKey, "", req.SignerPassphrase, time.Now().UTC())
 		if err != nil {
@@ -902,6 +932,9 @@ func buildEncryptOpts(payload *vault.VaultPayload, req EncryptRequest) (pgp.Encr
 		}
 		opts.Signer = ent
 		opts.SignerSubkey = priv
+	}
+	if len(opts.Recipients) == 0 && (opts.Signer != nil || opts.SignerSubkey != nil) {
+		return opts, errors.New("symmetric encryption cannot be combined with signing")
 	}
 	if len(opts.Recipients) == 0 && opts.SymmetricPassphrase == "" {
 		return opts, errors.New("specify at least one recipient key or a symmetric passphrase")

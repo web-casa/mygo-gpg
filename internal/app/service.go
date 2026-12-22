@@ -39,8 +39,10 @@ type Status struct {
 
 type SessionMeta struct {
 	Intent        string
-	IntentDisplay string // "os_biometric_dialog", "app_ui_only", or "session_cached"
+	IntentDisplay string // "os_biometric_dialog", "app_ui_only", "cli_stderr", "none", or "session_cached"
 }
+
+type highSecPreparer func(store *vault.Store) (promptReason string, cleanup func(), err error)
 
 type Service struct {
 	profiles   *vault.ProfileStore
@@ -58,6 +60,10 @@ type Service struct {
 	index          *vault.VaultIndex
 	lastActivity   time.Time
 	intentObserver func(intent string)
+	intentChannel  string
+
+	intentSnapMu    sync.Mutex
+	activeSnapshots map[string]struct{}
 }
 
 func NewService(dataDir string, hwRegistry *hwunlock.Registry) (*Service, error) {
@@ -69,13 +75,15 @@ func NewService(dataDir string, hwRegistry *hwunlock.Registry) (*Service, error)
 		hwRegistry = hwunlock.NewRegistry()
 	}
 	svc := &Service{
-		profiles:   ps,
-		hwRegistry: hwRegistry,
+		profiles:        ps,
+		hwRegistry:      hwRegistry,
+		activeSnapshots: make(map[string]struct{}),
 	}
 	// Select default profile if one already exists (without creating files eagerly).
 	if prof, err := ps.Resolve(""); err == nil && prof != nil {
 		_ = svc.SelectProfile(prof.ID)
 	}
+	svc.sweepStaleIntentSnapshots()
 	return svc, nil
 }
 
@@ -97,9 +105,31 @@ func (s *Service) SetFIDO2PINProvider(fn hwunlock.FIDO2PINProvider) {
 // SetIntentObserver registers a callback notified with the current operation intent string
 // while a high-security operation awaits hardware confirmation (cleared to "" when finished).
 func (s *Service) SetIntentObserver(fn func(intent string)) {
+	s.SetIntentObserverWithChannel("app_ui_only", fn)
+}
+
+// SetIntentObserverWithChannel registers a callback and records the honest display channel
+// (e.g. "app_ui_only" for desktop UI, "cli_stderr" for CLI) in audit logs when the hardware
+// prompt itself cannot show the operation reason.
+func (s *Service) SetIntentObserverWithChannel(channel string, fn func(intent string)) {
 	s.mu.Lock()
 	s.intentObserver = fn
+	if fn == nil {
+		s.intentChannel = ""
+	} else {
+		s.intentChannel = strings.TrimSpace(channel)
+	}
 	s.mu.Unlock()
+}
+
+func (s *Service) intentDisplayForKind(kind hwunlock.SlotKind, hasSlot bool) string {
+	s.mu.Lock()
+	ch := s.intentChannel
+	s.mu.Unlock()
+	if !hasSlot {
+		return intentDisplayForSlot(nil, s.hwRegistry, ch)
+	}
+	return intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: kind}, s.hwRegistry, ch)
 }
 
 func (s *Service) notifyIntent(intent string) {
@@ -109,24 +139,6 @@ func (s *Service) notifyIntent(intent string) {
 	if fn != nil {
 		fn(intent)
 	}
-}
-
-// isHighSecurityActive reports whether high-security per-operation confirmation is active in RAM
-// or enabled on disk in the active vault snapshot (catching cross-process policy upgrades).
-func (s *Service) isHighSecurityActive() bool {
-	s.mu.Lock()
-	highSec := s.highSecMode
-	store := s.activeStore
-	s.mu.Unlock()
-	if highSec {
-		return true
-	}
-	if store != nil {
-		if snap, err := store.ReadSnapshot(); err == nil {
-			return snap.State.Settings.HighSecurityPerOp
-		}
-	}
-	return false
 }
 
 func (s *Service) effectiveKeyHint(keyQuery string) string {
@@ -148,16 +160,20 @@ func (s *Service) effectiveKeyHint(keyQuery string) string {
 	return cached
 }
 
-func (s *Service) auditSnapshotError(action, intent string, err error) {
+func (s *Service) auditSnapshotErrorWithStore(store *vault.Store, action, intent string, err error) {
 	s.mu.Lock()
-	store := s.activeStore
 	account := ""
-	if s.index != nil {
+	if s.activeStore == store && s.index != nil {
 		account = s.index.Username
 	}
 	s.mu.Unlock()
 	if store == nil {
 		return
+	}
+	if account == "" {
+		if snap, sErr := store.ReadSnapshot(); sErr == nil {
+			account = snap.State.Username
+		}
 	}
 	details := map[string]string{"error": err.Error()}
 	if intent != "" {
@@ -287,9 +303,9 @@ func (s *Service) DeleteProfile(ctx context.Context, idOrName string, authOpts D
 				return nil, hwErr
 			}
 			if hwRes.UsedHardwareSlot != nil {
-				delIntentDisplay = intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: hwRes.UsedHardwareSlot.Kind}, s.hwRegistry)
+				delIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
 			} else {
-				delIntentDisplay = "app_ui_only"
+				delIntentDisplay = s.intentDisplayForKind("", false)
 			}
 			crypto.ZeroBytes(hwRes.RootKey)
 			hwRes.RootKey = nil
@@ -303,9 +319,9 @@ func (s *Service) DeleteProfile(ctx context.Context, idOrName string, authOpts D
 				return nil, hwErr
 			}
 			if hwRes.UsedHardwareSlot != nil {
-				delIntentDisplay = intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: hwRes.UsedHardwareSlot.Kind}, s.hwRegistry)
+				delIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
 			} else {
-				delIntentDisplay = "app_ui_only"
+				delIntentDisplay = s.intentDisplayForKind("", false)
 			}
 			crypto.ZeroBytes(hwRes.RootKey)
 			hwRes.RootKey = nil
@@ -379,7 +395,6 @@ func (s *Service) SelectProfile(idOrName string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.lockLocked()
 	cp := *prof
 	s.activeProfile = &cp
@@ -388,6 +403,8 @@ func (s *Service) SelectProfile(idOrName string) error {
 		idxCopy := snap.Index
 		s.index = &idxCopy
 	}
+	s.mu.Unlock()
+	s.sweepStaleIntentSnapshots()
 	return nil
 }
 
@@ -417,8 +434,9 @@ func (s *Service) ensureActiveStoreLocked() (*vault.VaultProfile, *vault.Store, 
 
 func (s *Service) Lock() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.lockLocked()
+	s.mu.Unlock()
+	s.sweepStaleIntentSnapshots()
 }
 
 func (s *Service) lockLocked() {
@@ -669,6 +687,10 @@ func (s *Service) withSensitiveSession(ctx context.Context, promptReason string,
 }
 
 func (s *Service) withSensitiveSessionEx(ctx context.Context, promptReason string, fn func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error) error {
+	return s.withSensitiveSessionPrepared(ctx, promptReason, nil, fn)
+}
+
+func (s *Service) withSensitiveSessionPrepared(ctx context.Context, promptReason string, prepareHighSec highSecPreparer, fn func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error) error {
 	s.mu.Lock()
 	if !s.unlocked || s.activeStore == nil {
 		s.mu.Unlock()
@@ -718,7 +740,7 @@ func (s *Service) withSensitiveSessionEx(ctx context.Context, promptReason strin
 		stillValid := s.unlocked && s.sessionGen == gen && s.activeStore == store && !expired
 		// Cross-process high-security upgrade check BEFORE executing fn:
 		// If another process enabled HighSecurityPerOp on disk, wipe RAM rootKey immediately
-		// and fall through to mandatory per-operation hardware unlock!
+		// and fall through to mandatory snapshot preparation + per-operation hardware unlock!
 		if stillValid && snap.State.Settings.HighSecurityPerOp {
 			crypto.ZeroBytes(s.rootKey)
 			s.rootKey = nil
@@ -740,6 +762,21 @@ func (s *Service) withSensitiveSessionEx(ctx context.Context, promptReason strin
 		}
 	}
 	if highSec {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if prepareHighSec != nil {
+			preparedReason, cleanup, err := prepareHighSec(store)
+			if err != nil {
+				return err
+			}
+			if cleanup != nil {
+				defer cleanup()
+			}
+			if strings.TrimSpace(preparedReason) != "" {
+				promptReason = preparedReason
+			}
+		}
 		if promptReason == "" {
 			promptReason = "Authorize sensitive mygo-gpg operation"
 		}
@@ -756,9 +793,9 @@ func (s *Service) withSensitiveSessionEx(ctx context.Context, promptReason strin
 			unlockRes.Payload = nil
 		}()
 		if unlockRes.UsedHardwareSlot != nil {
-			meta.IntentDisplay = intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: unlockRes.UsedHardwareSlot.Kind}, s.hwRegistry)
+			meta.IntentDisplay = s.intentDisplayForKind(unlockRes.UsedHardwareSlot.Kind, true)
 		} else {
-			meta.IntentDisplay = "app_ui_only"
+			meta.IntentDisplay = s.intentDisplayForKind("", false)
 		}
 		rkCopy = unlockRes.RootKey
 		snap = unlockRes.Snapshot
@@ -838,9 +875,9 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 			return "", nil, hwErr
 		}
 		if hwRes.UsedHardwareSlot != nil {
-			pwIntentDisplay = intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: hwRes.UsedHardwareSlot.Kind}, s.hwRegistry)
+			pwIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
 		} else {
-			pwIntentDisplay = "app_ui_only"
+			pwIntentDisplay = s.intentDisplayForKind("", false)
 		}
 		crypto.ZeroBytes(hwRes.RootKey)
 		hwRes.RootKey = nil
@@ -1086,9 +1123,9 @@ func (s *Service) ExportBackup(ctx context.Context, password, totpCode, offlineR
 			return nil, hwErr
 		}
 		if hwRes.UsedHardwareSlot != nil {
-			exportIntentDisplay = intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: hwRes.UsedHardwareSlot.Kind}, s.hwRegistry)
+			exportIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
 		} else {
-			exportIntentDisplay = "app_ui_only"
+			exportIntentDisplay = s.intentDisplayForKind("", false)
 		}
 		crypto.ZeroBytes(hwRes.RootKey)
 		hwRes.RootKey = nil
@@ -1139,9 +1176,9 @@ func (s *Service) RestoreBackup(ctx context.Context, opts backup.RestoreOptions)
 				return nil, hwErr
 			}
 			if hwRes.UsedHardwareSlot != nil {
-				restoreIntentDisplay = intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: hwRes.UsedHardwareSlot.Kind}, s.hwRegistry)
+				restoreIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
 			} else {
-				restoreIntentDisplay = "app_ui_only"
+				restoreIntentDisplay = s.intentDisplayForKind("", false)
 			}
 			crypto.ZeroBytes(hwRes.RootKey)
 			hwRes.RootKey = nil
@@ -1191,9 +1228,9 @@ func (s *Service) MigrateGPGToolsBackup(ctx context.Context, opts backup.Migrate
 			return nil, hwErr
 		}
 		if hwRes.UsedHardwareSlot != nil {
-			migrateIntentDisplay = intentDisplayForSlot(&hwunlock.HardwareSlot{Kind: hwRes.UsedHardwareSlot.Kind}, s.hwRegistry)
+			migrateIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
 		} else {
-			migrateIntentDisplay = "app_ui_only"
+			migrateIntentDisplay = s.intentDisplayForKind("", false)
 		}
 		crypto.ZeroBytes(hwRes.RootKey)
 		hwRes.RootKey = nil

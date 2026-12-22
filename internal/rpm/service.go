@@ -183,6 +183,9 @@ type SignOptions struct {
 	// AllowV6Experimental permits experimental OpenPGP v6 / post-quantum signing into
 	// RPMSIGTAG_OPENPGP (tag 278) when the RPM carries a strong PAYLOADDIGEST.
 	AllowV6Experimental bool
+	// OutputMode overrides the output RPM file permissions when non-zero (e.g. when
+	// signing from a 0600 temporary snapshot). When zero, the source file mode is preserved.
+	OutputMode os.FileMode
 }
 
 // SignFile signs an RPM v4 or v6 package in pure Go, preserving the original Lead, Main Header bytes,
@@ -376,9 +379,11 @@ func SignFileWithOptions(ctx context.Context, inputPath, outputPath string, sign
 		}
 	}()
 
-	// Preserve source file mode (default 0644).
+	// Preserve source file mode or explicit OutputMode override (default 0644).
 	mode := os.FileMode(0o644)
-	if st, stErr := in.Stat(); stErr == nil {
+	if opts.OutputMode != 0 {
+		mode = opts.OutputMode.Perm()
+	} else if st, stErr := in.Stat(); stErr == nil {
 		mode = st.Mode().Perm()
 	}
 	if err := tmp.Chmod(mode); err != nil {
@@ -1159,6 +1164,9 @@ func validateSignerSemantics(entity *openpgp.Entity, pubKey *packet.PublicKey, s
 	if selfSig == nil {
 		return "FAILED", "signing primary key lacks valid self-signature"
 	}
+	if !pgp.IsStrongSignatureHash(selfSig.Hash) {
+		return "FAILED", fmt.Sprintf("signing primary key self-signature uses weak or disallowed hash: %s", selfSig.Hash)
+	}
 	if selfSig.SigExpired(now) {
 		return "EXPIRED", "primary key self-signature has expired"
 	}
@@ -1176,11 +1184,20 @@ func validateSignerSemantics(entity *openpgp.Entity, pubKey *packet.PublicKey, s
 		if subkey.Sig == nil {
 			return "FAILED", "signing subkey lacks binding signature"
 		}
+		if !pgp.IsStrongSignatureHash(subkey.Sig.Hash) {
+			return "FAILED", fmt.Sprintf("signing subkey binding signature uses weak or disallowed hash: %s", subkey.Sig.Hash)
+		}
 		if subkey.Sig.SigExpired(now) {
 			return "EXPIRED", "signing subkey binding signature has expired"
 		}
 		if subkey.Sig.FlagsValid && !subkey.Sig.FlagSign {
 			return "FAILED", "subkey does not have signing capability"
+		}
+		if subkey.Sig.EmbeddedSignature == nil {
+			return "FAILED", "signing subkey lacks required primary-key binding back-signature (0x19)"
+		}
+		if subkey.Sig.EmbeddedSignature.SigExpired(now) {
+			return "EXPIRED", "signing subkey back-signature (0x19) has expired"
 		}
 		if subkey.Sig.KeyLifetimeSecs != nil && *subkey.Sig.KeyLifetimeSecs > 0 {
 			exp := subkey.PublicKey.CreationTime.Add(time.Duration(*subkey.Sig.KeyLifetimeSecs) * time.Second)

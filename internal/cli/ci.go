@@ -44,6 +44,9 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
+				if !allowV6Exp && ((mat.Entity != nil && pgp.IsV6OrPostQuantumKey(mat.Entity.PrimaryKey)) || (mat.PrivateKey != nil && pgp.IsV6OrPostQuantumKey(&mat.PrivateKey.PublicKey))) {
+					return rc.emitFail(nil, pgp.ErrV6PackageSigningUnsupported, nil)
+				}
 				signOpts := rpm.SignOptions{AllowV6Experimental: allowV6Exp}
 				results := make([]*rpm.SignResult, 0, len(args))
 				for _, f := range args {
@@ -115,6 +118,9 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
+				if !allowV6Exp && ((mat.Entity != nil && pgp.IsV6OrPostQuantumKey(mat.Entity.PrimaryKey)) || (mat.PrivateKey != nil && pgp.IsV6OrPostQuantumKey(&mat.PrivateKey.PublicKey))) {
+					return rc.emitFail(nil, pgp.ErrV6PackageSigningUnsupported, nil)
+				}
 				sigPath, err := rpm.SignRepomdWithOptions(args[0], outPath, mat.PrivateKey, rpm.SignOptions{AllowV6Experimental: allowV6Exp})
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
@@ -176,6 +182,9 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				mat, err := app.LoadCISigningKey(keyFile, passFile, subkeyID)
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
+				}
+				if !allowV6Exp && ((mat.Entity != nil && pgp.IsV6OrPostQuantumKey(mat.Entity.PrimaryKey)) || (mat.PrivateKey != nil && pgp.IsV6OrPostQuantumKey(&mat.PrivateKey.PublicKey))) {
+					return rc.emitFail(nil, pgp.ErrV6PackageSigningUnsupported, nil)
 				}
 				var validFor time.Duration
 				if validDays > 0 {

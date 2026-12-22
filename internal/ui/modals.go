@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/i18n"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
@@ -58,7 +58,7 @@ func (a *App) renderModals() {
 
 func (a *App) renderInitVaultModal() {
 	mui.Dialog(a.modalInitOpen, func(panel mui.Element) {
-		panel.Label(a.tr("modal.init.title")).Style(s.Width(540), s.MaxWidth(600), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr("modal.init.title")).Style(s.Width(540), s.MaxWidth(600), s.MaxHeight(520), s.Padding(22), s.Gap(12), s.Radius(14))
 
 		username := mui.NewSignal("admin")
 		pass1 := mui.NewSignal("")
@@ -75,40 +75,44 @@ func (a *App) renderInitVaultModal() {
 		mui.Dynamic(func() {
 			res := a.initResult.Get()
 			if res != nil {
-				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG)
-				mui.Row().Style(stBannerWarning).Children(func() {
-					mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
-					mui.Text(a.tr("modal.init.done_warn")).Style(s.FontSize(12), s.Grow(1))
-				})
+				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG, s.NoShrink(true))
+				mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+					mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+						mui.Row().Style(stBannerWarning).Children(func() {
+							mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+							mui.Text(a.tr("modal.init.done_warn")).Style(s.FontSize(12), s.Grow(1))
+						})
 
-				if bmp := a.initQRBitmap.Get(); bmp != nil {
-					mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
-						mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
-							mui.Image(bmp).Style(s.Width(176), s.Height(176))
+						if bmp := a.initQRBitmap.Get(); bmp != nil {
+							mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
+								mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
+									mui.Image(bmp).Style(s.Width(176), s.Height(176))
+								})
+							})
+						}
+
+						uiFormField(a.tr("modal.init.totp_secret"), func() {
+							mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+								mui.Text(res.TOTPSecret).Style(stMonoBlock, s.Grow(1)).Selectable()
+								mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.TOTPSecret) })
+							})
+						})
+						uiFormField(a.tr("modal.init.offline_key"), func() {
+							mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+								mui.Text(res.OfflineRecoveryKey).Style(stMonoBlock, s.Grow(1)).Selectable()
+								mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.OfflineRecoveryKey) })
+							})
+						})
+						uiFormField(a.tr("modal.init.recovery_codes"), func() {
+							joined := strings.Join(res.RecoveryCodes, "\n")
+							mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+								mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+								mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
+							})
 						})
 					})
-				}
-
-				uiFormField(a.tr("modal.init.totp_secret"), func() {
-					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-						mui.Text(res.TOTPSecret).Style(stMonoBlock, s.Grow(1)).Selectable()
-						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.TOTPSecret) })
-					})
 				})
-				uiFormField(a.tr("modal.init.offline_key"), func() {
-					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-						mui.Text(res.OfflineRecoveryKey).Style(stMonoBlock, s.Grow(1)).Selectable()
-						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.OfflineRecoveryKey) })
-					})
-				})
-				uiFormField(a.tr("modal.init.recovery_codes"), func() {
-					joined := strings.Join(res.RecoveryCodes, "\n")
-					mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
-						mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
-						mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
-					})
-				})
-				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 					mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
 						a.initResult.Set(nil)
 						a.initQRBitmap.Set(nil)
@@ -118,33 +122,37 @@ func (a *App) renderInitVaultModal() {
 				return
 			}
 
-			mui.Text(a.tr("modal.init.title")).Style(stTitleLG)
-			mui.Show(func() bool { return formErr.Get() != "" }, func() {
-				mui.Row().Style(stBannerDanger).Children(func() {
-					mui.Text(formErr).Style(s.FontSize(12))
+			mui.Text(a.tr("modal.init.title")).Style(stTitleLG, s.NoShrink(true))
+			mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+				mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+					mui.Show(func() bool { return formErr.Get() != "" }, func() {
+						mui.Row().Style(stBannerDanger).Children(func() {
+							mui.Text(formErr).Style(s.FontSize(12))
+						})
+					})
+					uiFormField(a.tr("modal.init.username"), func() {
+						mui.TextInput(username).Label(a.tr("modal.init.username")).Style(s.Width(s.Fill))
+					})
+					uiFormField(a.tr("modal.init.password"), func() {
+						mui.TextInput(pass1).Password(true).Label(a.tr("modal.init.password")).Style(s.Width(s.Fill))
+					})
+					uiFormField(a.tr("modal.init.password2"), func() {
+						mui.TextInput(pass2).Password(true).Label(a.tr("modal.init.password2")).Style(s.Width(s.Fill))
+					})
+					uiCheckboxRow(genKey, a.tr("modal.init.gen_key"))
+					mui.Show(genKey, func() {
+						mui.Row().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+							uiFormField(a.tr("modal.init.key_name"), func() {
+								mui.TextInput(keyName).Label(a.tr("modal.init.key_name")).Style(s.Width(s.Fill))
+							})
+							uiFormField(a.tr("modal.init.key_email"), func() {
+								mui.TextInput(keyEmail).Label(a.tr("modal.init.key_email")).Style(s.Width(s.Fill))
+							})
+						})
+					})
 				})
 			})
-			uiFormField(a.tr("modal.init.username"), func() {
-				mui.TextInput(username).Label(a.tr("modal.init.username")).Style(s.Width(s.Fill))
-			})
-			uiFormField(a.tr("modal.init.password"), func() {
-				mui.TextInput(pass1).Password(true).Label(a.tr("modal.init.password")).Style(s.Width(s.Fill))
-			})
-			uiFormField(a.tr("modal.init.password2"), func() {
-				mui.TextInput(pass2).Password(true).Label(a.tr("modal.init.password2")).Style(s.Width(s.Fill))
-			})
-			uiCheckboxRow(genKey, a.tr("modal.init.gen_key"))
-			mui.Show(genKey, func() {
-				mui.Row().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
-					uiFormField(a.tr("modal.init.key_name"), func() {
-						mui.TextInput(keyName).Label(a.tr("modal.init.key_name")).Style(s.Width(s.Fill))
-					})
-					uiFormField(a.tr("modal.init.key_email"), func() {
-						mui.TextInput(keyEmail).Label(a.tr("modal.init.key_email")).Style(s.Width(s.Fill))
-					})
-				})
-			})
-			mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 				mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalInitOpen.Set(false) })
 				mui.PrimaryButton(a.tr("modal.init.submit")).Disabled(a.busy).OnClick(func() {
 					if pass1.Peek() != pass2.Peek() {
@@ -332,7 +340,7 @@ func (a *App) renderImportKeyModal() {
 					var data []byte
 					if fp != "" {
 						var err error
-						data, err = os.ReadFile(fp)
+						data, err = platform.ReadRegularFileNoSymlink(fp, 4<<20)
 						if err != nil {
 							return err
 						}
@@ -864,52 +872,56 @@ func (a *App) renderRotateTOTPModal() {
 
 func (a *App) renderRecoveryOutputModal() {
 	mui.Dialog(a.modalRecoveryOutOpen, func(panel mui.Element) {
-		panel.Label(a.tr("modal.init.recovery_codes")).Style(s.Width(500), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr("modal.init.recovery_codes")).Style(s.Width(500), s.MaxHeight(520), s.Padding(22), s.Gap(12), s.Radius(14))
 
-		mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG)
-		mui.Row().Style(stBannerWarning).Children(func() {
-			mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
-			mui.Text(a.tr("modal.init.done_warn")).Style(s.FontSize(12), s.Grow(1))
-		})
-		mui.Dynamic(func() {
-			sec := a.recoveryOutTOTPSecret.Get()
-			totpURL := a.recoveryOutTOTPURL.Get()
-			if sec != "" || totpURL != "" {
-				if bmp := a.recoveryOutTOTPBitmap.Get(); bmp != nil {
-					mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
-						mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
-							mui.Image(bmp).Style(s.Width(176), s.Height(176))
-						})
-					})
-				}
-				if sec != "" {
-					uiFormField(a.tr("modal.init.totp_secret"), func() {
-						mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-							mui.Text(sec).Style(stMonoBlock, s.Grow(1)).Selectable()
-							mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(sec) })
-						})
-					})
-				}
-			}
-			if off := a.recoveryOutOffline.Get(); off != "" {
-				uiFormField(a.tr("modal.init.offline_key"), func() {
-					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-						mui.Text(off).Style(stMonoBlock, s.Grow(1)).Selectable()
-						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(off) })
-					})
+		mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG, s.NoShrink(true))
+		mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+				mui.Row().Style(stBannerWarning).Children(func() {
+					mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+					mui.Text(a.tr("modal.init.done_warn")).Style(s.FontSize(12), s.Grow(1))
 				})
-			}
-			if codes := a.recoveryOutCodes.Get(); len(codes) > 0 {
-				joined := strings.Join(codes, "\n")
-				uiFormField(a.tr("modal.init.recovery_codes"), func() {
-					mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
-						mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
-						mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
-					})
+				mui.Dynamic(func() {
+					sec := a.recoveryOutTOTPSecret.Get()
+					totpURL := a.recoveryOutTOTPURL.Get()
+					if sec != "" || totpURL != "" {
+						if bmp := a.recoveryOutTOTPBitmap.Get(); bmp != nil {
+							mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
+								mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
+									mui.Image(bmp).Style(s.Width(176), s.Height(176))
+								})
+							})
+						}
+						if sec != "" {
+							uiFormField(a.tr("modal.init.totp_secret"), func() {
+								mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+									mui.Text(sec).Style(stMonoBlock, s.Grow(1)).Selectable()
+									mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(sec) })
+								})
+							})
+						}
+					}
+					if off := a.recoveryOutOffline.Get(); off != "" {
+						uiFormField(a.tr("modal.init.offline_key"), func() {
+							mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+								mui.Text(off).Style(stMonoBlock, s.Grow(1)).Selectable()
+								mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(off) })
+							})
+						})
+					}
+					if codes := a.recoveryOutCodes.Get(); len(codes) > 0 {
+						joined := strings.Join(codes, "\n")
+						uiFormField(a.tr("modal.init.recovery_codes"), func() {
+							mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+								mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+								mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
+							})
+						})
+					}
 				})
-			}
+			})
 		})
-		mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+		mui.Row().Style(s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 			mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
 				a.recoveryOutTOTPSecret.Set("")
 				a.recoveryOutTOTPURL.Set("")
@@ -994,7 +1006,7 @@ func (a *App) renderOfflineRecoveryModal() {
 
 func (a *App) renderMigrateGPGToolsModal() {
 	mui.Dialog(a.modalMigrateOpen, func(panel mui.Element) {
-		panel.Label(a.tr("modal.migrate.title")).Style(s.Width(540), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr("modal.migrate.title")).Style(s.Width(540), s.MaxHeight(520), s.Padding(22), s.Gap(12), s.Radius(14))
 
 		legacyPath := mui.NewSignal("")
 		oldPass := mui.NewSignal("")
@@ -1008,45 +1020,49 @@ func (a *App) renderMigrateGPGToolsModal() {
 		mui.Dynamic(func() {
 			res := a.migrateResult.Get()
 			if res != nil {
-				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG)
-				mui.Text(fmt.Sprintf("Imported %d keys (%d secret) for %s", res.ImportedKeys, res.SecretKeys, res.Username)).Style(stTitleMD)
-				if len(res.DroppedUnsafeFiles) > 0 {
-					mui.Row().Style(stBannerWarning).Children(func() {
-						mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
-						mui.Text(i18n.Tf(a.lang.Get(), "modal.migrate.dropped_warn", len(res.DroppedUnsafeFiles), strings.Join(res.DroppedUnsafeFiles, ", "))).Style(s.FontSize(12), s.Grow(1))
-					})
-				}
-				if res.NewTOTPSecret != "" || res.NewTOTPURL != "" {
-					if bmp := a.migrateQRBitmap.Get(); bmp != nil {
-						mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
-							mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
-								mui.Image(bmp).Style(s.Width(176), s.Height(176))
+				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG, s.NoShrink(true))
+				mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+					mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+						mui.Text(fmt.Sprintf("Imported %d keys (%d secret) for %s", res.ImportedKeys, res.SecretKeys, res.Username)).Style(stTitleMD)
+						if len(res.DroppedUnsafeFiles) > 0 {
+							mui.Row().Style(stBannerWarning).Children(func() {
+								mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
+								mui.Text(i18n.Tf(a.lang.Get(), "modal.migrate.dropped_warn", len(res.DroppedUnsafeFiles), strings.Join(res.DroppedUnsafeFiles, ", "))).Style(s.FontSize(12), s.Grow(1))
 							})
-						})
-					}
-					if res.NewTOTPSecret != "" {
-						uiFormField(a.tr("modal.init.totp_secret"), func() {
+						}
+						if res.NewTOTPSecret != "" || res.NewTOTPURL != "" {
+							if bmp := a.migrateQRBitmap.Get(); bmp != nil {
+								mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
+									mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
+										mui.Image(bmp).Style(s.Width(176), s.Height(176))
+									})
+								})
+							}
+							if res.NewTOTPSecret != "" {
+								uiFormField(a.tr("modal.init.totp_secret"), func() {
+									mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+										mui.Text(res.NewTOTPSecret).Style(stMonoBlock, s.Grow(1)).Selectable()
+										mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.NewTOTPSecret) })
+									})
+								})
+							}
+						}
+						uiFormField(a.tr("modal.init.offline_key"), func() {
 							mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-								mui.Text(res.NewTOTPSecret).Style(stMonoBlock, s.Grow(1)).Selectable()
-								mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.NewTOTPSecret) })
+								mui.Text(res.NewOfflineKey).Style(stMonoBlock, s.Grow(1)).Selectable()
+								mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.NewOfflineKey) })
 							})
 						})
-					}
-				}
-				uiFormField(a.tr("modal.init.offline_key"), func() {
-					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-						mui.Text(res.NewOfflineKey).Style(stMonoBlock, s.Grow(1)).Selectable()
-						mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.NewOfflineKey) })
+						uiFormField(a.tr("modal.init.recovery_codes"), func() {
+							joined := strings.Join(res.NewRecoveryCodes, "\n")
+							mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+								mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+								mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
+							})
+						})
 					})
 				})
-				uiFormField(a.tr("modal.init.recovery_codes"), func() {
-					joined := strings.Join(res.NewRecoveryCodes, "\n")
-					mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
-						mui.Text(joined).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
-						mui.Button(a.tr("common.copy_concealed")).OnClick(func() { a.CopyConcealed(joined) })
-					})
-				})
-				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 					mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
 						a.migrateResult.Set(nil)
 						a.migrateQRBitmap.Set(nil)
@@ -1056,26 +1072,30 @@ func (a *App) renderMigrateGPGToolsModal() {
 				return
 			}
 
-			mui.Text(a.tr("modal.migrate.title")).Style(stTitleLG)
-			uiFormField(a.tr("modal.migrate.file"), func() {
-				mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-					mui.TextInput(legacyPath).Label(a.tr("modal.migrate.file")).Style(s.Grow(1))
-					mui.Button(a.tr("common.browse")).OnClick(func() {
-						a.openFileDialog(mygo.OpenDialogOptions{
-							Title:   a.t("modal.migrate.file"),
-							Filters: []mygo.FileFilter{{Name: "Legacy gpgtools Backup", Extensions: []string{"gpgvault"}}},
-						}, func(paths []string) { legacyPath.Set(paths[0]) })
+			mui.Text(a.tr("modal.migrate.title")).Style(stTitleLG, s.NoShrink(true))
+			mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+				mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+					uiFormField(a.tr("modal.migrate.file"), func() {
+						mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+							mui.TextInput(legacyPath).Label(a.tr("modal.migrate.file")).Style(s.Grow(1))
+							mui.Button(a.tr("common.browse")).OnClick(func() {
+								a.openFileDialog(mygo.OpenDialogOptions{
+									Title:   a.t("modal.migrate.file"),
+									Filters: []mygo.FileFilter{{Name: "Legacy gpgtools Backup", Extensions: []string{"gpgvault"}}},
+								}, func(paths []string) { legacyPath.Set(paths[0]) })
+							})
+						})
 					})
+					uiFormField(a.tr("modal.migrate.old_pass"), func() {
+						mui.TextInput(oldPass).Password(true).Label(a.tr("modal.migrate.old_pass")).Style(s.Width(s.Fill))
+					})
+					uiFormField(a.tr("modal.migrate.new_pass"), func() {
+						mui.TextInput(newPass).Password(true).Label(a.tr("modal.migrate.new_pass")).Style(s.Width(s.Fill))
+					})
+					uiCheckboxRow(force, a.tr("modal.migrate.force"))
 				})
 			})
-			uiFormField(a.tr("modal.migrate.old_pass"), func() {
-				mui.TextInput(oldPass).Password(true).Label(a.tr("modal.migrate.old_pass")).Style(s.Width(s.Fill))
-			})
-			uiFormField(a.tr("modal.migrate.new_pass"), func() {
-				mui.TextInput(newPass).Password(true).Label(a.tr("modal.migrate.new_pass")).Style(s.Width(s.Fill))
-			})
-			uiCheckboxRow(force, a.tr("modal.migrate.force"))
-			mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+			mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 				mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalMigrateOpen.Set(false) })
 				mui.PrimaryButton(a.tr("modal.migrate.submit")).Disabled(a.busy).OnClick(func() {
 					opts := backup.MigrateGPGToolsOptions{

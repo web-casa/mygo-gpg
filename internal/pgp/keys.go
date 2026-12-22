@@ -712,7 +712,11 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 	if primaryExpired(entity, now) {
 		return nil, nil, StoredKeyRecord{}, fmt.Errorf("primary key %s is expired", rec.Fingerprint)
 	}
+	if err := ValidatePublicKeyPolicy(entity.PrimaryKey); err != nil {
+		return nil, nil, StoredKeyRecord{}, fmt.Errorf("primary key %s rejected by algorithm policy: %w", rec.Fingerprint, err)
+	}
 
+	var selectedPriv *packet.PrivateKey
 	if strings.TrimSpace(subkeyQuery) != "" {
 		idx, err := findSubkeyIndex(entity, subkeyQuery)
 		if err != nil {
@@ -728,43 +732,47 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 		if sk.Sig == nil || !sk.Sig.FlagSign {
 			return nil, nil, StoredKeyRecord{}, fmt.Errorf("subkey %s does not have signing capability", FingerprintHex(sk.PublicKey))
 		}
-		return entity, sk.PrivateKey, *rec, nil
-	}
-
-	// Prefer newest active signing subkey; on same-second ties prefer the later-added subkey.
-	type indexedSubkey struct {
-		sk  openpgp.Subkey
-		idx int
-	}
-	var candidates []indexedSubkey
-	for i, sk := range entity.Subkeys {
-		if sk.PrivateKey == nil || sk.Revoked(now) || subkeyExpired(sk, now) {
-			continue
+		selectedPriv = sk.PrivateKey
+	} else {
+		// Prefer newest active signing subkey; on same-second ties prefer the later-added subkey.
+		type indexedSubkey struct {
+			sk  openpgp.Subkey
+			idx int
 		}
-		if sk.Sig != nil && sk.Sig.FlagSign {
-			candidates = append(candidates, indexedSubkey{sk: sk, idx: i})
-		}
-	}
-	if len(candidates) > 0 {
-		sort.SliceStable(candidates, func(i, j int) bool {
-			ti := candidates[i].sk.PublicKey.CreationTime
-			tj := candidates[j].sk.PublicKey.CreationTime
-			if !ti.Equal(tj) {
-				return ti.After(tj)
+		var candidates []indexedSubkey
+		for i, sk := range entity.Subkeys {
+			if sk.PrivateKey == nil || sk.Revoked(now) || subkeyExpired(sk, now) {
+				continue
 			}
-			return candidates[i].idx > candidates[j].idx
-		})
-		return entity, candidates[0].sk.PrivateKey, *rec, nil
-	}
-
-	// Fallback to primary key only if it itself has signing capability.
-	if entity.PrivateKey != nil {
-		selfSig, _ := entity.PrimarySelfSignature()
-		if selfSig != nil && selfSig.FlagSign {
-			return entity, entity.PrivateKey, *rec, nil
+			if sk.Sig != nil && sk.Sig.FlagSign {
+				candidates = append(candidates, indexedSubkey{sk: sk, idx: i})
+			}
+		}
+		if len(candidates) > 0 {
+			sort.SliceStable(candidates, func(i, j int) bool {
+				ti := candidates[i].sk.PublicKey.CreationTime
+				tj := candidates[j].sk.PublicKey.CreationTime
+				if !ti.Equal(tj) {
+					return ti.After(tj)
+				}
+				return candidates[i].idx > candidates[j].idx
+			})
+			selectedPriv = candidates[0].sk.PrivateKey
+		} else if entity.PrivateKey != nil {
+			// Fallback to primary key only if it itself has signing capability.
+			selfSig, _ := entity.PrimarySelfSignature()
+			if selfSig != nil && selfSig.FlagSign {
+				selectedPriv = entity.PrivateKey
+			}
 		}
 	}
-	return nil, nil, StoredKeyRecord{}, fmt.Errorf("no active signing key/subkey found on %s", rec.Fingerprint)
+	if selectedPriv == nil {
+		return nil, nil, StoredKeyRecord{}, fmt.Errorf("no active signing key/subkey found on %s", rec.Fingerprint)
+	}
+	if err := ValidatePublicKeyPolicy(&selectedPriv.PublicKey); err != nil {
+		return nil, nil, StoredKeyRecord{}, fmt.Errorf("signing key %s rejected by algorithm policy: %w", FingerprintHex(&selectedPriv.PublicKey), err)
+	}
+	return entity, selectedPriv, *rec, nil
 }
 
 // FindKeyRecord resolves a key by exact fingerprint/keyID, 0x-prefixed hex, or >=8 hex suffix with ambiguity checks.
@@ -789,34 +797,57 @@ func FindKeyRecord(records []StoredKeyRecord, query string, secretOnly bool) (*S
 	}
 
 	norm := normalizeKeyQuery(query)
-	var exact []StoredKeyRecord
-	var suffix []StoredKeyRecord
-	for _, r := range pool {
-		entity, err := DecodeRecordPublic(r)
-		if err != nil {
+	entities := make([]*openpgp.Entity, len(pool))
+	for i, r := range pool {
+		if ent, err := DecodeRecordPublic(r); err == nil {
+			entities[i] = ent
+		}
+	}
+	return matchKeyRecord(pool, entities, query, norm)
+}
+
+func matchKeyRecord(pool []StoredKeyRecord, entities []*openpgp.Entity, query, norm string) (*StoredKeyRecord, error) {
+	isFullFpr := (len(norm) == 40 || len(norm) == 64) && isHex(norm)
+	var exactFull []StoredKeyRecord
+	seenFull := make(map[string]bool)
+	var matches []StoredKeyRecord
+	seenMatch := make(map[string]bool)
+	for i, r := range pool {
+		entity := entities[i]
+		if entity == nil {
 			continue
 		}
-		if entityMatchesExact(entity, norm) {
-			exact = append(exact, r)
+		dedupKey := r.Fingerprint
+		if dedupKey == "" {
+			dedupKey = fmt.Sprintf("#%d", i)
+		}
+		if isFullFpr && entityMatchesFullFingerprint(entity, norm) {
+			if !seenFull[dedupKey] {
+				seenFull[dedupKey] = true
+				exactFull = append(exactFull, r)
+			}
 			continue
 		}
-		if entityMatchesSuffix(entity, norm) {
-			suffix = append(suffix, r)
+		if entityMatchesExact(entity, norm) || entityMatchesSuffix(entity, norm) {
+			if !seenMatch[dedupKey] {
+				seenMatch[dedupKey] = true
+				matches = append(matches, r)
+			}
 		}
 	}
-	if len(exact) == 1 {
-		c := exact[0]
+	if isFullFpr && len(exactFull) > 0 {
+		if len(exactFull) == 1 {
+			c := exactFull[0]
+			return &c, nil
+		}
+		return nil, fmt.Errorf("ambiguous key query %q matches %d keys", query, len(exactFull))
+	}
+	if len(matches) == 1 {
+		c := matches[0]
 		return &c, nil
 	}
-	if len(exact) > 1 {
-		return nil, fmt.Errorf("ambiguous key query %q matches %d keys", query, len(exact))
-	}
-	if len(suffix) == 1 {
-		c := suffix[0]
-		return &c, nil
-	}
-	if len(suffix) > 1 {
-		return nil, fmt.Errorf("ambiguous key query %q matches %d keys; provide a longer fingerprint", query, len(suffix))
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("ambiguous key query %q matches %d keys; provide a longer fingerprint", query, len(matches))
 	}
 	return nil, fmt.Errorf("key %q not found", query)
 }
@@ -1083,32 +1114,49 @@ func findSubkeyIndex(entity *openpgp.Entity, query string) (int, error) {
 	if norm == "" {
 		return -1, fmt.Errorf("subkey %q not found", query)
 	}
-	var exact []int
-	var suffix []int
+	isFullFpr := (len(norm) == 40 || len(norm) == 64) && isHex(norm)
+	var exactFull []int
+	var matches []int
+	seenMatch := make(map[int]bool)
 	for idx, sk := range entity.Subkeys {
 		fpr := FingerprintHex(sk.PublicKey)
 		kid := KeyIDHex(sk.PublicKey)
-		if strings.EqualFold(fpr, norm) || strings.EqualFold(kid, norm) {
-			exact = append(exact, idx)
+		if isFullFpr && strings.EqualFold(fpr, norm) {
+			exactFull = append(exactFull, idx)
 			continue
 		}
-		if len(norm) >= minSuffixQueryLen && isHex(norm) && (strings.HasSuffix(fpr, norm) || strings.HasPrefix(fpr, norm)) {
-			suffix = append(suffix, idx)
+		isExact := strings.EqualFold(fpr, norm) || strings.EqualFold(kid, norm)
+		isAffix := len(norm) >= minSuffixQueryLen && isHex(norm) && (strings.HasSuffix(fpr, norm) || strings.HasPrefix(fpr, norm))
+		if (isExact || isAffix) && !seenMatch[idx] {
+			seenMatch[idx] = true
+			matches = append(matches, idx)
 		}
 	}
-	if len(exact) == 1 {
-		return exact[0], nil
+	if isFullFpr && len(exactFull) > 0 {
+		if len(exactFull) == 1 {
+			return exactFull[0], nil
+		}
+		return -1, fmt.Errorf("ambiguous subkey query %q matches %d subkeys", query, len(exactFull))
 	}
-	if len(exact) > 1 {
-		return -1, fmt.Errorf("ambiguous subkey query %q", query)
+	if len(matches) == 1 {
+		return matches[0], nil
 	}
-	if len(suffix) == 1 {
-		return suffix[0], nil
-	}
-	if len(suffix) > 1 {
-		return -1, fmt.Errorf("ambiguous subkey query %q; provide a longer fingerprint", query)
+	if len(matches) > 1 {
+		return -1, fmt.Errorf("ambiguous subkey query %q matches %d subkeys; provide a longer fingerprint", query, len(matches))
 	}
 	return -1, fmt.Errorf("subkey %q not found", query)
+}
+
+func entityMatchesFullFingerprint(e *openpgp.Entity, norm string) bool {
+	if strings.EqualFold(FingerprintHex(e.PrimaryKey), norm) {
+		return true
+	}
+	for _, sk := range e.Subkeys {
+		if strings.EqualFold(FingerprintHex(sk.PublicKey), norm) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeKeyQuery(q string) string {

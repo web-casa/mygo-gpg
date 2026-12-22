@@ -29,7 +29,10 @@ func (a *App) renderPackagesView() {
 }
 
 func (a *App) isSelectedSignerV6OrPQC(selection string) bool {
-	fpr := a.resolveSignerSelection(selection)
+	fpr := strings.TrimSpace(selection)
+	if fpr == "__default__" {
+		fpr = a.defaultSigningKey.Get()
+	}
 	if fpr == "" {
 		return false
 	}

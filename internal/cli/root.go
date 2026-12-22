@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -141,10 +142,12 @@ func NewRootCmd(out, errOut io.Writer, hwRegistry *hwunlock.Registry) *cobra.Com
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
-			ni := rc.resolveNonInteractive(cmd)
-			prompt.SetNonInteractive(ni)
-			if ni {
-				ctx := prompt.WithNonInteractive(cmd.Context())
+			if rc.resolveNonInteractive(cmd) {
+				ctx := cmd.Context()
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				ctx = prompt.WithNonInteractive(ctx)
 				ctx = hwunlock.WithNonInteractive(ctx)
 				cmd.SetContext(ctx)
 			}
@@ -173,11 +176,28 @@ func NewRootCmd(out, errOut io.Writer, hwRegistry *hwunlock.Registry) *cobra.Com
 	return root
 }
 
+// argsWantJSON scans CLI args before "--" for --json / --json=<bool> (last occurrence wins).
+func argsWantJSON(args []string) bool {
+	want := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" {
+			want = true
+			continue
+		}
+		if val, ok := strings.CutPrefix(a, "--json="); ok {
+			if parsed, err := strconv.ParseBool(val); err == nil {
+				want = parsed
+			}
+		}
+	}
+	return want
+}
+
 // Execute runs the CLI and translates errors cleanly for both --json and human modes.
 func Execute(args []string, out, errOut io.Writer, hwRegistry *hwunlock.Registry) error {
-	restoreNI := prompt.SetNonInteractive(prompt.IsNonInteractive())
-	defer restoreNI()
-
 	cmd := NewRootCmd(out, errOut, hwRegistry)
 	cmd.SetArgs(args)
 	err := cmd.Execute()
@@ -189,15 +209,13 @@ func Execute(args []string, out, errOut io.Writer, hwRegistry *hwunlock.Registry
 		return silent
 	}
 	// Check if --json was requested so even flag/arg parse errors emit clean JSON on stdout.
-	for _, a := range args {
-		if a == "--json" || a == "--json=true" {
-			_ = writeJSON(out, jsonEnvelope{
-				SchemaVersion: jsonSchemaVersion,
-				OK:            false,
-				Error:         err.Error(),
-			})
-			return &SilentExitError{ExitCode: 1, Err: err}
-		}
+	if argsWantJSON(args) {
+		_ = writeJSON(out, jsonEnvelope{
+			SchemaVersion: jsonSchemaVersion,
+			OK:            false,
+			Error:         err.Error(),
+		})
+		return &SilentExitError{ExitCode: 1, Err: err}
 	}
 	writef(errOut, "Error: %v\n", err)
 	return &SilentExitError{ExitCode: 1, Err: err}
@@ -252,6 +270,11 @@ func (rc *rootContext) openService() (*app.Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	svc.SetIntentObserverWithChannel("cli_stderr", func(intent string) {
+		if strings.TrimSpace(intent) != "" {
+			writef(rc.errOut, "[High-Security Confirmation] %s\n", intent)
+		}
+	})
 	if strings.TrimSpace(rc.profile) != "" {
 		if err := svc.SelectProfile(rc.profile); err != nil {
 			return nil, err
@@ -295,6 +318,7 @@ func readVaultPasswordInteractive(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		defer crypto.ZeroBytes(raw)
 		return strings.TrimRight(string(raw), "\r\n"), nil
 	}
 	return prompt.ReadSecretContext(ctx, "Vault master password")

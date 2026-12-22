@@ -191,6 +191,11 @@ func TestHighSecImmutableSnapshotIntentAndHonestAuditDisplay(t *testing.T) {
 	if err := os.WriteFile(rpmFile, rpmBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(rpmFile, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	wantSHA := bytesSHA256Hex(rpmBytes)
 
 	// 1. Symlink and directory inputs MUST fail closed WITHOUT triggering hardware prompt!
@@ -214,8 +219,9 @@ func TestHighSecImmutableSnapshotIntentAndHonestAuditDisplay(t *testing.T) {
 		t.Fatalf("expected 0 hardware prompts on rejected non-regular inputs, got %d", hw.ReasonCount()-before)
 	}
 
-	// 2. Snapshot helper creates 0600 file and idempotent cleanup deletes it.
-	snapPath, sz, digest, cleanup, err := snapshotRegularFileForIntent(ctx, rpmFile, 1<<20)
+	// 2. Snapshot helper creates 0600 file, captures origMode, and idempotent cleanup deletes it.
+	snapDir := filepath.Join(tmp, ".tmp-intent")
+	snapPath, origMode, sz, digest, cleanup, err := snapshotRegularFileForIntent(ctx, snapDir, rpmFile, 1<<20)
 	if err != nil {
 		t.Fatalf("snapshotRegularFileForIntent: %v", err)
 	}
@@ -224,6 +230,19 @@ func TestHighSecImmutableSnapshotIntentAndHonestAuditDisplay(t *testing.T) {
 		t.Fatalf("snapshot mismatch: sz=%d digest=%s", sz, digest)
 	}
 	if runtime.GOOS != "windows" {
+		if origMode != 0o644 {
+			cleanup()
+			t.Fatalf("expected origMode 0644, got %o", origMode)
+		}
+		dirInfo, err := os.Stat(snapDir)
+		if err != nil {
+			cleanup()
+			t.Fatal(err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			cleanup()
+			t.Fatalf("expected 0700 .tmp-intent dir, got %o", dirInfo.Mode().Perm())
+		}
 		info, err := os.Stat(snapPath)
 		if err != nil {
 			cleanup()

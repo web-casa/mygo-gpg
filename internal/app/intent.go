@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -21,14 +23,51 @@ const (
 	maxIntentSnapshotBytes = int64(2 << 30) // 2 GiB safety limit for immutable high-sec snapshots
 	maxIntentRunes         = 160
 	intentSnapshotBufBytes = 64 << 10 // 64 KiB streaming copy buffer
+	intentSnapshotPrefix   = "mygo-gpg-intent-"
 )
 
+func ensurePrivateIntentTempDir(tempDir string) (string, error) {
+	if strings.TrimSpace(tempDir) == "" {
+		return os.TempDir(), nil
+	}
+	if info, err := os.Lstat(tempDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing symlink intent temp directory %q", tempDir)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("intent temp path %q is not a directory", tempDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat intent temp directory: %w", err)
+	}
+	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+		return "", fmt.Errorf("create intent temp directory: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(tempDir, 0o700); err != nil {
+			return "", fmt.Errorf("chmod intent temp directory: %w", err)
+		}
+	}
+	return tempDir, nil
+}
+
 // snapshotRegularFileForIntent atomically rejects symlinks, reparse points, directories, FIFOs,
-// and non-regular files, copies srcPath once into a private 0600 temp file while computing its
-// full 64-char SHA-256 hex digest, and returns an idempotent cleanup function.
-func snapshotRegularFileForIntent(ctx context.Context, srcPath string, maxBytes int64) (snapPath string, size int64, fullSHA256 string, cleanup func(), err error) {
+// and non-regular files, captures origMode from fstat, copies srcPath once into a private 0600
+// temp file inside tempDir (created 0700 when specified, otherwise os.TempDir()) while computing
+// its full 64-char SHA-256 hex digest, and returns an idempotent cleanup function.
+func snapshotRegularFileForIntent(ctx context.Context, tempDir, srcPath string, maxBytes int64) (snapPath string, origMode os.FileMode, size int64, fullSHA256 string, cleanup func(), err error) {
+	return snapshotRegularFileForIntentTracked(ctx, tempDir, srcPath, maxBytes, nil, nil)
+}
+
+func snapshotRegularFileForIntentTracked(
+	ctx context.Context,
+	tempDir, srcPath string,
+	maxBytes int64,
+	onCreate func(path string) func(),
+	createLock *sync.Mutex,
+) (snapPath string, origMode os.FileMode, size int64, fullSHA256 string, cleanup func(), err error) {
 	if ctx != nil && ctx.Err() != nil {
-		return "", 0, "", func() {}, ctx.Err()
+		return "", 0, 0, "", func() {}, ctx.Err()
 	}
 	if maxBytes <= 0 {
 		maxBytes = maxIntentSnapshotBytes
@@ -36,32 +75,52 @@ func snapshotRegularFileForIntent(ctx context.Context, srcPath string, maxBytes 
 
 	src, info, err := platform.OpenRegularFileNoSymlink(srcPath)
 	if err != nil {
-		return "", 0, "", func() {}, err
+		return "", 0, 0, "", func() {}, err
 	}
 	defer func() { _ = src.Close() }()
 
 	if !info.Mode().IsRegular() {
-		return "", 0, "", func() {}, fmt.Errorf("refusing non-regular file %q", srcPath)
+		return "", 0, 0, "", func() {}, fmt.Errorf("refusing non-regular file %q", srcPath)
 	}
+	origMode = info.Mode().Perm()
 	if info.Size() > maxBytes {
-		return "", 0, "", func() {}, fmt.Errorf("file %q exceeds high-security snapshot limit (%d bytes)", srcPath, maxBytes)
+		return "", 0, 0, "", func() {}, fmt.Errorf("file %q exceeds high-security snapshot limit (%d bytes)", srcPath, maxBytes)
 	}
 
-	tmp, err := os.CreateTemp("", "mygo-gpg-intent-*")
+	resolvedDir, err := ensurePrivateIntentTempDir(tempDir)
 	if err != nil {
-		return "", 0, "", func() {}, fmt.Errorf("create high-security snapshot: %w", err)
+		return "", 0, 0, "", func() {}, err
+	}
+
+	var tmp *os.File
+	var unregister func()
+	if createLock != nil {
+		createLock.Lock()
+	}
+	tmp, err = os.CreateTemp(resolvedDir, intentSnapshotPrefix+"*")
+	if err == nil && onCreate != nil {
+		unregister = onCreate(tmp.Name())
+	}
+	if createLock != nil {
+		createLock.Unlock()
+	}
+	if err != nil {
+		return "", 0, 0, "", func() {}, fmt.Errorf("create high-security snapshot: %w", err)
 	}
 	tmpPath := tmp.Name()
 	var once sync.Once
 	clean := func() {
 		once.Do(func() {
 			_ = os.Remove(tmpPath)
+			if unregister != nil {
+				unregister()
+			}
 		})
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		clean()
-		return "", 0, "", func() {}, fmt.Errorf("chmod high-security snapshot: %w", err)
+		return "", 0, 0, "", func() {}, fmt.Errorf("chmod high-security snapshot: %w", err)
 	}
 
 	h := sha256.New()
@@ -71,7 +130,7 @@ func snapshotRegularFileForIntent(ctx context.Context, srcPath string, maxBytes 
 		if ctx != nil && ctx.Err() != nil {
 			_ = tmp.Close()
 			clean()
-			return "", 0, "", func() {}, ctx.Err()
+			return "", 0, 0, "", func() {}, ctx.Err()
 		}
 		n, rErr := src.Read(buf)
 		if n > 0 {
@@ -79,13 +138,13 @@ func snapshotRegularFileForIntent(ctx context.Context, srcPath string, maxBytes 
 			if total > maxBytes {
 				_ = tmp.Close()
 				clean()
-				return "", 0, "", func() {}, fmt.Errorf("file %q exceeded high-security snapshot limit (%d bytes)", srcPath, maxBytes)
+				return "", 0, 0, "", func() {}, fmt.Errorf("file %q exceeded high-security snapshot limit (%d bytes)", srcPath, maxBytes)
 			}
 			chunk := buf[:n]
 			if _, wErr := h.Write(chunk); wErr != nil {
 				_ = tmp.Close()
 				clean()
-				return "", 0, "", func() {}, wErr
+				return "", 0, 0, "", func() {}, wErr
 			}
 			written := 0
 			for written < len(chunk) {
@@ -93,7 +152,7 @@ func snapshotRegularFileForIntent(ctx context.Context, srcPath string, maxBytes 
 				if wErr != nil {
 					_ = tmp.Close()
 					clean()
-					return "", 0, "", func() {}, fmt.Errorf("write high-security snapshot: %w", wErr)
+					return "", 0, 0, "", func() {}, fmt.Errorf("write high-security snapshot: %w", wErr)
 				}
 				written += nw
 			}
@@ -104,14 +163,61 @@ func snapshotRegularFileForIntent(ctx context.Context, srcPath string, maxBytes 
 			}
 			_ = tmp.Close()
 			clean()
-			return "", 0, "", func() {}, fmt.Errorf("read source for high-security snapshot: %w", rErr)
+			return "", 0, 0, "", func() {}, fmt.Errorf("read source for high-security snapshot: %w", rErr)
 		}
 	}
 	if err := tmp.Close(); err != nil {
 		clean()
-		return "", 0, "", func() {}, fmt.Errorf("finalize high-security snapshot: %w", err)
+		return "", 0, 0, "", func() {}, fmt.Errorf("finalize high-security snapshot: %w", err)
 	}
-	return tmpPath, total, hex.EncodeToString(h.Sum(nil)), clean, nil
+	return tmpPath, origMode, total, hex.EncodeToString(h.Sum(nil)), clean, nil
+}
+
+func (s *Service) intentTmpDir() string {
+	return filepath.Join(s.profiles.DataDir(), ".tmp-intent")
+}
+
+func (s *Service) snapshotForIntent(ctx context.Context, srcPath string, maxBytes int64) (snapPath string, origMode os.FileMode, size int64, fullSHA256 string, cleanup func(), err error) {
+	return snapshotRegularFileForIntentTracked(
+		ctx,
+		s.intentTmpDir(),
+		srcPath,
+		maxBytes,
+		func(p string) func() {
+			if s.activeSnapshots == nil {
+				s.activeSnapshots = make(map[string]struct{})
+			}
+			s.activeSnapshots[p] = struct{}{}
+			return func() {
+				s.intentSnapMu.Lock()
+				delete(s.activeSnapshots, p)
+				s.intentSnapMu.Unlock()
+			}
+		},
+		&s.intentSnapMu,
+	)
+}
+
+// sweepStaleIntentSnapshots removes orphaned mygo-gpg-intent-* files inside the vault-private
+// .tmp-intent directory that are not tracked as active by this Service instance.
+func (s *Service) sweepStaleIntentSnapshots() {
+	dir := s.intentTmpDir()
+	s.intentSnapMu.Lock()
+	defer s.intentSnapMu.Unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), intentSnapshotPrefix) {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		if _, active := s.activeSnapshots[full]; active {
+			continue
+		}
+		_ = os.Remove(full)
+	}
 }
 
 func bytesSHA256Hex(data []byte) string {
@@ -207,19 +313,18 @@ func formatOpIntent(verb, target, fullSHA256, keyHint string) string {
 }
 
 // intentDisplayForSlot reports whether the hardware unlock provider for slot displays promptReason
-// inside its OS/hardware dialog ("os_biometric_dialog") or relies on app UI visibility ("app_ui_only").
-func intentDisplayForSlot(slot *hwunlock.HardwareSlot, reg *hwunlock.Registry) string {
-	if slot == nil || reg == nil {
-		return "app_ui_only"
+// inside its OS/hardware dialog ("os_biometric_dialog"), falls back to the registered observer
+// channel (e.g. "app_ui_only" or "cli_stderr"), or honestly reports "none" when no channel exists.
+func intentDisplayForSlot(slot *hwunlock.HardwareSlot, reg *hwunlock.Registry, observerChannel string) string {
+	if slot != nil && reg != nil {
+		if p, err := reg.Get(slot.Kind); err == nil && p.Available().DisplaysPromptReason {
+			return "os_biometric_dialog"
+		}
 	}
-	p, err := reg.Get(slot.Kind)
-	if err != nil {
-		return "app_ui_only"
+	if ch := strings.TrimSpace(observerChannel); ch != "" {
+		return ch
 	}
-	if p.Available().DisplaysPromptReason {
-		return "os_biometric_dialog"
-	}
-	return "app_ui_only"
+	return "none"
 }
 
 func auditWithIntent(details map[string]string, meta SessionMeta, inputSHA256 string) map[string]string {

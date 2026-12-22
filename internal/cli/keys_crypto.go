@@ -352,7 +352,7 @@ func (rc *rootContext) newKeyCmd() *cobra.Command {
 			},
 		}
 		rotSubCmd.Flags().StringVar(&role, "role", "sign", "Subkey role to rotate: sign or encrypt")
-		rotSubCmd.Flags().StringVar(&subPreset, "preset", string(pgp.PresetEd25519), "Subkey algorithm preset: ed25519 | rsa3072 | rsa4096 | pqc-hybrid | pqc-high")
+		rotSubCmd.Flags().StringVar(&subPreset, "preset", "", "Subkey algorithm preset (default: auto-infer from primary key): ed25519 | rsa3072 | rsa4096 | pqc-hybrid | pqc-high")
 		rotSubCmd.Flags().IntVar(&expireDays, "expire-days", 365, "Subkey lifetime in days (0 for no expiry)")
 		addKeyPassphraseFlags(rotSubCmd, &keyPassFile, &promptKeyPass)
 		keyCmd.AddCommand(rotSubCmd)
@@ -402,6 +402,9 @@ func (rc *rootContext) newPGPCmd() *cobra.Command {
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if strings.TrimSpace(signerKey) == "" && (strings.TrimSpace(keyPassFile) != "" || promptKeyPass) {
 					return rc.emitFail(nil, errors.New("--key-passphrase-file/--key-passphrase require --sign-as"), nil)
+				}
+				if symmetric && strings.TrimSpace(signerKey) != "" {
+					return rc.emitFail(nil, errors.New("--symmetric cannot be combined with --sign-as"), nil)
 				}
 				svc, err := rc.openService()
 				if err != nil {

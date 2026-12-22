@@ -91,6 +91,9 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 	if len(opts.Recipients) == 0 && opts.SymmetricPassphrase == "" {
 		return 0, errors.New("at least one recipient key or a symmetric passphrase is required")
 	}
+	if len(opts.Recipients) == 0 && (opts.Signer != nil || opts.SignerSubkey != nil) {
+		return 0, errors.New("symmetric encryption cannot be combined with signing")
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 	var anyPQ, allPQ, allSEIPDv2 bool
 	if len(opts.Recipients) > 0 {
@@ -100,9 +103,15 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 			if r == nil || r.PrimaryKey == nil {
 				return 0, errors.New("recipient key is nil")
 			}
+			if err := ValidatePublicKeyPolicy(r.PrimaryKey); err != nil {
+				return 0, fmt.Errorf("recipient %s primary key rejected by algorithm policy: %w", FingerprintHex(r.PrimaryKey), err)
+			}
 			encKey, ok := r.EncryptionKey(now)
 			if !ok || encKey.PublicKey == nil {
 				return 0, fmt.Errorf("recipient %s has no valid encryption key", FingerprintHex(r.PrimaryKey))
+			}
+			if err := ValidatePublicKeyPolicy(encKey.PublicKey); err != nil {
+				return 0, fmt.Errorf("recipient %s encryption subkey rejected by algorithm policy: %w", FingerprintHex(r.PrimaryKey), err)
 			}
 			if encKey.SelfSignature != nil && !IsStrongSignatureHash(encKey.SelfSignature.Hash) {
 				return 0, fmt.Errorf("recipient %s encryption subkey binding signature uses weak or disallowed hash: %s", FingerprintHex(r.PrimaryKey), encKey.SelfSignature.Hash)
@@ -374,7 +383,7 @@ func EncryptDirectory(ctx context.Context, srcDir, outputPath string, opts Encry
 	if err := tmp.Close(); err != nil {
 		return n, err
 	}
-	if err := os.Rename(tmpName, outputPath); err != nil {
+	if err := platform.ReplaceFileAtomic(tmpName, outputPath); err != nil {
 		return n, err
 	}
 	committed = true

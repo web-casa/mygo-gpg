@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	_ "crypto/sha3"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -304,6 +305,11 @@ func classifySigVerify(sig *packet.Signature, signer *openpgp.Entity, err error,
 		res.Error = "unknown signing key"
 		return res
 	}
+	if issuerSubpacketsConflict(sig, signer) {
+		res.Status = "FAILED"
+		res.Error = "signature issuer fingerprint conflicts with issuer key ID"
+		return res
+	}
 
 	now := time.Now().UTC()
 	res.SignerFingerprint = FingerprintHex(signer.PrimaryKey)
@@ -317,7 +323,14 @@ func classifySigVerify(sig *packet.Signature, signer *openpgp.Entity, err error,
 			signingPub = sk.PublicKey
 			res.SignerFingerprint = FingerprintHex(sk.PublicKey)
 			res.SignerKeyID = KeyIDHex(sk.PublicKey)
+		} else if sig.IssuerKeyId != nil {
+			signingPub = findEntityKeyByKeyID(signer, *sig.IssuerKeyId)
+		} else if len(sig.IssuerFingerprint) > 0 {
+			signingPub = findEntityKeyByFingerprint(signer, sig.IssuerFingerprint)
 		}
+	}
+	if signingPub == nil {
+		signingPub = signer.PrimaryKey
 	}
 	if status, reason := validateSignatureSemantics(sig, signer, signingPub, now); status != "OK" {
 		res.Status = status
@@ -327,6 +340,66 @@ func classifySigVerify(sig *packet.Signature, signer *openpgp.Entity, err error,
 	res.Valid = true
 	res.Status = "OK"
 	return res
+}
+
+func findEntityKeyByFingerprint(signer *openpgp.Entity, fpr []byte) *packet.PublicKey {
+	if signer == nil || len(fpr) == 0 {
+		return nil
+	}
+	if signer.PrimaryKey != nil && bytes.Equal(signer.PrimaryKey.Fingerprint, fpr) {
+		return signer.PrimaryKey
+	}
+	for i := range signer.Subkeys {
+		if signer.Subkeys[i].PublicKey != nil && bytes.Equal(signer.Subkeys[i].PublicKey.Fingerprint, fpr) {
+			return signer.Subkeys[i].PublicKey
+		}
+	}
+	return nil
+}
+
+func findEntityKeyByKeyID(signer *openpgp.Entity, keyID uint64) *packet.PublicKey {
+	if signer == nil {
+		return nil
+	}
+	if signer.PrimaryKey != nil && signer.PrimaryKey.KeyId == keyID {
+		return signer.PrimaryKey
+	}
+	for i := range signer.Subkeys {
+		if signer.Subkeys[i].PublicKey != nil && signer.Subkeys[i].PublicKey.KeyId == keyID {
+			return signer.Subkeys[i].PublicKey
+		}
+	}
+	return nil
+}
+
+func issuerSubpacketsConflict(sig *packet.Signature, signer *openpgp.Entity) bool {
+	if sig == nil || sig.IssuerKeyId == nil || len(sig.IssuerFingerprint) == 0 {
+		return false
+	}
+	switch len(sig.IssuerFingerprint) {
+	case 20:
+		if binary.BigEndian.Uint64(sig.IssuerFingerprint[12:20]) != *sig.IssuerKeyId {
+			return true
+		}
+	case 32:
+		if binary.BigEndian.Uint64(sig.IssuerFingerprint[0:8]) != *sig.IssuerKeyId {
+			return true
+		}
+	}
+	if signer != nil {
+		fprKey := findEntityKeyByFingerprint(signer, sig.IssuerFingerprint)
+		kidKey := findEntityKeyByKeyID(signer, *sig.IssuerKeyId)
+		if fprKey != nil && fprKey.KeyId != *sig.IssuerKeyId {
+			return true
+		}
+		if kidKey != nil && !bytes.Equal(kidKey.Fingerprint, sig.IssuerFingerprint) {
+			return true
+		}
+		if fprKey != kidKey {
+			return true
+		}
+	}
+	return false
 }
 
 func matchSigningSubkey(sig *packet.Signature, signer *openpgp.Entity, signingPub *packet.PublicKey) *openpgp.Subkey {
@@ -342,7 +415,11 @@ func matchSigningSubkey(sig *packet.Signature, signer *openpgp.Entity, signingPu
 			continue
 		}
 		if sig != nil {
-			if len(sig.IssuerFingerprint) > 0 {
+			if len(sig.IssuerFingerprint) > 0 && sig.IssuerKeyId != nil {
+				if bytes.Equal(sk.PublicKey.Fingerprint, sig.IssuerFingerprint) && sk.PublicKey.KeyId == *sig.IssuerKeyId {
+					return sk
+				}
+			} else if len(sig.IssuerFingerprint) > 0 {
 				if bytes.Equal(sk.PublicKey.Fingerprint, sig.IssuerFingerprint) {
 					return sk
 				}
@@ -384,6 +461,30 @@ func ValidatePublicKeyPolicy(pk *packet.PublicKey) error {
 			return fmt.Errorf("ECDSA key length %d bits is below minimum policy of 256 bits", bits)
 		}
 		return nil
+	case packet.PubKeyAlgoECDH:
+		if pk.PublicKey == nil {
+			return errors.New("ECDH public key material is missing")
+		}
+		curve, err := pk.Curve()
+		if err != nil {
+			return fmt.Errorf("unable to determine ECDH curve: %w", err)
+		}
+		switch curve {
+		case packet.Curve25519, packet.Curve448,
+			packet.CurveNistP256, packet.CurveNistP384, packet.CurveNistP521,
+			packet.CurveSecP256k1,
+			packet.CurveBrainpoolP256, packet.CurveBrainpoolP384, packet.CurveBrainpoolP512:
+		default:
+			return fmt.Errorf("unsupported or disallowed ECDH curve: %s", curve)
+		}
+		bits, err := pk.BitLength()
+		if err != nil {
+			return fmt.Errorf("unable to determine ECDH key length: %w", err)
+		}
+		if bits < 256 {
+			return fmt.Errorf("ECDH key length %d bits is below minimum policy of 256 bits", bits)
+		}
+		return nil
 	case packet.PubKeyAlgoEdDSA,
 		packet.PubKeyAlgoEd25519, packet.PubKeyAlgoEd448,
 		packet.PubKeyAlgoX25519, packet.PubKeyAlgoX448,
@@ -405,6 +506,9 @@ func validateSignatureSemantics(sig *packet.Signature, signer *openpgp.Entity, s
 	}
 	if signer == nil {
 		return "NOKEY", "unknown signing key"
+	}
+	if issuerSubpacketsConflict(sig, signer) {
+		return "FAILED", "signature issuer fingerprint conflicts with issuer key ID"
 	}
 	if err := ValidatePublicKeyPolicy(signer.PrimaryKey); err != nil {
 		return "FAILED", "signing primary key rejected by algorithm policy: " + err.Error()

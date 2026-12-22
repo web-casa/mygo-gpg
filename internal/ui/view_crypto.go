@@ -392,8 +392,10 @@ func (a *App) buildEncryptReq(armor bool) app.EncryptRequest {
 	if rec := strings.TrimSpace(a.textRecipient.Peek()); rec != "" {
 		req.Recipients = []string{rec}
 	}
-	if signer := a.resolveSignerSelection(a.textSigner.Peek()); signer != "" {
-		req.SignerKey = signer
+	if len(req.Recipients) > 0 || req.SymmetricPassphrase == "" {
+		if signer := a.resolveSignerSelection(a.textSigner.Peek()); signer != "" {
+			req.SignerKey = signer
+		}
 	}
 	return req
 }
