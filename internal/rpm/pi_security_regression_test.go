@@ -321,7 +321,6 @@ func TestS1P26RPMReadParsedHeaderRejectsUnknownTypeAndOverlap(t *testing.T) {
 }
 
 func TestS1P27RPMValidateSignerSemanticsCriticalNotation(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Second)
 	crit := []*packet.Notation{{Name: "unknown@example.com", Value: []byte("1"), IsCritical: true}}
 
 	// 1. Critical notation on primary self-sig.
@@ -333,9 +332,10 @@ func TestS1P27RPMValidateSignerSemanticsCriticalNotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	evalTime1 := ent1.PrimaryKey.CreationTime.Add(time.Second)
 	selfSig, _ := ent1.PrimarySelfSignature()
 	selfSig.Notations = crit
-	if st, _ := validateSignerSemantics(ent1, ent1.PrimaryKey, nil, &packet.Signature{CreationTime: now, Hash: crypto.SHA256}, now); st != "FAILED" {
+	if st, _ := validateSignerSemantics(ent1, ent1.PrimaryKey, nil, &packet.Signature{CreationTime: evalTime1, Hash: crypto.SHA256}, evalTime1); st != "FAILED" {
 		t.Fatalf("expected FAILED for critical notation on selfSig, got %s", st)
 	}
 
@@ -355,15 +355,16 @@ func TestS1P27RPMValidateSignerSemanticsCriticalNotation(t *testing.T) {
 			break
 		}
 	}
+	evalTime2 := sk.PublicKey.CreationTime.Add(time.Second)
 	sk.Sig.Notations = crit
-	if st, _ := validateSignerSemantics(ent2, sk.PublicKey, sk, &packet.Signature{CreationTime: now, Hash: crypto.SHA256}, now); st != "FAILED" {
+	if st, _ := validateSignerSemantics(ent2, sk.PublicKey, sk, &packet.Signature{CreationTime: evalTime2, Hash: crypto.SHA256}, evalTime2); st != "FAILED" {
 		t.Fatalf("expected FAILED for critical notation on subkey.Sig, got %s", st)
 	}
 
 	// 3. Critical notation on subkey embedded back-sig (0x19).
 	sk.Sig.Notations = nil
 	sk.Sig.EmbeddedSignature.Notations = crit
-	if st, _ := validateSignerSemantics(ent2, sk.PublicKey, sk, &packet.Signature{CreationTime: now, Hash: crypto.SHA256}, now); st != "FAILED" {
+	if st, _ := validateSignerSemantics(ent2, sk.PublicKey, sk, &packet.Signature{CreationTime: evalTime2, Hash: crypto.SHA256}, evalTime2); st != "FAILED" {
 		t.Fatalf("expected FAILED for critical notation on subkey.Sig.EmbeddedSignature, got %s", st)
 	}
 }
