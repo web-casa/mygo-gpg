@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -184,12 +185,21 @@ func TestPiP205RestoreWeakPasswordAndInnerMetadataMismatch(t *testing.T) {
 	raw, _ := os.ReadFile(bakPath)
 	var env Envelope
 	_ = json.Unmarshal(raw, &env)
-	dataKey, err := crypto.UnwrapKeyWithAAD(goodPass, env.DataKeyByPassword, envelopePasswordAAD(env.VaultID, env.KeyEpoch))
+	backupSalt, err := base64.StdEncoding.DecodeString(env.BackupSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRoot, err := crypto.UnwrapKeyWithAAD(goodPass, *env.RootKeyByPassword, vaultSlotAAD(env.VaultID, "password", env.KeyEpoch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroBytes(origRoot)
+	dataKey, err := deriveV2BackupDataKey(origRoot, backupSalt, env.VaultID, env.KeyEpoch, env.CommitSeq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer crypto.ZeroBytes(dataKey)
-	innerPlain, err := crypto.DecryptWithAAD(dataKey, env.Payload, envelopePayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq))
+	innerPlain, err := crypto.DecryptWithAAD(dataKey, env.Payload, envelopeV2PayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq, backupSalt, env.RootKeyByHardware))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +218,7 @@ func TestPiP205RestoreWeakPasswordAndInnerMetadataMismatch(t *testing.T) {
 			mod := baseInner
 			tc.mod(&mod)
 			modBytes, _ := json.Marshal(mod)
-			reSealed, err := crypto.EncryptWithAAD(dataKey, modBytes, envelopePayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq))
+			reSealed, err := crypto.EncryptWithAAD(dataKey, modBytes, envelopeV2PayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq, backupSalt, env.RootKeyByHardware))
 			if err != nil {
 				t.Fatal(err)
 			}

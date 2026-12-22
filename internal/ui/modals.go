@@ -53,7 +53,7 @@ func (a *App) renderModals() {
 	a.renderChangePasswordModal()
 	a.renderRotateTOTPModal()
 	a.renderRecoveryOutputModal()
-	a.renderOfflineRecoveryModal()
+	a.renderRecoverModal()
 	a.renderMigrateGPGToolsModal()
 	a.renderProfileModal()
 	a.renderDeleteConfirms()
@@ -1005,7 +1005,7 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 							}
 							mui.Button(a.tr("modal.export_github.save_env")).
 								Style(s.FontSize(11), s.Padding(4, 8)).
-								OnClick(func() { a.saveGitHubEnvFile(res.EnvFileBytes, res.EnvFileContent) })
+								OnClick(func() { a.saveGitHubEnvFile(nil, "") })
 						})
 					})
 					snippet := res.WorkflowYAML
@@ -1039,17 +1039,39 @@ func (a *App) saveGitHubEnvFile(raw []byte, fallback string) {
 		a.toastInfo(a.t("common.no_dialog_support"))
 		return
 	}
-	var data []byte
-	if len(raw) > 0 {
-		data = slices.Clone(raw)
-	} else {
-		data = []byte(fallback)
-	}
 	a.saveFileDialog(mygo.SaveDialogOptions{
 		Title:       a.t("modal.export_github.save_env"),
 		DefaultPath: "mygo-gpg-ci.env",
 		Filters:     []mygo.FileFilter{{Name: "Environment File", Extensions: []string{"env"}}},
 	}, func(dest string) {
+		var data []byte
+		if cur := a.modalExportGitHubResult.Peek(); cur != nil {
+			if len(cur.EnvFileBytes) > 0 {
+				data = slices.Clone(cur.EnvFileBytes)
+			} else if cur.EnvFileContent != "" {
+				data = []byte(cur.EnvFileContent)
+			}
+		}
+		if len(data) == 0 {
+			if len(raw) > 0 {
+				data = slices.Clone(raw)
+			} else if fallback != "" {
+				data = []byte(fallback)
+			}
+		}
+		if len(data) == 0 {
+			return
+		}
+		if a.busy.Peek() {
+			crypto.ZeroBytes(data)
+			return
+		}
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				crypto.ZeroBytes(data)
+			}
+		}()
 		a.runAsync("modal.export_github.save_env", func(_ context.Context, _ func(func())) error {
 			defer crypto.ZeroBytes(data)
 			_, err := fsutil.WriteFileAtomic(dest, data, 0o600)
@@ -1061,6 +1083,7 @@ func (a *App) saveGitHubEnvFile(raw []byte, fallback string) {
 			}
 			a.toastInfo(a.tf("modal.export_github.env_saved", dest))
 		})
+		handedOff = true
 	})
 }
 
@@ -1462,74 +1485,327 @@ func (a *App) renderRecoveryOutputModal() {
 	})
 }
 
-func (a *App) renderOfflineRecoveryModal() {
+func (a *App) renderRecoverModal() {
 	mui.Dialog(a.modalOfflineRecOpen, func(panel mui.Element) {
-		panel.Label(a.tr("modal.offline.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr("modal.recover.title")).Style(s.Width(540), s.MaxWidth(600), s.MaxHeight(520), s.Padding(20), s.Gap(10), s.Radius(14))
 
-		offKey := mui.NewSignal("")
-		newPwd1 := mui.NewSignal("")
-		newPwd2 := mui.NewSignal("")
-		formErr := mui.NewSignal("")
 		mui.OnCleanup(func() {
-			offKey.Set("")
-			newPwd1.Set("")
-			newPwd2.Set("")
+			a.clearRecoverDrafts()
 		})
 
-		mui.Text(a.tr("modal.offline.title")).Style(stTitleLG)
-		mui.Show(func() bool { return formErr.Get() != "" }, func() {
-			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
-		})
-		uiFormField(a.tr("modal.offline.key"), func() {
-			mui.TextInput(offKey).Password(true).Label(a.tr("modal.offline.key")).Style(s.Width(s.Fill))
-		})
-		uiFormField(a.tr("modal.offline.new_pass"), func() {
-			mui.TextInput(newPwd1).Password(true).Label(a.tr("modal.offline.new_pass")).Style(s.Width(s.Fill))
-		})
-		uiFormField(a.tr("modal.offline.new_pass2"), func() {
-			mui.TextInput(newPwd2).Password(true).Label(a.tr("modal.offline.new_pass2")).Style(s.Width(s.Fill))
-		})
-		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
-			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalOfflineRecOpen.Set(false) })
-			mui.PrimaryButton(a.tr("modal.offline.submit")).Disabled(a.busy).OnClick(func() {
-				if newPwd1.Peek() != newPwd2.Peek() {
-					formErr.Set(a.t("modal.init.pass_mismatch"))
-					return
-				}
-				opts := vault.OfflineRecoveryOptions{
-					OfflineRecoveryKey: strings.TrimSpace(offKey.Peek()),
-					NewPassword:        newPwd1.Peek(),
-					RotateRecoveryKey:  true,
-					ResetTOTP:          true,
-				}
-				a.runAsync("modal.offline.submit", func(ctx context.Context, post func(func())) error {
-					res, err := a.svc.RecoverWithOfflineKey(ctx, opts)
-					if err != nil {
-						return err
+		mui.Dynamic(func() {
+			st := a.status.Get()
+			mode := a.recoverMode.Get()
+			if mode != "hardware" && mode != "password_totp" && mode != "offline" {
+				mode = "offline"
+			}
+			hwDisabled := st != nil && st.Index != nil && st.Index.Settings.DisableHardwareRecovery
+			hwSlots := hardwareRecoverySlots(st)
+			curSlotID := a.recoverHWSlotID.Get()
+			if len(hwSlots) > 0 {
+				matched := false
+				for _, sl := range hwSlots {
+					if sl.SlotID == curSlotID {
+						matched = true
+						break
 					}
-					qrBmp := decodeTOTPQRBitmap(res.NewTOTPURL)
-					post(func() {
-						offKey.Set("")
-						newPwd1.Set("")
-						newPwd2.Set("")
-						a.modalOfflineRecOpen.Set(false)
-						a.recoveryOutTOTPSecret.Set(res.NewTOTPSecret)
-						a.recoveryOutTOTPURL.Set(res.NewTOTPURL)
-						a.recoveryOutTOTPBitmap.Set(qrBmp)
-						a.recoveryOutCodes.Set(res.NewRecoveryCodes)
-						a.recoveryOutOffline.Set(res.NewRecoveryKey)
-						a.modalRecoveryOutOpen.Set(true)
+				}
+				if !matched {
+					curSlotID = hwSlots[0].SlotID
+				}
+			}
+			hwAction := a.recoverHWAction.Get()
+			if hwAction != "totp_only" {
+				hwAction = "reset_password"
+			}
+
+			// Pinned Header
+			mui.Column().Style(s.Gap(8), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+				mui.Text(a.tr("modal.recover.title")).Style(stTitleLG)
+				mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+					ghChipButton(a.tr("modal.recover.mode.hardware"), mode == "hardware", func() {
+						a.recoverFormErr.Set("")
+						a.recoverMode.Set("hardware")
+						if len(hwSlots) > 0 && a.recoverHWSlotID.Peek() == "" {
+							a.recoverHWSlotID.Set(hwSlots[0].SlotID)
+						}
 					})
-					return nil
-				}, func(err error) {
-					if err != nil {
-						formErr.Set(err.Error())
-						a.toastError(err)
+					ghChipButton(a.tr("modal.recover.mode.password_totp"), mode == "password_totp", func() {
+						a.recoverFormErr.Set("")
+						if a.recoverUsername.Peek() == "" && st != nil && st.Index != nil && st.Index.Username != "" {
+							a.recoverUsername.Set(st.Index.Username)
+						}
+						a.recoverMode.Set("password_totp")
+					})
+					ghChipButton(a.tr("modal.recover.mode.offline"), mode == "offline", func() {
+						a.recoverFormErr.Set("")
+						a.recoverMode.Set("offline")
+					})
+				})
+			})
+
+			// Pinned Error Banner
+			if errMsg := a.recoverFormErr.Get(); errMsg != "" {
+				mui.Row().Style(stBannerDanger, s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+					mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+					mui.Text(errMsg).Style(s.FontSize(12), s.Grow(1))
+				})
+			}
+
+			// Scrollable Body
+			mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(340), s.Width(s.Fill)).Children(func() {
+				mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+					switch mode {
+					case "hardware":
+						if hwDisabled {
+							mui.Row().Style(stBannerWarning, s.Width(s.Fill)).Children(func() {
+								mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
+								mui.Text(a.tr("modal.recover.hw_disabled")).Style(s.FontSize(12), s.Grow(1))
+							})
+							return
+						}
+						if len(hwSlots) == 0 {
+							mui.Row().Style(stBannerWarning, s.Width(s.Fill)).Children(func() {
+								mui.Icon(lucide.Fingerprint()).Style(stIcon16)
+								mui.Text(a.tr("modal.recover.hw_no_slots")).Style(s.FontSize(12), s.Grow(1))
+							})
+							return
+						}
+						if len(hwSlots) > 1 {
+							uiFormField(a.tr("modal.recover.hw_slot_label"), func() {
+								mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+									for _, item := range hwSlots {
+										sl := item
+										ghChipButton(sl.Label, curSlotID == sl.SlotID, func() {
+											a.recoverHWSlotID.Set(sl.SlotID)
+										})
+									}
+								})
+							})
+						}
+						uiFormField(a.tr("modal.recover.hw_action_label"), func() {
+							mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+								ghChipButton(a.tr("modal.recover.hw_action.reset_password"), hwAction == "reset_password", func() {
+									a.recoverFormErr.Set("")
+									a.recoverHWAction.Set("reset_password")
+								})
+								ghChipButton(a.tr("modal.recover.hw_action.totp_only"), hwAction == "totp_only", func() {
+									a.recoverFormErr.Set("")
+									a.recoverHWAction.Set("totp_only")
+								})
+							})
+						})
+						if hwAction == "reset_password" {
+							uiFormField(a.tr("modal.offline.new_pass"), func() {
+								mui.TextInput(a.recoverNewPwd1).Password(true).Label(a.tr("modal.offline.new_pass")).Style(s.Width(s.Fill))
+							})
+							uiFormField(a.tr("modal.offline.new_pass2"), func() {
+								mui.TextInput(a.recoverNewPwd2).Password(true).Label(a.tr("modal.offline.new_pass2")).Style(s.Width(s.Fill))
+							})
+							uiCheckboxRow(a.recoverHWResetTOTP, a.tr("modal.recover.reset_totp"))
+							mui.Row().Style(stBannerAccent, s.Width(s.Fill)).Children(func() {
+								mui.Icon(lucide.Info()).Style(stIcon16)
+								mui.Text(a.tr("modal.recover.hw_reset_pw_note")).Style(s.FontSize(12), s.Grow(1))
+							})
+						} else {
+							mui.Row().Style(stBannerAccent, s.Width(s.Fill)).Children(func() {
+								mui.Icon(lucide.Fingerprint()).Style(stIcon16)
+								mui.Text(a.tr("modal.recover.hw_totp_only_note")).Style(s.FontSize(12), s.Grow(1))
+							})
+						}
+
+					case "password_totp":
+						mui.Text(a.tr("modal.recover.pw_totp_desc")).Style(stMuted)
+						if st != nil && st.Index != nil && st.Index.Settings.HighSecurityPerOp {
+							mui.Row().Style(stBannerAccent, s.Width(s.Fill)).Children(func() {
+								mui.Icon(lucide.Fingerprint()).Style(stIcon16)
+								mui.Text(a.tr("modal.recover.password_totp_highsec_hint")).Style(s.FontSize(12), s.Grow(1))
+							})
+						}
+						uiFormField(a.tr("overview.unlock.username"), func() {
+							mui.TextInput(a.recoverUsername).Label(a.tr("overview.unlock.username")).Style(s.Width(s.Fill))
+						})
+						uiFormField(a.tr("overview.unlock.password"), func() {
+							mui.TextInput(a.recoverCurPass).Password(true).Label(a.tr("overview.unlock.password")).Style(s.Width(s.Fill))
+						})
+						uiFormField(a.tr("overview.unlock.recovery"), func() {
+							mui.TextInput(a.recoverCode).Password(true).Placeholder("XXXX-XXXX-XXXX-XXXX").Label(a.tr("overview.unlock.recovery")).Style(s.Width(s.Fill), s.Font("monospace"))
+						})
+
+					default: // "offline"
+						uiFormField(a.tr("modal.offline.key"), func() {
+							mui.TextInput(a.recoverOffKey).Password(true).Label(a.tr("modal.offline.key")).Style(s.Width(s.Fill))
+						})
+						uiFormField(a.tr("modal.offline.new_pass"), func() {
+							mui.TextInput(a.recoverNewPwd1).Password(true).Label(a.tr("modal.offline.new_pass")).Style(s.Width(s.Fill))
+						})
+						uiFormField(a.tr("modal.offline.new_pass2"), func() {
+							mui.TextInput(a.recoverNewPwd2).Password(true).Label(a.tr("modal.offline.new_pass2")).Style(s.Width(s.Fill))
+						})
+						uiCheckboxRow(a.recoverOffRotateKey, a.tr("modal.recover.rotate_offline_key"))
+						uiCheckboxRow(a.recoverOffResetTOTP, a.tr("modal.recover.reset_totp"))
 					}
+				})
+			})
+
+			// Pinned Footer
+			submitKey := "modal.offline.submit"
+			submitDisabled := a.busy.Get()
+			switch mode {
+			case "hardware":
+				submitKey = "modal.recover.submit_hw"
+				if hwDisabled || len(hwSlots) == 0 {
+					submitDisabled = true
+				}
+			case "password_totp":
+				submitKey = "modal.recover.submit_totp"
+			}
+
+			mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+				mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() {
+					a.clearRecoverDrafts()
+					a.modalOfflineRecOpen.Set(false)
+				})
+				mui.PrimaryButton(a.tr(submitKey)).Disabled(submitDisabled).OnClick(func() {
+					a.submitRecoverModal()
 				})
 			})
 		})
 	})
+}
+
+func (a *App) submitRecoverModal() {
+	mode := a.recoverMode.Peek()
+	if mode != "hardware" && mode != "password_totp" && mode != "offline" {
+		mode = "offline"
+	}
+	a.recoverFormErr.Set("")
+
+	showResult := func(res *vault.OfflineRecoveryResult) {
+		qrBmp := decodeTOTPQRBitmap(res.NewTOTPURL)
+		hasSecrets := res.NewTOTPSecret != "" || res.NewTOTPURL != "" || res.NewRecoveryKey != "" || len(res.NewRecoveryCodes) > 0
+		a.clearRecoverDrafts()
+		a.modalOfflineRecOpen.Set(false)
+		if hasSecrets {
+			a.recoveryOutTOTPSecret.Set(res.NewTOTPSecret)
+			a.recoveryOutTOTPURL.Set(res.NewTOTPURL)
+			a.recoveryOutTOTPBitmap.Set(qrBmp)
+			a.recoveryOutCodes.Set(res.NewRecoveryCodes)
+			a.recoveryOutOffline.Set(res.NewRecoveryKey)
+			a.modalRecoveryOutOpen.Set(true)
+		} else {
+			a.toastInfo(a.t("modal.recover.success"))
+		}
+	}
+
+	switch mode {
+	case "hardware":
+		st := a.status.Peek()
+		if st != nil && st.Index != nil && st.Index.Settings.DisableHardwareRecovery {
+			a.recoverFormErr.Set(a.t("modal.recover.hw_disabled"))
+			return
+		}
+		hwSlots := hardwareRecoverySlots(st)
+		if len(hwSlots) == 0 {
+			a.recoverFormErr.Set(a.t("modal.recover.hw_no_slots"))
+			return
+		}
+		slotID := a.recoverHWSlotID.Peek()
+		if slotID == "" {
+			slotID = hwSlots[0].SlotID
+		}
+		action := a.recoverHWAction.Peek()
+		opts := vault.HardwareRecoveryOptions{
+			SlotID: slotID,
+		}
+		if action == "totp_only" {
+			opts.ResetPassword = false
+			opts.NewPassword = ""
+			opts.ResetTOTP = true
+			opts.RotateRecoveryKey = false
+		} else {
+			np1 := a.recoverNewPwd1.Peek()
+			np2 := a.recoverNewPwd2.Peek()
+			if len(np1) < 12 {
+				a.recoverFormErr.Set(a.t("modal.recover.new_pass_required"))
+				return
+			}
+			if np1 != np2 {
+				a.recoverFormErr.Set(a.t("modal.init.pass_mismatch"))
+				return
+			}
+			opts.ResetPassword = true
+			opts.NewPassword = np1
+			opts.ResetTOTP = a.recoverHWResetTOTP.Peek()
+			opts.RotateRecoveryKey = true
+		}
+		a.runAsync("modal.recover.submit_hw", func(ctx context.Context, post func(func())) error {
+			res, err := a.svc.RecoverWithHardware(ctx, opts)
+			if err != nil {
+				return err
+			}
+			post(func() { showResult(res) })
+			return nil
+		}, func(err error) {
+			if err != nil {
+				a.recoverFormErr.Set(err.Error())
+				a.toastError(err)
+			}
+		})
+
+	case "password_totp":
+		user := strings.TrimSpace(a.recoverUsername.Peek())
+		pw := a.recoverCurPass.Peek()
+		code := strings.TrimSpace(a.recoverCode.Peek())
+		if pw == "" {
+			a.recoverFormErr.Set(a.t("modal.recover.pw_required"))
+			return
+		}
+		if code == "" {
+			a.recoverFormErr.Set(a.t("modal.recover.code_required"))
+			return
+		}
+		a.runAsync("modal.recover.submit_totp", func(ctx context.Context, post func(func())) error {
+			res, err := a.svc.RecoverTOTPWithPassword(ctx, user, pw, code)
+			if err != nil {
+				return err
+			}
+			post(func() { showResult(res) })
+			return nil
+		}, func(err error) {
+			if err != nil {
+				a.recoverFormErr.Set(err.Error())
+				a.toastError(err)
+			}
+		})
+
+	default: // "offline"
+		np1 := a.recoverNewPwd1.Peek()
+		np2 := a.recoverNewPwd2.Peek()
+		if np1 != np2 {
+			a.recoverFormErr.Set(a.t("modal.init.pass_mismatch"))
+			return
+		}
+		opts := vault.OfflineRecoveryOptions{
+			OfflineRecoveryKey: strings.TrimSpace(a.recoverOffKey.Peek()),
+			NewPassword:        np1,
+			RotateRecoveryKey:  a.recoverOffRotateKey.Peek(),
+			ResetTOTP:          a.recoverOffResetTOTP.Peek(),
+		}
+		a.runAsync("modal.offline.submit", func(ctx context.Context, post func(func())) error {
+			res, err := a.svc.RecoverWithOfflineKey(ctx, opts)
+			if err != nil {
+				return err
+			}
+			post(func() { showResult(res) })
+			return nil
+		}, func(err error) {
+			if err != nil {
+				a.recoverFormErr.Set(err.Error())
+				a.toastError(err)
+			}
+		})
+	}
 }
 
 func (a *App) renderMigrateGPGToolsModal() {

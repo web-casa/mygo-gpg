@@ -17,6 +17,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/backup"
 	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/prompt"
 	"github.com/web-casa/mygo-gpg/internal/rpm"
@@ -1264,40 +1265,125 @@ func (rc *rootContext) newAPTCmd() *cobra.Command {
 
 // ---- backup & migrate ----
 
+type backupExportResponse struct {
+	Path            string    `json:"path"`
+	ExportedAt      time.Time `json:"exported_at"`
+	VaultID         string    `json:"vault_id"`
+	KeyCount        int       `json:"key_count"`
+	EnvelopeVersion int       `json:"envelope_version"`
+	HWSlotsIncluded int       `json:"hw_slots_included"`
+	Warnings        []string  `json:"warnings,omitempty"`
+}
+
+func newBackupExportResponse(res *backup.ExportResult) backupExportResponse {
+	return backupExportResponse{
+		Path:            res.Path,
+		ExportedAt:      res.ExportedAt,
+		VaultID:         res.VaultID,
+		KeyCount:        res.KeyCount,
+		EnvelopeVersion: res.EnvelopeVersion,
+		HWSlotsIncluded: res.HardwareSlotsIncluded,
+		Warnings:        res.Warnings,
+	}
+}
+
+func hasAvailableHardwareSlot(st *app.Status, reg *hwunlock.Registry) bool {
+	if st == nil || !st.Initialized || st.Index == nil || reg == nil {
+		return false
+	}
+	for _, sl := range st.Index.HardwareSlots {
+		if sl.TrustTier != hwunlock.TrustTierHardware {
+			continue
+		}
+		p, err := reg.Get(sl.Kind)
+		if err == nil && p.TrustTier() == hwunlock.TrustTierHardware {
+			return true
+		}
+	}
+	return false
+}
+
 func (rc *rootContext) newBackupCmd() *cobra.Command {
 	backupCmd := &cobra.Command{
 		Use:   "backup",
-		Short: "Export and restore single-file .mygogpg encrypted Vault backups",
+		Short: "Export, inspect, and restore single-file .mygogpg encrypted Vault backups",
 	}
 
 	var overwriteBackup bool
+	var exportAuth, exportSlot string
 	expBakCmd := &cobra.Command{
 		Use:   "export <output.mygogpg>",
-		Short: "Export an encrypted .mygogpg backup (verifies password, TOTP, and offline recovery key)",
+		Short: "Export an encrypted .mygogpg backup using hardware Passkey, password + TOTP/recovery code, or offline recovery key",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			authChoice := strings.ToLower(strings.TrimSpace(exportAuth))
+			if authChoice == "" {
+				authChoice = "auto"
+			}
+			switch authChoice {
+			case "auto", "hardware", "password", "offline":
+			default:
+				return rc.emitFail(nil, fmt.Errorf("unsupported export auth mode %q (expected auto, hardware, password, or offline)", exportAuth), nil)
+			}
+			slotID := strings.TrimSpace(exportSlot)
+			if slotID != "" && authChoice != "auto" && authChoice != "hardware" {
+				return rc.emitFail(nil, errors.New("--slot can only be used with --auth hardware or --auth auto"), nil)
+			}
+
 			svc, err := rc.openService()
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			pw, err := prompt.ReadSecretContext(cmd.Context(), "Vault master password")
+
+			resolvedAuth := authChoice
+			if resolvedAuth == "auto" {
+				if slotID != "" {
+					resolvedAuth = "hardware"
+				} else {
+					st, err := svc.Status()
+					if err != nil {
+						return rc.emitFail(nil, err, nil)
+					}
+					if hasAvailableHardwareSlot(st, svc.HWRegistry()) {
+						resolvedAuth = "hardware"
+					} else {
+						resolvedAuth = "password"
+					}
+				}
+			}
+
+			opts := backup.ExportOptions{
+				OutputPath: args[0],
+				Overwrite:  overwriteBackup,
+			}
+			switch resolvedAuth {
+			case "hardware":
+				opts.AuthMode = backup.ExportAuthHardware
+				opts.HardwareSlotID = slotID
+			case "password":
+				opts.AuthMode = backup.ExportAuthPassword
+				opts.Password, err = prompt.ReadSecretContext(cmd.Context(), "Vault master password")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				opts.SecondFactor, err = prompt.ReadSecretContext(cmd.Context(), "TOTP or recovery code")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+			case "offline":
+				opts.AuthMode = backup.ExportAuthOfflineKey
+				opts.OfflineRecoveryKey, err = prompt.ReadSecretContext(cmd.Context(), "Offline recovery key")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+			}
+
+			res, err := svc.ExportBackup(cmd.Context(), opts)
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			totpCode, err := prompt.ReadSecretContext(cmd.Context(), "TOTP 6-digit code")
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			recKey, err := prompt.ReadSecretContext(cmd.Context(), "Offline recovery key")
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			res, err := svc.ExportBackup(cmd.Context(), pw, totpCode, recKey, args[0], overwriteBackup)
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(res, func(w io.Writer) {
-				writef(w, "Exported vault backup to %s (%d keys)\n", res.Path, res.KeyCount)
+			return rc.emitOK(newBackupExportResponse(res), func(w io.Writer) {
+				writef(w, "Exported vault backup to %s (%d keys, v%d, hw_slots_included=%d)\n", res.Path, res.KeyCount, res.EnvelopeVersion, res.HardwareSlotsIncluded)
 				for _, warn := range res.Warnings {
 					writef(w, "Warning: %s\n", warn)
 				}
@@ -1305,22 +1391,85 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 		},
 	}
 	expBakCmd.Flags().BoolVar(&overwriteBackup, "overwrite", false, "Allow overwriting an existing backup file")
+	expBakCmd.Flags().StringVar(&exportAuth, "auth", "auto", "Export authentication mode: auto, hardware, password, or offline")
+	expBakCmd.Flags().StringVar(&exportSlot, "slot", "", "Optional hardware slot ID or label (--auth hardware)")
 	backupCmd.AddCommand(expBakCmd)
 
-	var mode string
+	inspectCmd := &cobra.Command{
+		Use:   "inspect <backup.mygogpg>",
+		Short: "Inspect non-sensitive metadata and available restore methods of a .mygogpg backup",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			svc, err := rc.openService()
+			if err != nil {
+				return rc.emitFail(nil, err, nil)
+			}
+			res, err := svc.InspectBackup(args[0])
+			if err != nil {
+				return rc.emitFail(nil, err, nil)
+			}
+			return rc.emitOK(res, func(w io.Writer) {
+				writef(w, "Format:      %s (v%d)\n", res.Format, res.Version)
+				writef(w, "Vault ID:    %s\n", res.VaultID)
+				if res.ProfileName != "" {
+					writef(w, "Profile:     %s\n", res.ProfileName)
+				}
+				writef(w, "Username:    %s\n", res.Username)
+				writef(w, "Exported At: %s\n", res.ExportedAt.Format(time.RFC3339))
+				var methods []string
+				if res.SupportsPassword {
+					methods = append(methods, "password")
+				}
+				if res.SupportsOfflineKey {
+					methods = append(methods, "offline_recovery_key")
+				}
+				if res.SupportsHardware {
+					methods = append(methods, "hardware")
+				}
+				if len(methods) == 0 {
+					methods = append(methods, "none")
+				}
+				writef(w, "Restore Via: %s\n", strings.Join(methods, ", "))
+				if len(res.HardwareSlots) > 0 {
+					writeLine(w, "Hardware Slots:")
+					for _, sl := range res.HardwareSlots {
+						writef(w, "  - %s  label=%q  kind=%s  trust_tier=%s\n", sl.SlotID, sl.Label, sl.Kind, sl.TrustTier)
+					}
+				}
+			})
+		},
+	}
+	backupCmd.AddCommand(inspectCmd)
+
+	var mode, restoreSlot string
 	var rotateRec, resetTOTP, forceOverwrite bool
 	restoreCmd := &cobra.Command{
 		Use:   "restore <backup.mygogpg>",
-		Short: "Restore a Vault from a .mygogpg backup (normal, recovery_code, or offline_recovery_key)",
+		Short: "Restore a Vault from a .mygogpg backup (normal, recovery_code, offline_recovery_key, or hardware)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			restoreMode := backup.RestoreMode(strings.ToLower(strings.TrimSpace(mode)))
+			if restoreMode == "" {
+				restoreMode = backup.ModeNormal
+			}
+			switch restoreMode {
+			case backup.ModeNormal, backup.ModeRecovery, backup.ModeOfflineRoot, backup.ModeHardware:
+			default:
+				return rc.emitFail(nil, fmt.Errorf("unsupported restore mode %q (expected normal, recovery_code, offline_recovery_key, or hardware)", mode), nil)
+			}
+			slotID := strings.TrimSpace(restoreSlot)
+			if slotID != "" && restoreMode != backup.ModeHardware {
+				return rc.emitFail(nil, errors.New("--slot can only be used with --mode hardware"), nil)
+			}
+
 			svc, err := rc.openService()
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
 			opts := backup.RestoreOptions{
 				BackupPath:             args[0],
-				Mode:                   backup.RestoreMode(mode),
+				Mode:                   restoreMode,
+				HardwareSlotID:         slotID,
 				RotateRecoveryKey:      rotateRec,
 				ResetTOTP:              resetTOTP,
 				UpdateBackupIfWritable: true,
@@ -1332,6 +1481,15 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
+				opts.NewPassword, err = prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm new master password")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+			case backup.ModeHardware:
+				if cmd.Flags().Changed("rotate-recovery-key") && !rotateRec {
+					return rc.emitFail(nil, errors.New("hardware backup restore rotates the vault root key and always issues a new offline recovery key; omit --rotate-recovery-key=false"), nil)
+				}
+				opts.RotateRecoveryKey = true
 				opts.NewPassword, err = prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm new master password")
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
@@ -1355,15 +1513,28 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 				if res.NewOfflineKey != "" {
 					writef(w, "New Offline Recovery Key: %s\n", res.NewOfflineKey)
 				}
+				if res.NewTOTPSecret != "" {
+					writef(w, "New TOTP Secret: %s\n", res.NewTOTPSecret)
+				}
+				if res.NewTOTPURL != "" {
+					writef(w, "New TOTP URL: %s\n", res.NewTOTPURL)
+				}
+				if len(res.NewRecoveryCodes) > 0 {
+					writeLine(w, "New Single-Use Recovery Codes:")
+					for _, c := range res.NewRecoveryCodes {
+						writef(w, "  %s\n", c)
+					}
+				}
 				for _, warn := range res.Warnings {
 					writef(w, "Warning: %s\n", warn)
 				}
 			})
 		},
 	}
-	restoreCmd.Flags().StringVar(&mode, "mode", string(backup.ModeNormal), "Restore mode: normal, recovery_code, offline_recovery_key")
-	restoreCmd.Flags().BoolVar(&rotateRec, "rotate-recovery-key", true, "Rotate offline recovery key on offline restore")
-	restoreCmd.Flags().BoolVar(&resetTOTP, "reset-totp", false, "Reset TOTP on offline restore")
+	restoreCmd.Flags().StringVar(&mode, "mode", string(backup.ModeNormal), "Restore mode: normal, recovery_code, offline_recovery_key, or hardware")
+	restoreCmd.Flags().StringVar(&restoreSlot, "slot", "", "Optional hardware slot ID or label (--mode hardware)")
+	restoreCmd.Flags().BoolVar(&rotateRec, "rotate-recovery-key", true, "Rotate offline recovery key on offline or hardware restore")
+	restoreCmd.Flags().BoolVar(&resetTOTP, "reset-totp", false, "Reset TOTP on offline or hardware restore")
 	restoreCmd.Flags().BoolVar(&forceOverwrite, "force", false, "Allow overwriting an already-initialized target vault")
 	backupCmd.AddCommand(restoreCmd)
 

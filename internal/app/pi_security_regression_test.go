@@ -299,7 +299,13 @@ func TestPIP210PIP212HardwareCleanupAndHighSecChangePassword(t *testing.T) {
 	// PI-P2-10c: RestoreBackup cleans up enrolled slot3 via provider.Remove.
 	bakPath := filepath.Join(t.TempDir(), "vault.mygogpg")
 	code, _ := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
-	if _, err := svc.ExportBackup(ctx, "FourthMasterPass#2026!", code, recRes.NewRecoveryKey, bakPath, false); err != nil {
+	if _, err := svc.ExportBackup(ctx, backup.ExportOptions{
+		Password:           "FourthMasterPass#2026!",
+		TOTPCode:           code,
+		OfflineRecoveryKey: recRes.NewRecoveryKey,
+		OutputPath:         bakPath,
+		Overwrite:          false,
+	}); err != nil {
 		t.Fatalf("ExportBackup: %v", err)
 	}
 	slot3, err := svc.EnrollHardwareSlot(ctx, hw.Kind(), "HW-3")
@@ -352,7 +358,13 @@ func TestPIP213PIP214CanceledContextAbortsMutations(t *testing.T) {
 
 	outBak := filepath.Join(t.TempDir(), "should-not-exist.mygogpg")
 	code, _ := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
-	if _, err := svc.ExportBackup(canceledCtx, "StrongMasterPass#2026!", code, initRes.OfflineRecoveryKey, outBak, false); !errors.Is(err, context.Canceled) {
+	if _, err := svc.ExportBackup(canceledCtx, backup.ExportOptions{
+		Password:           "StrongMasterPass#2026!",
+		TOTPCode:           code,
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
+		OutputPath:         outBak,
+		Overwrite:          false,
+	}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("PI-P2-13: expected ExportBackup to return context.Canceled, got %v", err)
 	}
 	if _, err := os.Stat(outBak); !os.IsNotExist(err) {

@@ -968,6 +968,255 @@ func (s *Service) RecoverWithOfflineKey(ctx context.Context, opts vault.OfflineR
 	return res, nil
 }
 
+func (s *Service) matchHardwareSlot(snap *vault.Snapshot, slotID string) (hwunlock.HardwareSlot, bool) {
+	if snap == nil {
+		return hwunlock.HardwareSlot{}, false
+	}
+	for _, slot := range snap.State.HardwareSlots {
+		if slotID != "" && slot.SlotID != slotID && !strings.EqualFold(slot.Label, slotID) {
+			continue
+		}
+		if slot.TrustTier != hwunlock.TrustTierHardware {
+			continue
+		}
+		if s.hwRegistry != nil {
+			p, err := s.hwRegistry.Get(slot.Kind)
+			if err != nil || p.TrustTier() != hwunlock.TrustTierHardware {
+				continue
+			}
+		}
+		return slot, true
+	}
+	return hwunlock.HardwareSlot{}, false
+}
+
+func (s *Service) intentDisplayForBackupSlot(slots []vault.HardwareSlotSummary, slotID string) string {
+	for _, slot := range slots {
+		if slotID != "" && slot.SlotID != slotID && !strings.EqualFold(slot.Label, slotID) {
+			continue
+		}
+		if slot.TrustTier != hwunlock.TrustTierHardware {
+			continue
+		}
+		if s.hwRegistry != nil {
+			p, err := s.hwRegistry.Get(slot.Kind)
+			if err != nil || p.TrustTier() != hwunlock.TrustTierHardware {
+				continue
+			}
+		}
+		return s.intentDisplayForKind(slot.Kind, true)
+	}
+	return s.intentDisplayForKind("", false)
+}
+
+func effectiveExportAuthMode(opts backup.ExportOptions) backup.ExportAuthMode {
+	if opts.AuthMode != backup.ExportAuthAuto {
+		return opts.AuthMode
+	}
+	switch {
+	case opts.HardwareSlotID != "" || (opts.Password == "" && opts.OfflineRecoveryKey == ""):
+		return backup.ExportAuthHardware
+	case opts.Password == "" && opts.OfflineRecoveryKey != "":
+		return backup.ExportAuthOfflineKey
+	default:
+		return backup.ExportAuthPassword
+	}
+}
+
+func (s *Service) RecoverWithHardware(ctx context.Context, opts vault.HardwareRecoveryOptions) (*vault.OfflineRecoveryResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.Lock()
+	_, store, err := s.ensureActiveStoreLocked()
+	gen := s.sessionGen
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	snap, snapErr := store.ReadSnapshot()
+	account := ""
+	if snapErr == nil {
+		account = snap.State.Username
+	}
+	hwIntent := formatOpIntent("Recover vault via hardware Passkey", account, "", "")
+	hwIntentDisplay := "none"
+	matchedSlotID := ""
+	wantPasswordReset := opts.ResetPassword || opts.NewPassword != ""
+	willPrompt := snapErr == nil &&
+		!snap.State.Settings.DisableHardwareRecovery &&
+		(wantPasswordReset || opts.ResetTOTP) &&
+		(!wantPasswordReset || len(opts.NewPassword) >= 12)
+	if willPrompt {
+		if slot, ok := s.matchHardwareSlot(snap, opts.SlotID); ok {
+			matchedSlotID = slot.SlotID
+			hwIntentDisplay = s.intentDisplayForKind(slot.Kind, true)
+		} else {
+			hwIntentDisplay = s.intentDisplayForKind("", false)
+		}
+		s.notifyIntent(hwIntent)
+		defer s.notifyIntent("")
+	}
+
+	res, err := store.RecoverWithHardware(ctx, s.hwRegistry, opts)
+	if err != nil {
+		s.auditLog(store, account, "vault.recover_hardware", "error", map[string]string{
+			"reset_password":      fmt.Sprintf("%t", wantPasswordReset),
+			"reset_totp":          fmt.Sprintf("%t", opts.ResetTOTP),
+			"rotate_recovery_key": fmt.Sprintf("%t", opts.RotateRecoveryKey),
+			"intent":              hwIntent,
+			"intent_display":      hwIntentDisplay,
+			"error":               err.Error(),
+		})
+		return nil, err
+	}
+	defer func() {
+		crypto.ZeroBytes(res.RootKey)
+		res.RootKey = nil
+	}()
+
+	s.mu.Lock()
+	if s.sessionGen == gen && s.activeStore == store {
+		s.lockLocked()
+		s.unlocked = true
+		setCopy := res.Snapshot.State.Settings
+		s.authSettings = &setCopy
+		idxCopy := res.Snapshot.Index
+		s.index = &idxCopy
+		s.lastActivity = time.Now().UTC()
+		if res.Snapshot.State.Settings.HighSecurityPerOp {
+			s.highSecMode = true
+			s.highSecSlotID = matchedSlotID
+			s.rootKey = nil
+		} else {
+			s.highSecMode = false
+			s.rootKey = make([]byte, len(res.RootKey))
+			copy(s.rootKey, res.RootKey)
+		}
+	}
+	s.mu.Unlock()
+
+	s.auditLog(store, res.Snapshot.State.Username, "vault.recover_hardware", "ok", map[string]string{
+		"reset_password":       fmt.Sprintf("%t", wantPasswordReset),
+		"reset_totp":           fmt.Sprintf("%t", opts.ResetTOTP),
+		"rotate_recovery_key":  fmt.Sprintf("%t", opts.RotateRecoveryKey),
+		"key_epoch":            fmt.Sprintf("%d", res.Snapshot.State.KeyEpoch),
+		"invalidated_hw_slots": fmt.Sprintf("%d", len(res.InvalidatedHWSlots)),
+		"intent":               hwIntent,
+		"intent_display":       hwIntentDisplay,
+	})
+	return res, nil
+}
+
+func (s *Service) RecoverTOTPWithPassword(ctx context.Context, username, password, recoveryCode string) (*vault.OfflineRecoveryResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.Lock()
+	_, store, err := s.ensureActiveStoreLocked()
+	gen := s.sessionGen
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	totpIntent := formatOpIntent("Reset vault TOTP (High-Security Per-Op)", username, "", "")
+	totpIntentDisplay := "none"
+	matchedSlotID := ""
+	if snap, snapErr := store.ReadSnapshot(); snapErr == nil && snap.State.Settings.HighSecurityPerOp {
+		totpIntent = formatOpIntent("Reset vault TOTP (High-Security Per-Op)", snap.State.Username, "", "")
+		errDisplay := s.intentDisplayForKind("", false)
+		if slot, ok := s.matchHardwareSlot(snap, ""); ok {
+			errDisplay = s.intentDisplayForKind(slot.Kind, true)
+		}
+		s.notifyIntent(totpIntent)
+		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, "", "Reset vault TOTP (High-Security Per-Op)", true)
+		s.notifyIntent("")
+		if hwErr != nil {
+			s.auditLog(store, snap.State.Username, "vault.recover_totp", "error", map[string]string{
+				"intent":         totpIntent,
+				"intent_display": errDisplay,
+				"error":          hwErr.Error(),
+			})
+			return nil, hwErr
+		}
+		if hwRes.UsedHardwareSlot != nil {
+			matchedSlotID = hwRes.UsedHardwareSlot.SlotID
+			totpIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
+		} else {
+			totpIntentDisplay = s.intentDisplayForKind("", false)
+		}
+		crypto.ZeroBytes(hwRes.RootKey)
+		hwRes.RootKey = nil
+		hwRes.Payload = nil
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	} else if snapErr != nil && !errors.Is(snapErr, vault.ErrVaultNotInitialized) {
+		s.auditLog(store, username, "vault.recover_totp", "error", map[string]string{
+			"intent_display": totpIntentDisplay,
+			"error":          snapErr.Error(),
+		})
+		return nil, snapErr
+	}
+
+	res, err := store.RecoverTOTPWithPasswordContext(ctx, username, password, recoveryCode)
+	if err != nil {
+		details := map[string]string{
+			"intent_display": totpIntentDisplay,
+			"error":          err.Error(),
+		}
+		if totpIntentDisplay != "none" {
+			details["intent"] = totpIntent
+		}
+		s.auditLog(store, username, "vault.recover_totp", "error", details)
+		return nil, err
+	}
+	defer func() {
+		crypto.ZeroBytes(res.RootKey)
+		res.RootKey = nil
+	}()
+
+	s.mu.Lock()
+	if s.sessionGen == gen && s.activeStore == store {
+		s.lockLocked()
+		s.unlocked = true
+		setCopy := res.Snapshot.State.Settings
+		s.authSettings = &setCopy
+		idxCopy := res.Snapshot.Index
+		s.index = &idxCopy
+		s.lastActivity = time.Now().UTC()
+		if res.Snapshot.State.Settings.HighSecurityPerOp {
+			s.highSecMode = true
+			s.highSecSlotID = matchedSlotID
+			s.rootKey = nil
+		} else {
+			s.highSecMode = false
+			s.rootKey = make([]byte, len(res.RootKey))
+			copy(s.rootKey, res.RootKey)
+		}
+	}
+	s.mu.Unlock()
+
+	okDetails := map[string]string{
+		"key_epoch":      fmt.Sprintf("%d", res.Snapshot.State.KeyEpoch),
+		"high_sec":       fmt.Sprintf("%t", res.Snapshot.State.Settings.HighSecurityPerOp),
+		"intent_display": totpIntentDisplay,
+	}
+	if totpIntentDisplay != "none" {
+		okDetails["intent"] = totpIntent
+	}
+	s.auditLog(store, res.Snapshot.State.Username, "vault.recover_totp", "ok", okDetails)
+	return res, nil
+}
+
 type PendingTOTPRotation struct {
 	ExpectedCommitSeq uint64 `json:"expected_commit_seq"`
 	Secret            string `json:"secret"`
@@ -1035,8 +1284,9 @@ func (s *Service) UpdateSettings(ctx context.Context, settings vault.VaultSettin
 		}
 		out = newSnap.State.Settings
 		s.auditLog(store, snap.State.Username, "vault.update_settings", "ok", map[string]string{
-			"high_security_per_op": fmt.Sprintf("%t", out.HighSecurityPerOp),
-			"auto_lock_minutes":    fmt.Sprintf("%d", out.AutoLockMinutes),
+			"high_security_per_op":      fmt.Sprintf("%t", out.HighSecurityPerOp),
+			"disable_hardware_recovery": fmt.Sprintf("%t", out.DisableHardwareRecovery),
+			"auto_lock_minutes":         fmt.Sprintf("%d", out.AutoLockMinutes),
 		})
 		return nil
 	})
@@ -1101,7 +1351,11 @@ func (s *Service) RemoveHardwareSlot(ctx context.Context, slotID string, comprom
 
 // ---- Backup, Restore & Legacy Migration ----
 
-func (s *Service) ExportBackup(ctx context.Context, password, totpCode, offlineRecoveryKey, outputPath string, overwrite bool) (*backup.ExportResult, error) {
+func (s *Service) InspectBackup(backupPath string) (*backup.InspectResult, error) {
+	return backup.Inspect(backupPath)
+}
+
+func (s *Service) ExportBackup(ctx context.Context, opts backup.ExportOptions) (*backup.ExportResult, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -1112,14 +1366,52 @@ func (s *Service) ExportBackup(ctx context.Context, password, totpCode, offlineR
 	if err != nil {
 		return nil, err
 	}
-	exportIntent := formatOpIntent("Export vault backup", filepath.Base(outputPath), "", "")
+
+	opts.Context = ctx
+	opts.HardwareRegistry = s.hwRegistry
+	opts.Store = store
+	opts.DataRootDir = s.profiles.DataDir()
+	opts.ProfileName = prof.Name
+
+	authMode := effectiveExportAuthMode(opts)
+	usesHardware := authMode == backup.ExportAuthHardware
+	snap, snapErr := store.ReadSnapshot()
+	account := ""
+	highSec := false
+	if snapErr == nil {
+		account = snap.State.Username
+		highSec = snap.State.Settings.HighSecurityPerOp
+	}
+
+	exportIntent := formatOpIntent("Export encrypted vault backup", filepath.Base(opts.OutputPath), "", "")
 	exportIntentDisplay := "session_cached"
-	if snap, sErr := store.ReadSnapshot(); sErr == nil && snap.State.Settings.HighSecurityPerOp {
+	if usesHardware {
+		if opts.HardwareSlotID == "" && highSec {
+			opts.HardwareSlotID = hwSlotID
+		}
+		if slot, ok := s.matchHardwareSlot(snap, opts.HardwareSlotID); ok {
+			exportIntentDisplay = s.intentDisplayForKind(slot.Kind, true)
+		} else {
+			exportIntentDisplay = s.intentDisplayForKind("", false)
+		}
+		s.notifyIntent(exportIntent)
+		defer s.notifyIntent("")
+	} else if highSec {
+		errDisplay := s.intentDisplayForKind("", false)
+		if slot, ok := s.matchHardwareSlot(snap, hwSlotID); ok {
+			errDisplay = s.intentDisplayForKind(slot.Kind, true)
+		}
 		s.notifyIntent(exportIntent)
 		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, exportIntent, true)
 		s.notifyIntent("")
 		if hwErr != nil {
-			s.auditLog(store, snap.State.Username, "backup.export", "error", map[string]string{"intent": exportIntent, "error": hwErr.Error()})
+			s.auditLog(store, account, "backup.export", "error", map[string]string{
+				"output":         filepath.Base(opts.OutputPath),
+				"auth_mode":      string(authMode),
+				"intent":         exportIntent,
+				"intent_display": errDisplay,
+				"error":          hwErr.Error(),
+			})
 			return nil, hwErr
 		}
 		if hwRes.UsedHardwareSlot != nil {
@@ -1134,24 +1426,26 @@ func (s *Service) ExportBackup(ctx context.Context, password, totpCode, offlineR
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	res, err := backup.Export(backup.ExportOptions{
-		Store:              store,
-		DataRootDir:        s.profiles.DataDir(),
-		ProfileName:        prof.Name,
-		Password:           password,
-		TOTPCode:           totpCode,
-		OfflineRecoveryKey: offlineRecoveryKey,
-		OutputPath:         outputPath,
-		Overwrite:          overwrite,
-	})
+
+	res, err := backup.Export(opts)
 	if err != nil {
-		s.auditLog(store, "", "backup.export", "error", map[string]string{"intent": exportIntent, "intent_display": exportIntentDisplay, "error": err.Error()})
+		s.auditLog(store, account, "backup.export", "error", map[string]string{
+			"output":         filepath.Base(opts.OutputPath),
+			"auth_mode":      string(authMode),
+			"intent":         exportIntent,
+			"intent_display": exportIntentDisplay,
+			"error":          err.Error(),
+		})
 		return nil, err
 	}
-	s.auditLog(store, "", "backup.export", "ok", map[string]string{
-		"keys":           fmt.Sprintf("%d", res.KeyCount),
-		"intent":         exportIntent,
-		"intent_display": exportIntentDisplay,
+	s.auditLog(store, account, "backup.export", "ok", map[string]string{
+		"output":            filepath.Base(res.Path),
+		"auth_mode":         string(authMode),
+		"envelope_version":  fmt.Sprintf("%d", res.EnvelopeVersion),
+		"hw_slots_included": fmt.Sprintf("%d", res.HardwareSlotsIncluded),
+		"key_count":         fmt.Sprintf("%d", res.KeyCount),
+		"intent":            exportIntent,
+		"intent_display":    exportIntentDisplay,
 	})
 	return res, nil
 }
@@ -1163,16 +1457,25 @@ func (s *Service) RestoreBackup(ctx context.Context, opts backup.RestoreOptions)
 	if err != nil {
 		return nil, err
 	}
-	restoreIntent := formatOpIntent("Restore vault backup", filepath.Base(opts.BackupPath), "", "")
+	restoreIntent := formatOpIntent("Restore encrypted vault backup", filepath.Base(opts.BackupPath), "", "")
 	restoreIntentDisplay := "session_cached"
 	// Protect High-Security Per-Op vaults against unauthorized non-offline overwrite.
 	if opts.Mode != backup.ModeOfflineRoot {
 		if existing, sErr := store.ReadSnapshot(); sErr == nil && existing.State.Settings.HighSecurityPerOp {
+			errDisplay := s.intentDisplayForKind("", false)
+			if slot, ok := s.matchHardwareSlot(existing, ""); ok {
+				errDisplay = s.intentDisplayForKind(slot.Kind, true)
+			}
 			s.notifyIntent(restoreIntent)
 			hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, "", restoreIntent, true)
 			s.notifyIntent("")
 			if hwErr != nil {
-				s.auditLog(store, opts.Username, "backup.restore", "error", map[string]string{"mode": string(opts.Mode), "intent": restoreIntent, "error": hwErr.Error()})
+				s.auditLog(store, opts.Username, "backup.restore", "error", map[string]string{
+					"mode":           string(opts.Mode),
+					"intent":         restoreIntent,
+					"intent_display": errDisplay,
+					"error":          hwErr.Error(),
+				})
 				return nil, hwErr
 			}
 			if hwRes.UsedHardwareSlot != nil {
@@ -1187,6 +1490,15 @@ func (s *Service) RestoreBackup(ctx context.Context, opts backup.RestoreOptions)
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if opts.Mode == backup.ModeHardware {
+		if info, iErr := backup.Inspect(opts.BackupPath); iErr == nil {
+			restoreIntentDisplay = s.intentDisplayForBackupSlot(info.HardwareSlots, opts.HardwareSlotID)
+		} else {
+			restoreIntentDisplay = s.intentDisplayForKind("", false)
+		}
+		s.notifyIntent(restoreIntent)
+		defer s.notifyIntent("")
 	}
 	opts.Context = ctx
 	opts.HardwareRegistry = s.hwRegistry

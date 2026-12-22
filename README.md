@@ -23,7 +23,9 @@
     - **Linux FIDO2 / Passkey** — Pure Go CTAP2 `hmac-secret` over `/dev/hidraw*` (`TrustTierHardware`), plus Secret Service D-Bus (`TrustTierOSConvenience`).
   - **Pure Go RPM v4 & RPM v6 Signing** (RPM v4 RSA `SIG_RSA+SIG_PGP`, Ed25519 `SIG_DSA+SIG_GPG`; RPM v6 `RPMSIGTAG_OPENPGP` tag 278, SHA3-256/SHA-512/SHA-256; plus `repomd.xml.asc`) and **Pure Go DEB/APT Repository Signing** (Standard `dists/` & Flat layouts, `InRelease` + `Release.gpg` + `repo.asc`/`repo.gpg`), cross-verified against real Debian `rpm`, `rpmsign`, `dpkg-deb`, `gpgv`, and `apt-get`.
   - **Least-Privilege GitHub Secrets / CI Export (`--subkeys-only`)**: Export signing subkey(s) with an offline GNU Dummy Primary Key stub (`S2K mode 101`, compatible with both `mygo-gpg-cli ci` and GnuPG `sec#` / `ssb` workflows across OpenPGP v4 and v6/PQC), auto-generated 32-character high-entropy passphrase, SHA-pinned Node 24 GitHub Actions YAML templates, `gh secret set` safe stdin upload scripts, and direct zero-temp-file `MYGO_GPG_CI_KEY_B64` consumption in headless CI mode.
-  - **Single-File `.mygogpg` Backup/Restore** (3 modes) & **Safe Whitelist Migration from legacy `gpgtools` `.gpgvault`** (dropping untrusted `*.conf` files).
+  - **Single-File `.mygogpg` (`Envelope v2`) Backup/Restore & Flexible Any-1-of-4 Recovery**:
+    - **Local Vault Any-1-of-4 Recovery**: Recover or reset credentials using any enrolled `TrustTierHardware` Passkey (Touch ID / Windows Hello PRF / FIDO2 — passwordless Master Password reset with automatic `KeyEpoch++` rotation or TOTP-only reset preserving existing credentials), `Master Password + One-Time Recovery Code` (instant TOTP reset; gated by live hardware when `HighSecurityPerOp` is active), `Master Password + TOTP`, or the 256-bit `Offline Recovery Key`. Governed by an AEAD-authenticated (`policy-v5`) **"Allow Hardware Passkey Emergency Recovery"** toggle (enabled by default; hardware convenience tiers like DPAPI/Secret Service are strictly excluded).
+    - **Simplified Backup Export & 4-Mode Restore**: Export `.mygogpg` backups (`Envelope v2`) by authenticating with any one method (Hardware Passkey, `Master Password + TOTP/Recovery Code`, or `Offline Recovery Key`) — automatically embedding password, offline-recovery, and `TrustTierHardware` Passkey recovery slots (same-machine Touch ID/Windows Hello, cross-machine FIDO2; 100% backward-compatible with `v1` backups). Includes read-only `backup inspect` metadata preview & safe whitelist migration from legacy `gpgtools` `.gpgvault` (dropping untrusted `*.conf` files).
 
 ---
 
@@ -123,9 +125,15 @@ mygo-gpg-cli rpm verify pkg.rpm
 mygo-gpg-cli apt build-repo --layout standard --suite stable --component main --deb ./debs ./apt-repo
 mygo-gpg-cli apt verify-repo --suite stable ./apt-repo
 
-# Encrypted Vault backup & restore
-mygo-gpg-cli backup export vault.mygogpg
-mygo-gpg-cli backup restore --force vault.mygogpg
+# Encrypted Vault backup, inspect, restore & flexible recovery (Any-1-of-4)
+mygo-gpg-cli vault recover --mode hardware --totp-only
+mygo-gpg-cli vault recover --mode hardware --reset-totp
+mygo-gpg-cli vault recover --mode password
+mygo-gpg-cli vault settings --allow-hardware-recovery=true
+mygo-gpg-cli backup export --auth hardware vault.mygogpg
+mygo-gpg-cli backup export --auth password vault.mygogpg
+mygo-gpg-cli backup inspect vault.mygogpg
+mygo-gpg-cli backup restore --mode hardware --force vault.mygogpg
 
 # Export least-privilege signing subkey only (strips offline primary secret key via GNU dummy S2K)
 mygo-gpg-cli key export-priv <fpr> --subkeys-only -o ci-subkey.asc

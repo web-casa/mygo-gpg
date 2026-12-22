@@ -224,7 +224,7 @@ func (a *App) renderUnlockGate() {
 
 				mui.Button(a.tr("overview.unlock.offline_btn")).
 					Style(s.FontSize(12), s.Padding(6, 10), s.Width(s.Fill)).
-					OnClick(func() { a.modalOfflineRecOpen.Set(true) })
+					OnClick(func() { a.openRecoverModal() })
 			})
 		}).Style(s.Width(460), s.MaxWidth(520))
 	})

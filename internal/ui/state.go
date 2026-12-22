@@ -160,6 +160,8 @@ type App struct {
 	aptVerifyResult  *mui.Signal[string]
 
 	// Backup & Restore State
+	backupExportAuthMode  *mui.Signal[string] // "password", "hardware", "offline_key"
+	backupExportHWSlotID  *mui.Signal[string]
 	backupExportPath      *mui.Signal[string]
 	backupExportPass      *mui.Signal[string]
 	backupExportTOTP      *mui.Signal[string]
@@ -167,21 +169,31 @@ type App struct {
 	backupExportOverwrite *mui.Signal[bool]
 	backupRestorePath     *mui.Signal[string]
 	backupRestoreMode     *mui.Signal[string]
+	backupRestoreHWSlotID *mui.Signal[string]
 	backupRestoreUser     *mui.Signal[string]
 	backupRestorePass     *mui.Signal[string]
 	backupRestoreTOTP     *mui.Signal[string]
 	backupRestoreOffKey   *mui.Signal[string]
 	backupRestoreNewPwd   *mui.Signal[string]
+	backupRestoreNewPwd2  *mui.Signal[string]
+	backupRestoreResetTOTP *mui.Signal[bool]
+	backupRestoreRotOffKey *mui.Signal[bool]
+	backupInspectResult   *mui.Signal[*backup.InspectResult]
+	backupInspectPath     *mui.Signal[string]
+	backupInspectErr      *mui.Signal[string]
+	backupExportWarnings  *mui.Signal[[]string]
+	backupRestoreWarnings *mui.Signal[[]string]
 	restoreForceOverwrite *mui.Signal[bool]
 	backupStatusMsg       *mui.Signal[string]
 
 	// Audit & Settings Tab + Editable Settings Form
-	auditTab        *mui.Signal[int]
-	setAutoLockMin  *mui.Signal[string]
-	setClipClearSec *mui.Signal[string]
-	setCloseToTray  *mui.Signal[bool]
-	setHighSecPerOp *mui.Signal[bool]
-	settingsErr     *mui.Signal[string]
+	auditTab           *mui.Signal[int]
+	setAutoLockMin     *mui.Signal[string]
+	setClipClearSec    *mui.Signal[string]
+	setCloseToTray     *mui.Signal[bool]
+	setHighSecPerOp    *mui.Signal[bool]
+	setAllowHWRecovery *mui.Signal[bool]
+	settingsErr        *mui.Signal[string]
 
 	// Modals & Wizards
 	modalInitOpen        *mui.Signal[bool]
@@ -222,6 +234,19 @@ type App struct {
 	recoveryOutCodes      *mui.Signal[[]string]
 	recoveryOutOffline    *mui.Signal[string]
 	modalOfflineRecOpen  *mui.Signal[bool]
+	recoverMode          *mui.Signal[string] // "hardware", "password_totp", "offline"
+	recoverHWSlotID      *mui.Signal[string]
+	recoverHWAction      *mui.Signal[string] // "reset_password", "totp_only"
+	recoverHWResetTOTP   *mui.Signal[bool]
+	recoverOffRotateKey  *mui.Signal[bool]
+	recoverOffResetTOTP  *mui.Signal[bool]
+	recoverUsername      *mui.Signal[string]
+	recoverCurPass       *mui.Signal[string]
+	recoverCode          *mui.Signal[string]
+	recoverOffKey        *mui.Signal[string]
+	recoverNewPwd1       *mui.Signal[string]
+	recoverNewPwd2       *mui.Signal[string]
+	recoverFormErr       *mui.Signal[string]
 	modalMigrateOpen     *mui.Signal[bool]
 	migrateResult        *mui.Signal[*backup.MigrateGPGToolsResult]
 	migrateQRBitmap      *mui.Signal[*mui.Bitmap]
@@ -322,27 +347,39 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		aptVerifyDebs:    mui.NewSignal(true),
 		aptVerifyResult:  mui.NewSignal(""),
 
-		backupExportPath:      mui.NewSignal(""),
-		backupExportPass:      mui.NewSignal(""),
-		backupExportTOTP:      mui.NewSignal(""),
-		backupExportOffline:   mui.NewSignal(""),
-		backupExportOverwrite: mui.NewSignal(false),
-		backupRestorePath:     mui.NewSignal(""),
-		backupRestoreMode:     mui.NewSignal(string(backup.ModeNormal)),
-		backupRestoreUser:     mui.NewSignal(""),
-		backupRestorePass:     mui.NewSignal(""),
-		backupRestoreTOTP:     mui.NewSignal(""),
-		backupRestoreOffKey:   mui.NewSignal(""),
-		backupRestoreNewPwd:   mui.NewSignal(""),
-		restoreForceOverwrite: mui.NewSignal(false),
-		backupStatusMsg:       mui.NewSignal(""),
+		backupExportAuthMode:   mui.NewSignal(string(backup.ExportAuthPassword)),
+		backupExportHWSlotID:   mui.NewSignal(""),
+		backupExportPath:       mui.NewSignal(""),
+		backupExportPass:       mui.NewSignal(""),
+		backupExportTOTP:       mui.NewSignal(""),
+		backupExportOffline:    mui.NewSignal(""),
+		backupExportOverwrite:  mui.NewSignal(false),
+		backupRestorePath:      mui.NewSignal(""),
+		backupRestoreMode:      mui.NewSignal(string(backup.ModeNormal)),
+		backupRestoreHWSlotID:  mui.NewSignal(""),
+		backupRestoreUser:      mui.NewSignal(""),
+		backupRestorePass:      mui.NewSignal(""),
+		backupRestoreTOTP:      mui.NewSignal(""),
+		backupRestoreOffKey:    mui.NewSignal(""),
+		backupRestoreNewPwd:    mui.NewSignal(""),
+		backupRestoreNewPwd2:   mui.NewSignal(""),
+		backupRestoreResetTOTP: mui.NewSignal(true),
+		backupRestoreRotOffKey: mui.NewSignal(false),
+		backupInspectResult:    mui.NewSignal[*backup.InspectResult](nil),
+		backupInspectPath:      mui.NewSignal(""),
+		backupInspectErr:       mui.NewSignal(""),
+		backupExportWarnings:   mui.NewSignalFunc[[]string](nil, slices.Equal),
+		backupRestoreWarnings:  mui.NewSignalFunc[[]string](nil, slices.Equal),
+		restoreForceOverwrite:  mui.NewSignal(false),
+		backupStatusMsg:        mui.NewSignal(""),
 
-		auditTab:        mui.NewSignal(0),
-		setAutoLockMin:  mui.NewSignal("15"),
-		setClipClearSec: mui.NewSignal("30"),
-		setCloseToTray:  mui.NewSignal(true),
-		setHighSecPerOp: mui.NewSignal(false),
-		settingsErr:     mui.NewSignal(""),
+		auditTab:           mui.NewSignal(0),
+		setAutoLockMin:     mui.NewSignal("15"),
+		setClipClearSec:    mui.NewSignal("30"),
+		setCloseToTray:     mui.NewSignal(true),
+		setHighSecPerOp:    mui.NewSignal(false),
+		setAllowHWRecovery: mui.NewSignal(true),
+		settingsErr:        mui.NewSignal(""),
 
 		modalInitOpen:        mui.NewSignal(false),
 		initResult:           mui.NewSignal[*vault.InitResult](nil),
@@ -382,6 +419,19 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		recoveryOutCodes:      mui.NewSignalFunc[[]string](nil, slices.Equal),
 		recoveryOutOffline:    mui.NewSignal(""),
 		modalOfflineRecOpen:  mui.NewSignal(false),
+		recoverMode:          mui.NewSignal("offline"),
+		recoverHWSlotID:      mui.NewSignal(""),
+		recoverHWAction:      mui.NewSignal("reset_password"),
+		recoverHWResetTOTP:   mui.NewSignal(true),
+		recoverOffRotateKey:  mui.NewSignal(true),
+		recoverOffResetTOTP:  mui.NewSignal(true),
+		recoverUsername:      mui.NewSignal(""),
+		recoverCurPass:       mui.NewSignal(""),
+		recoverCode:          mui.NewSignal(""),
+		recoverOffKey:        mui.NewSignal(""),
+		recoverNewPwd1:       mui.NewSignal(""),
+		recoverNewPwd2:       mui.NewSignal(""),
+		recoverFormErr:       mui.NewSignal(""),
 		modalMigrateOpen:     mui.NewSignal(false),
 		migrateResult:        mui.NewSignal[*backup.MigrateGPGToolsResult](nil),
 		migrateQRBitmap:      mui.NewSignal[*mui.Bitmap](nil),
@@ -539,6 +589,9 @@ func (a *App) RefreshAll() {
 			if a.unlockUser.Peek() == "" && st.Index.Username != "" {
 				a.unlockUser.Set(st.Index.Username)
 			}
+			if a.recoverUsername.Peek() == "" && st.Index.Username != "" {
+				a.recoverUsername.Set(st.Index.Username)
+			}
 			curSel := a.selectedKeyFpr.Peek()
 			found := false
 			for _, k := range st.Index.Keys {
@@ -587,6 +640,7 @@ func (a *App) applySettingsSignals(cfg vault.VaultSettings) {
 	a.closeToTray.Set(cfg.CloseToTray)
 	a.setCloseToTray.Set(cfg.CloseToTray)
 	a.setHighSecPerOp.Set(cfg.HighSecurityPerOp)
+	a.setAllowHWRecovery.Set(!cfg.DisableHardwareRecovery)
 }
 
 func (a *App) syncAutoLockTimer() {
@@ -814,12 +868,21 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 	a.backupExportPass.Set("")
 	a.backupExportTOTP.Set("")
 	a.backupExportOffline.Set("")
+	a.backupExportHWSlotID.Set("")
 	a.backupRestorePass.Set("")
 	a.backupRestoreTOTP.Set("")
 	a.backupRestoreOffKey.Set("")
 	a.backupRestoreNewPwd.Set("")
+	a.backupRestoreNewPwd2.Set("")
+	a.backupRestoreHWSlotID.Set("")
+	a.backupInspectResult.Set(nil)
+	a.backupInspectPath.Set("")
+	a.backupInspectErr.Set("")
+	a.backupExportWarnings.Set(nil)
+	a.backupRestoreWarnings.Set(nil)
 	a.restoreForceOverwrite.Set(false)
 	a.backupStatusMsg.Set("")
+	a.clearRecoverDrafts()
 	a.wkdResult.Set(nil)
 	a.pendingTOTP.Set(nil)
 	a.pendingTOTPBitmap.Set(nil)
@@ -844,6 +907,68 @@ func (a *App) clearRecoveryOutputSecrets() {
 	a.recoveryOutTOTPBitmap.Set(nil)
 	a.recoveryOutCodes.Set(nil)
 	a.recoveryOutOffline.Set("")
+}
+
+// clearRecoverDrafts scrubs all transient input fields in the unified recovery modal.
+func (a *App) clearRecoverDrafts() {
+	a.recoverCurPass.Set("")
+	a.recoverCode.Set("")
+	a.recoverOffKey.Set("")
+	a.recoverNewPwd1.Set("")
+	a.recoverNewPwd2.Set("")
+	a.recoverFormErr.Set("")
+}
+
+// openRecoverModal opens the unified 3-mode recovery dialog, smartly defaulting to
+// hardware Passkey recovery when available and allowed by policy.
+func (a *App) openRecoverModal() {
+	a.clearRecoverDrafts()
+	st := a.status.Peek()
+	if st != nil && st.Index != nil {
+		a.recoverUsername.Set(st.Index.Username)
+		hwSlots := hardwareRecoverySlots(st)
+		if !st.Index.Settings.DisableHardwareRecovery && len(hwSlots) > 0 {
+			a.recoverMode.Set("hardware")
+			a.recoverHWSlotID.Set(hwSlots[0].SlotID)
+		} else {
+			a.recoverMode.Set("offline")
+			a.recoverHWSlotID.Set("")
+		}
+	} else {
+		a.recoverMode.Set("offline")
+		a.recoverHWSlotID.Set("")
+	}
+	a.recoverHWAction.Set("reset_password")
+	a.recoverHWResetTOTP.Set(true)
+	a.recoverOffRotateKey.Set(true)
+	a.recoverOffResetTOTP.Set(true)
+	a.modalOfflineRecOpen.Set(true)
+}
+
+func hardwareRecoverySlots(st *app.Status) []vault.HardwareSlotSummary {
+	if st == nil || st.Index == nil {
+		return nil
+	}
+	var out []vault.HardwareSlotSummary
+	for _, sl := range st.Index.HardwareSlots {
+		if sl.TrustTier == hwunlock.TrustTierHardware {
+			out = append(out, sl)
+		}
+	}
+	return out
+}
+
+func hardwareSlotsFromInspect(info *backup.InspectResult) []vault.HardwareSlotSummary {
+	if info == nil {
+		return nil
+	}
+	var out []vault.HardwareSlotSummary
+	for _, sl := range info.HardwareSlots {
+		if sl.TrustTier == hwunlock.TrustTierHardware {
+			out = append(out, sl)
+		}
+	}
+	return out
 }
 
 // clearExportGitHubSecrets overwrites owned mutable secret byte buffers (KeyArmoredBytes,

@@ -136,7 +136,13 @@ func TestHighSecurityPerOpFullEnforcementAndAntiLockout(t *testing.T) {
 			return err
 		}},
 		{"ExportBackup", func() error {
-			_, err := svc.ExportBackup(ctx, "StrongMasterPass#2026!", freshTOTP(), initRes.OfflineRecoveryKey, bakOut, false)
+			_, err := svc.ExportBackup(ctx, backup.ExportOptions{
+				Password:           "StrongMasterPass#2026!",
+				TOTPCode:           freshTOTP(),
+				OfflineRecoveryKey: initRes.OfflineRecoveryKey,
+				OutputPath:         bakOut,
+				Overwrite:          false,
+			})
 			return err
 		}},
 		{"ChangePassword(rotateRootKey=true)", func() error {
@@ -208,7 +214,13 @@ func TestHighSecurityPerOpFullEnforcementAndAntiLockout(t *testing.T) {
 	}
 
 	// 7. RestoreBackup (non-offline) on HighSecurityPerOp vault requires live HW confirmation!
-	if _, err := svc.ExportBackup(ctx, "StrongMasterPass#2026!", freshTOTP(), initRes.OfflineRecoveryKey, bakOut, true); err != nil {
+	if _, err := svc.ExportBackup(ctx, backup.ExportOptions{
+		Password:           "StrongMasterPass#2026!",
+		TOTPCode:           freshTOTP(),
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
+		OutputPath:         bakOut,
+		Overwrite:          true,
+	}); err != nil {
 		t.Fatalf("ExportBackup for restore test: %v", err)
 	}
 	mockHW.NextErr = hwunlock.ErrUserCanceled

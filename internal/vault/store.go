@@ -42,9 +42,10 @@ var (
 	ErrVaultAlreadyExists  = errors.New("vault is already initialized")
 	ErrVaultDeleted        = errors.New("vault profile has been deleted")
 	ErrConflict            = errors.New("vault state changed concurrently; please retry")
-	ErrInvalidCredentials  = errors.New("invalid vault credentials")
-	ErrInvalidSecondFactor = errors.New("invalid TOTP code or recovery code")
-	ErrSlotNotFound        = errors.New("hardware unlock slot not found")
+	ErrInvalidCredentials       = errors.New("invalid vault credentials")
+	ErrInvalidSecondFactor      = errors.New("invalid TOTP code or recovery code")
+	ErrSlotNotFound             = errors.New("hardware unlock slot not found")
+	ErrHardwareRecoveryDisabled = errors.New("hardware Passkey emergency recovery is disabled by vault security policy")
 	generationNamePattern  = regexp.MustCompile(`^gen-[0-9]{8,}$`)
 	writeJSONAtomicFn      = fsutil.WriteJSONAtomic
 	writeTombstoneFn       = fsutil.WriteSyncedNewFile
@@ -75,22 +76,24 @@ type GenerationManifest struct {
 }
 
 type VaultSettings struct {
-	HighSecurityPerOp     bool   `json:"high_security_per_op"`
-	AutoLockMinutes       int    `json:"auto_lock_minutes"`
-	CloseToTray           bool   `json:"close_to_tray"`
-	ClipboardClearSeconds int    `json:"clipboard_clear_seconds"`
-	ExpiryWarnDays        int    `json:"expiry_warn_days"`
-	Language              string `json:"language"` // "", "zh-CN", "en-US"
+	HighSecurityPerOp       bool   `json:"high_security_per_op"`
+	DisableHardwareRecovery bool   `json:"disable_hardware_recovery,omitempty"`
+	AutoLockMinutes         int    `json:"auto_lock_minutes"`
+	CloseToTray             bool   `json:"close_to_tray"`
+	ClipboardClearSeconds   int    `json:"clipboard_clear_seconds"`
+	ExpiryWarnDays          int    `json:"expiry_warn_days"`
+	Language                string `json:"language"` // "", "zh-CN", "en-US"
 }
 
 func DefaultSettings() VaultSettings {
 	return VaultSettings{
-		HighSecurityPerOp:     false,
-		AutoLockMinutes:       defaultAutoLockMin,
-		CloseToTray:           true,
-		ClipboardClearSeconds: defaultClipClearSecs,
-		ExpiryWarnDays:        defaultExpiryWarnDays,
-		Language:              "",
+		HighSecurityPerOp:       false,
+		DisableHardwareRecovery: false,
+		AutoLockMinutes:         defaultAutoLockMin,
+		CloseToTray:             true,
+		ClipboardClearSeconds:   defaultClipClearSecs,
+		ExpiryWarnDays:          defaultExpiryWarnDays,
+		Language:                "",
 	}
 }
 
@@ -323,9 +326,13 @@ func StatePolicyDigest(state State) string {
 		state.EpochStartCommitSeq != 0 ||
 		state.PrevHighWaterSHA256 != "" ||
 		state.IndexDigest != ""
+	useV5 := state.Settings.DisableHardwareRecovery
 	versionTag := "policy-v3"
 	extraCap := 0
-	if useV4 {
+	if useV5 {
+		versionTag = "policy-v5"
+		extraCap = 5
+	} else if useV4 {
 		versionTag = "policy-v4"
 		extraCap = 4
 	}
@@ -359,13 +366,16 @@ func StatePolicyDigest(state State) string {
 	for _, sl := range slots {
 		fields = append(fields, sl.SlotID, string(sl.Kind), string(sl.TrustTier), sl.CredentialID, crypto.SHA256Hex([]byte(sl.ExternalBlob)))
 	}
-	if useV4 {
+	if useV4 || useV5 {
 		fields = append(fields,
 			strconv.FormatBool(state.HighWaterRequired),
 			strconv.FormatUint(state.EpochStartCommitSeq, 10),
 			state.PrevHighWaterSHA256,
 			state.IndexDigest,
 		)
+	}
+	if useV5 {
+		fields = append(fields, strconv.FormatBool(state.Settings.DisableHardwareRecovery))
 	}
 	return crypto.SHA256Hex(crypto.BuildAAD(fields...))
 }
@@ -1248,6 +1258,330 @@ func (s *Store) RecoverWithOfflineKeyWithRegistry(ctx context.Context, reg *hwun
 	return res, nil
 }
 
+type HardwareRecoveryOptions struct {
+	SlotID                     string
+	ResetPassword              bool
+	NewPassword                string
+	ResetTOTP                  bool
+	RotateRecoveryKey          bool
+	ExistingOfflineRecoveryKey string
+}
+
+// RecoverWithHardware unlocks the vault via a TrustTierHardware Passkey slot (when allowed by
+// vault security policy) and performs either:
+//   - Master password reset (ResetPassword or NewPassword != ""): rotates rootKey (keyEpoch++),
+//     invalidates old hardware slots, re-wraps NewPassword, re-wraps existing verified offline
+//     recovery key or issues a fresh 256-bit offline recovery key, and optionally resets TOTP +
+//     recovery codes.
+//   - TOTP-only reset (!ResetPassword && NewPassword == "" && ResetTOTP): keeps rootKey, master
+//     password, offline recovery key, and hardware slots intact while issuing a fresh TOTP secret +
+//     recovery codes (and purging prior generations containing old TOTP/recovery codes).
+func (s *Store) RecoverWithHardware(ctx context.Context, reg *hwunlock.Registry, opts HardwareRecoveryOptions) (*OfflineRecoveryResult, error) {
+	if reg == nil {
+		return nil, errors.New("hardware unlock registry is required")
+	}
+	wantPasswordReset := opts.ResetPassword || opts.NewPassword != ""
+	if !wantPasswordReset && !opts.ResetTOTP {
+		return nil, errors.New("specify at least one recovery action (reset password or reset TOTP)")
+	}
+	if wantPasswordReset && len(opts.NewPassword) < 12 {
+		return nil, errors.New("new master password must be at least 12 characters")
+	}
+
+	// Step 1: pre-hardware policy & slot check without holding vault.lock across biometric prompt.
+	snap, err := s.ReadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	if snap.State.Settings.DisableHardwareRecovery {
+		return nil, ErrHardwareRecoveryDisabled
+	}
+
+	var matched *hwunlock.HardwareSlot
+	var provider hwunlock.Provider
+	for i := range snap.State.HardwareSlots {
+		slot := snap.State.HardwareSlots[i]
+		if opts.SlotID != "" && slot.SlotID != opts.SlotID && !strings.EqualFold(slot.Label, opts.SlotID) {
+			continue
+		}
+		if slot.TrustTier != hwunlock.TrustTierHardware {
+			if opts.SlotID != "" {
+				return nil, hwunlock.ErrHighSecTierRequired
+			}
+			continue
+		}
+		p, pErr := reg.Get(slot.Kind)
+		if pErr != nil {
+			if opts.SlotID != "" {
+				return nil, pErr
+			}
+			continue
+		}
+		if p.TrustTier() != hwunlock.TrustTierHardware {
+			if opts.SlotID != "" {
+				return nil, hwunlock.ErrHighSecTierRequired
+			}
+			continue
+		}
+		cp := slot
+		matched = &cp
+		provider = p
+		break
+	}
+	if matched == nil {
+		if opts.SlotID != "" {
+			return nil, ErrSlotNotFound
+		}
+		return nil, hwunlock.ErrHighSecTierRequired
+	}
+
+	if hwunlock.IsNonInteractive(ctx) {
+		return nil, hwunlock.ErrNonInteractive
+	}
+
+	// Step 2: live hardware unlock outside vault.lock.
+	promptReason := "Reset mygo-gpg TOTP"
+	if wantPasswordReset {
+		promptReason = "Recover mygo-gpg vault credentials"
+	}
+	oldRootKey, err := provider.Unlock(ctx, s.vaultID, snap.State.KeyEpoch, *matched, promptReason)
+	if err != nil {
+		return nil, err
+	}
+	defer crypto.ZeroBytes(oldRootKey)
+
+	// Step 3: atomic mutation under vault.lock.
+	var res *OfflineRecoveryResult
+	var slotsToClean []hwunlock.HardwareSlot
+	err = s.WithLock(func() error {
+		latest, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
+		if err != nil {
+			return err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if latest.State.KeyEpoch != snap.State.KeyEpoch {
+			return ErrConflict
+		}
+		if latest.State.Settings.DisableHardwareRecovery {
+			return ErrHardwareRecoveryDisabled
+		}
+		slotStillPresent := false
+		wantAAD := hwunlock.SlotAAD(s.vaultID, snap.State.KeyEpoch, *matched)
+		for _, curSlot := range latest.State.HardwareSlots {
+			if curSlot.SlotID == matched.SlotID &&
+				bytes.Equal(hwunlock.SlotAAD(s.vaultID, latest.State.KeyEpoch, curSlot), wantAAD) &&
+				curSlot.Salt == matched.Salt {
+				if curSlot.TrustTier != hwunlock.TrustTierHardware {
+					return hwunlock.ErrHighSecTierRequired
+				}
+				slotStillPresent = true
+				break
+			}
+		}
+		if !slotStillPresent {
+			return ErrSlotNotFound
+		}
+
+		// Authenticates PayloadAAD (including policy-v5 if tampered) and verifies high-water mark.
+		payload, err := s.decryptPayloadFromBytes(latest, encBytes, oldRootKey)
+		if err != nil {
+			return err
+		}
+
+		stateCopy := latest.State
+		var outRootKey []byte
+		var issuedRecKey string
+		var invalidated []string
+		var newTOTPSecret, newTOTPURL string
+		var newCodes []string
+		purgePrior := false
+
+		if wantPasswordReset {
+			newRootKey, err := crypto.RandomBytes(32)
+			if err != nil {
+				return err
+			}
+			outRootKey = newRootKey
+			purgePrior = true
+
+			stateCopy.KeyEpoch++
+			slotsToClean = append([]hwunlock.HardwareSlot(nil), stateCopy.HardwareSlots...)
+			for _, hs := range stateCopy.HardwareSlots {
+				invalidated = append(invalidated, hs.Label)
+			}
+			stateCopy.HardwareSlots = nil
+			stateCopy.Settings.HighSecurityPerOp = false
+
+			pwSlot, err := crypto.WrapKeyWithAAD(opts.NewPassword, newRootKey, passwordSlotAAD(s.vaultID, stateCopy.KeyEpoch))
+			if err != nil {
+				crypto.ZeroBytes(newRootKey)
+				return err
+			}
+			stateCopy.PasswordSlot = pwSlot
+
+			recSecret := auth.CanonicalOfflineRecoveryKey(opts.ExistingOfflineRecoveryKey)
+			if recSecret != "" && !opts.RotateRecoveryKey {
+				verifyKey, vErr := crypto.UnwrapKeyWithAAD(recSecret, latest.State.RecoverySlot, recoverySlotAAD(s.vaultID, latest.State.KeyEpoch))
+				if vErr != nil || subtle.ConstantTimeCompare(verifyKey, oldRootKey) != 1 {
+					crypto.ZeroBytes(verifyKey)
+					crypto.ZeroBytes(newRootKey)
+					return errors.New("provided offline recovery key does not match current vault")
+				}
+				crypto.ZeroBytes(verifyKey)
+			} else {
+				generated, gErr := auth.GenerateOfflineRecoveryKey()
+				if gErr != nil {
+					crypto.ZeroBytes(newRootKey)
+					return gErr
+				}
+				issuedRecKey = generated
+				recSecret = auth.CanonicalOfflineRecoveryKey(generated)
+			}
+			recSlot, err := crypto.WrapKeyWithAAD(recSecret, newRootKey, recoverySlotAAD(s.vaultID, stateCopy.KeyEpoch))
+			if err != nil {
+				crypto.ZeroBytes(newRootKey)
+				return err
+			}
+			stateCopy.RecoverySlot = recSlot
+			stateCopy.RecoveryKeyHint = auth.HintRecoveryKey(recSecret)
+		} else {
+			outRootKey = make([]byte, len(oldRootKey))
+			copy(outRootKey, oldRootKey)
+		}
+
+		if opts.ResetTOTP {
+			purgePrior = true
+			sec, u, err := auth.GenerateTOTPSecret("mygo-gpg", stateCopy.Username)
+			if err != nil {
+				crypto.ZeroBytes(outRootKey)
+				return err
+			}
+			codes, records, err := auth.GenerateRecoveryCodes()
+			if err != nil {
+				crypto.ZeroBytes(outRootKey)
+				return err
+			}
+			payload.TOTPSecret = sec
+			payload.RecoveryCodes = records
+			newTOTPSecret = sec
+			newTOTPURL = u
+			newCodes = codes
+		}
+
+		if ctx != nil && ctx.Err() != nil {
+			crypto.ZeroBytes(outRootKey)
+			return ctx.Err()
+		}
+		stateCopy.UpdatedAt = time.Now().UTC()
+		committed, err := s.commitGenerationUnlocked(latest.Pointer.CommitSeq+1, stateCopy, *payload, outRootKey, purgePrior)
+		if err != nil {
+			crypto.ZeroBytes(outRootKey)
+			return err
+		}
+		res = &OfflineRecoveryResult{
+			Snapshot:           committed,
+			RootKey:            outRootKey,
+			NewRecoveryKey:     issuedRecKey,
+			NewTOTPSecret:      newTOTPSecret,
+			NewTOTPURL:         newTOTPURL,
+			NewRecoveryCodes:   newCodes,
+			InvalidatedHWSlots: invalidated,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(slotsToClean) > 0 {
+		for _, w := range CleanupHardwareSlots(ctx, reg, slotsToClean) {
+			res.Snapshot.SyncWarning = appendWarning(res.Snapshot.SyncWarning, w)
+		}
+	}
+	return res, nil
+}
+
+// RecoverTOTPWithPassword verifies master password and an unused single-use recovery code,
+// consumes the recovery code, and issues a fresh TOTP secret + fresh recovery codes while keeping
+// rootKey, master password, offline recovery key, and hardware slots intact.
+func (s *Store) RecoverTOTPWithPassword(username, password, recoveryCode string) (*OfflineRecoveryResult, error) {
+	return s.RecoverTOTPWithPasswordContext(context.Background(), username, password, recoveryCode)
+}
+
+// RecoverTOTPWithPasswordContext behaves like RecoverTOTPWithPassword and honors ctx cancellation
+// before committing the rotated TOTP generation.
+func (s *Store) RecoverTOTPWithPasswordContext(ctx context.Context, username, password, recoveryCode string) (*OfflineRecoveryResult, error) {
+	if strings.TrimSpace(recoveryCode) == "" {
+		return nil, ErrInvalidSecondFactor
+	}
+	var res *OfflineRecoveryResult
+	err := s.WithLock(func() error {
+		snap, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
+		if err != nil {
+			return err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if u := strings.TrimSpace(username); u != "" && subtle.ConstantTimeCompare([]byte(u), []byte(snap.State.Username)) != 1 {
+			return ErrInvalidCredentials
+		}
+		rootKey, err := crypto.UnwrapKeyWithAAD(password, snap.State.PasswordSlot, passwordSlotAAD(s.vaultID, snap.State.KeyEpoch))
+		if err != nil {
+			return ErrInvalidCredentials
+		}
+		payload, err := s.decryptPayloadFromBytes(snap, encBytes, rootKey)
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		matched, _, recErr := auth.ConsumeRecoveryCode(payload.RecoveryCodes, recoveryCode)
+		if recErr != nil {
+			crypto.ZeroBytes(rootKey)
+			return recErr
+		}
+		if !matched {
+			crypto.ZeroBytes(rootKey)
+			return ErrInvalidSecondFactor
+		}
+
+		sec, u, err := auth.GenerateTOTPSecret("mygo-gpg", snap.State.Username)
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		codes, records, err := auth.GenerateRecoveryCodes()
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		payload.TOTPSecret = sec
+		payload.RecoveryCodes = records
+
+		if ctx != nil && ctx.Err() != nil {
+			crypto.ZeroBytes(rootKey)
+			return ctx.Err()
+		}
+		stateCopy := snap.State
+		stateCopy.UpdatedAt = time.Now().UTC()
+		committed, err := s.commitGenerationUnlocked(snap.Pointer.CommitSeq+1, stateCopy, *payload, rootKey, true)
+		if err != nil {
+			crypto.ZeroBytes(rootKey)
+			return err
+		}
+		res = &OfflineRecoveryResult{
+			Snapshot:         committed,
+			RootKey:          rootKey,
+			NewTOTPSecret:    sec,
+			NewTOTPURL:       u,
+			NewRecoveryCodes: codes,
+		}
+		return nil
+	})
+	return res, err
+}
+
 // EnrollHardwareSlot binds a new biometric/Passkey device to the current keyEpoch.
 func (s *Store) EnrollHardwareSlot(ctx context.Context, registry *hwunlock.Registry, kind hwunlock.SlotKind, label string, rootKey []byte) (*Snapshot, *HardwareSlotSummary, error) {
 	label = strings.TrimSpace(label)
@@ -1447,12 +1781,13 @@ func (s *Store) RotateRecoveryCodes(rootKey []byte, rotateOfflineKey bool) (*Sna
 	return snap, codes, newOffline, err
 }
 
-// CommitTOTP commits a pre-generated and user-verified TOTP secret with optimistic commitSeq guard.
+// CommitTOTP commits a pre-generated and user-verified TOTP secret with optimistic commitSeq guard,
+// purging prior generations so the superseded TOTP secret is removed immediately.
 func (s *Store) CommitTOTP(rootKey []byte, expectedCommitSeq uint64, newSecret, verificationCode string) (*Snapshot, error) {
 	if !auth.ValidateTOTP(newSecret, verificationCode) {
 		return nil, errors.New("TOTP verification code is invalid")
 	}
-	snap, _, err := s.MutatePayload(rootKey, expectedCommitSeq, func(_ *State, payload *VaultPayload) error {
+	snap, _, err := s.mutatePayloadWithOptions(rootKey, expectedCommitSeq, nil, true, func(_ *State, payload *VaultPayload) error {
 		payload.TOTPSecret = newSecret
 		return nil
 	})

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pquerna/otp/totp"
+	"github.com/web-casa/mygo-gpg/internal/backup"
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/vault"
@@ -132,7 +133,13 @@ func TestHighSecurityPerOpNeverCachesRootKeyInRAM(t *testing.T) {
 	callsBeforeExp := mockHW.UnlockCalls
 	bakCode, _ := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
 	outBak := filepath.Join(t.TempDir(), "hs.mygogpg")
-	if _, err := svc.ExportBackup(context.Background(), "StrongMasterPass#2026!", bakCode, initRes.OfflineRecoveryKey, outBak, false); err != nil {
+	if _, err := svc.ExportBackup(context.Background(), backup.ExportOptions{
+		Password:           "StrongMasterPass#2026!",
+		TOTPCode:           bakCode,
+		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
+		OutputPath:         outBak,
+		Overwrite:          false,
+	}); err != nil {
 		t.Fatalf("ExportBackup with hardware confirmation failed: %v", err)
 	}
 	if mockHW.UnlockCalls != callsBeforeExp+1 {

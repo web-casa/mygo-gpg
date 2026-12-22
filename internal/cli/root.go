@@ -83,6 +83,35 @@ type vaultRecoverResponse struct {
 	NewRecoveryCodes      []string `json:"new_recovery_codes,omitempty"`
 }
 
+type vaultStatusResponse struct {
+	*app.Status
+	AllowHardwareRecovery *bool `json:"allow_hardware_recovery,omitempty"`
+}
+
+type vaultSettingsResponse struct {
+	AllowHardwareRecovery   bool   `json:"allow_hardware_recovery"`
+	DisableHardwareRecovery bool   `json:"disable_hardware_recovery"`
+	HighSecurityPerOp       bool   `json:"high_security_per_op"`
+	AutoLockMinutes         int    `json:"auto_lock_minutes"`
+	CloseToTray             bool   `json:"close_to_tray"`
+	ClipboardClearSeconds   int    `json:"clipboard_clear_seconds"`
+	ExpiryWarnDays          int    `json:"expiry_warn_days"`
+	Language                string `json:"language"`
+}
+
+func newVaultSettingsResponse(cfg vault.VaultSettings) vaultSettingsResponse {
+	return vaultSettingsResponse{
+		AllowHardwareRecovery:   !cfg.DisableHardwareRecovery,
+		DisableHardwareRecovery: cfg.DisableHardwareRecovery,
+		HighSecurityPerOp:       cfg.HighSecurityPerOp,
+		AutoLockMinutes:         cfg.AutoLockMinutes,
+		CloseToTray:             cfg.CloseToTray,
+		ClipboardClearSeconds:   cfg.ClipboardClearSeconds,
+		ExpiryWarnDays:          cfg.ExpiryWarnDays,
+		Language:                cfg.Language,
+	}
+}
+
 func newVaultRecoverResponse(res *vault.OfflineRecoveryResult) vaultRecoverResponse {
 	invSlots := res.InvalidatedHWSlots
 	if invSlots == nil {
@@ -550,7 +579,12 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			return rc.emitOK(st, func(w io.Writer) {
+			resp := vaultStatusResponse{Status: st}
+			if st.Index != nil {
+				allow := !st.Index.Settings.DisableHardwareRecovery
+				resp.AllowHardwareRecovery = &allow
+			}
+			return rc.emitOK(resp, func(w io.Writer) {
 				writef(w, "Data Dir:    %s\n", st.DataDir)
 				if st.Profile != nil {
 					writef(w, "Profile:     %s (%s)\n", st.Profile.Name, st.Profile.ID)
@@ -559,7 +593,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 				if st.Index != nil {
 					writef(w, "Account:     %s (epoch=%d, seq=%d)\n", st.Index.Username, st.Index.KeyEpoch, st.Index.CommitSeq)
 					writef(w, "Keys:        %d (default=%s)\n", len(st.Index.Keys), st.Index.DefaultSigningKey)
-					writef(w, "HW Slots:    %d (high-sec per-op=%t)\n", len(st.Index.HardwareSlots), st.Index.Settings.HighSecurityPerOp)
+					writef(w, "HW Slots:    %d (high-sec per-op=%t, allow_hardware_recovery=%t)\n", len(st.Index.HardwareSlots), st.Index.Settings.HighSecurityPerOp, !st.Index.Settings.DisableHardwareRecovery)
 					writef(w, "Recovery:    %d unused codes, offline hint=%s\n", st.Index.UnusedRecoveryCodes, st.Index.RecoveryKeyHint)
 				}
 			})
@@ -647,46 +681,195 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 	chgPwCmd.Flags().BoolVar(&rotateRootKey, "rotate-root-key", false, "Rotate rootKey (invalidates all old slots and issues new offline recovery key)")
 	vaultCmd.AddCommand(chgPwCmd)
 
-	var rotateRecOnRecover, resetTOTPOnRecover bool
+	var recoverMode, recoverSlot, recoverUsername string
+	var rotateRecOnRecover, resetTOTPOnRecover, totpOnlyOnRecover bool
 	recoverCmd := &cobra.Command{
 		Use:   "recover",
-		Short: "Recover Vault access using Offline Recovery Key (forces rootKey rotation)",
+		Short: "Recover Vault access via offline recovery key, hardware Passkey, or password + recovery code",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			mode := strings.ToLower(strings.TrimSpace(recoverMode))
+			if mode == "" {
+				mode = "offline"
+			}
+			switch mode {
+			case "offline", "hardware", "password":
+			default:
+				return rc.emitFail(nil, fmt.Errorf("unsupported recovery mode %q (expected offline, hardware, or password)", recoverMode), nil)
+			}
+			if mode != "hardware" && (totpOnlyOnRecover || strings.TrimSpace(recoverSlot) != "") {
+				return rc.emitFail(nil, errors.New("--totp-only and --slot can only be used with --mode hardware"), nil)
+			}
+			if mode != "password" && strings.TrimSpace(recoverUsername) != "" {
+				return rc.emitFail(nil, errors.New("--username can only be used with --mode password"), nil)
+			}
+
 			svc, err := rc.openService()
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			recKey, err := prompt.ReadSecretContext(cmd.Context(), "Offline recovery key")
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
+
+			var res *vault.OfflineRecoveryResult
+			switch mode {
+			case "offline":
+				recKey, err := prompt.ReadSecretContext(cmd.Context(), "Offline recovery key")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				newPw, err := prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm new master password")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				res, err = svc.RecoverWithOfflineKey(cmd.Context(), vault.OfflineRecoveryOptions{
+					OfflineRecoveryKey: recKey,
+					NewPassword:        newPw,
+					RotateRecoveryKey:  rotateRecOnRecover,
+					ResetTOTP:          resetTOTPOnRecover,
+				})
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+			case "hardware":
+				opts := vault.HardwareRecoveryOptions{
+					SlotID: strings.TrimSpace(recoverSlot),
+				}
+				if totpOnlyOnRecover {
+					opts.ResetPassword = false
+					opts.ResetTOTP = true
+					opts.NewPassword = ""
+					opts.RotateRecoveryKey = false
+				} else {
+					if cmd.Flags().Changed("rotate-recovery-key") && !rotateRecOnRecover {
+						return rc.emitFail(nil, errors.New("hardware password recovery rotates the vault root key and always issues a new offline recovery key; omit --rotate-recovery-key=false"), nil)
+					}
+					newPw, err := prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm new master password")
+					if err != nil {
+						return rc.emitFail(nil, err, nil)
+					}
+					if len(newPw) < 12 {
+						return rc.emitFail(nil, errors.New("new master password must be at least 12 characters"), nil)
+					}
+					opts.ResetPassword = true
+					opts.NewPassword = newPw
+					opts.ResetTOTP = resetTOTPOnRecover
+					opts.RotateRecoveryKey = true
+				}
+				res, err = svc.RecoverWithHardware(cmd.Context(), opts)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+			case "password":
+				username := strings.TrimSpace(recoverUsername)
+				if username == "" {
+					st, err := svc.Status()
+					if err != nil {
+						return rc.emitFail(nil, err, nil)
+					}
+					if !st.Initialized {
+						return rc.emitFail(nil, vault.ErrVaultNotInitialized, nil)
+					}
+					if st.Index != nil {
+						username = st.Index.Username
+					}
+				}
+				pw, err := prompt.ReadSecretContext(cmd.Context(), "Vault master password")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				recoveryCode, err := prompt.ReadSecretContext(cmd.Context(), "Single-use recovery code")
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				res, err = svc.RecoverTOTPWithPassword(cmd.Context(), username, pw, recoveryCode)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
 			}
-			newPw, err := prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm new master password")
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			res, err := svc.RecoverWithOfflineKey(cmd.Context(), vault.OfflineRecoveryOptions{
-				OfflineRecoveryKey: recKey,
-				NewPassword:        newPw,
-				RotateRecoveryKey:  rotateRecOnRecover,
-				ResetTOTP:          resetTOTPOnRecover,
-			})
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
+
 			return rc.emitOK(newVaultRecoverResponse(res), func(w io.Writer) {
-				writef(w, "Vault recovered (new key_epoch=%d).\n", res.Snapshot.State.KeyEpoch)
+				if mode == "password" || totpOnlyOnRecover {
+					writef(w, "Vault TOTP reset (key_epoch=%d).\n", res.Snapshot.State.KeyEpoch)
+				} else {
+					writef(w, "Vault recovered (new key_epoch=%d).\n", res.Snapshot.State.KeyEpoch)
+				}
 				if res.NewRecoveryKey != "" {
 					writef(w, "New Offline Recovery Key: %s\n", res.NewRecoveryKey)
 				}
 				if res.NewTOTPSecret != "" {
 					writef(w, "New TOTP Secret: %s\n", res.NewTOTPSecret)
 				}
+				if res.NewTOTPURL != "" {
+					writef(w, "New TOTP URL: %s\n", res.NewTOTPURL)
+				}
+				if len(res.NewRecoveryCodes) > 0 {
+					writeLine(w, "New Single-Use Recovery Codes:")
+					for _, c := range res.NewRecoveryCodes {
+						writef(w, "  %s\n", c)
+					}
+				}
+				if len(res.InvalidatedHWSlots) > 0 {
+					writef(w, "Invalidated hardware slots (re-enroll required): %s\n", strings.Join(res.InvalidatedHWSlots, ", "))
+				}
 			})
 		},
 	}
+	recoverCmd.Flags().StringVar(&recoverMode, "mode", "offline", "Recovery mode: offline, hardware, or password")
+	recoverCmd.Flags().StringVar(&recoverSlot, "slot", "", "Optional hardware slot ID or label (--mode hardware)")
+	recoverCmd.Flags().BoolVar(&totpOnlyOnRecover, "totp-only", false, "Reset only TOTP and recovery codes without changing master password (--mode hardware)")
+	recoverCmd.Flags().StringVar(&recoverUsername, "username", "", "Vault account username (--mode password; defaults to vault username)")
 	recoverCmd.Flags().BoolVar(&rotateRecOnRecover, "rotate-recovery-key", true, "Issue a brand-new offline recovery key")
 	recoverCmd.Flags().BoolVar(&resetTOTPOnRecover, "reset-totp", false, "Reset TOTP secret and single-use recovery codes")
 	vaultCmd.AddCommand(recoverCmd)
+
+	var allowHWRecovery bool
+	settingsCmd := &cobra.Command{
+		Use:   "settings",
+		Short: "View or update Vault security settings",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			svc, err := rc.openService()
+			if err != nil {
+				return rc.emitFail(nil, err, nil)
+			}
+			st, err := svc.Status()
+			if err != nil {
+				return rc.emitFail(nil, err, nil)
+			}
+			if !st.Initialized || st.Index == nil {
+				return rc.emitFail(nil, vault.ErrVaultNotInitialized, nil)
+			}
+
+			cfg := st.Index.Settings
+			changed := cmd.Flags().Changed("allow-hardware-recovery")
+			if changed {
+				if err := rc.unlockForCommand(cmd.Context(), svc); err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				defer svc.Lock()
+				cfg.DisableHardwareRecovery = !allowHWRecovery
+				updated, err := svc.UpdateSettings(cmd.Context(), cfg)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				cfg = *updated
+			}
+			resp := newVaultSettingsResponse(cfg)
+			return rc.emitOK(resp, func(w io.Writer) {
+				if changed {
+					writeLine(w, "Vault settings updated.")
+				}
+				writef(w, "Allow Hardware Recovery: %t\n", resp.AllowHardwareRecovery)
+				writef(w, "High-Security Per-Op:    %t\n", resp.HighSecurityPerOp)
+				writef(w, "Auto-Lock Minutes:       %d\n", resp.AutoLockMinutes)
+				writef(w, "Close To Tray:           %t\n", resp.CloseToTray)
+				writef(w, "Clipboard Clear Seconds: %d\n", resp.ClipboardClearSeconds)
+				writef(w, "Expiry Warn Days:        %d\n", resp.ExpiryWarnDays)
+				if resp.Language != "" {
+					writef(w, "Language:                %s\n", resp.Language)
+				}
+			})
+		},
+	}
+	settingsCmd.Flags().BoolVar(&allowHWRecovery, "allow-hardware-recovery", true, "Allow hardware Passkey slots to recover credentials and backups")
+	vaultCmd.AddCommand(settingsCmd)
 
 	vaultCmd.AddCommand(&cobra.Command{
 		Use:   "rotate-totp",

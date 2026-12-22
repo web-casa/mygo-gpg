@@ -1443,7 +1443,15 @@ func TestTOTPEnrollmentDisplayAndScrubRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("totp.GenerateCode: %v", err)
 		}
-		if _, err := svc.ExportBackup(context.Background(), "Strong-Test-Password-2026!", code, initRes.OfflineRecoveryKey, backupPath, true); err != nil {
+		if _, err := svc.ExportBackup(context.Background(), backup.ExportOptions{
+			AuthMode:           backup.ExportAuthPassword,
+			Password:           "Strong-Test-Password-2026!",
+			TOTPCode:           code,
+			SecondFactor:       code,
+			OfflineRecoveryKey: initRes.OfflineRecoveryKey,
+			OutputPath:         backupPath,
+			Overwrite:          true,
+		}); err != nil {
 			t.Fatalf("ExportBackup: %v", err)
 		}
 

@@ -195,6 +195,8 @@ func (a *App) renderSettingsTab() {
 		uiSwitchRow(a.setCloseToTray, a.tr("settings.close_to_tray"), a.tr("settings.close_to_tray_desc"))
 		mui.Divider()
 		uiSwitchRow(a.setHighSecPerOp, a.tr("settings.high_sec"), a.tr("settings.high_sec_desc"))
+		mui.Divider()
+		uiSwitchRow(a.setAllowHWRecovery, a.tr("settings.allow_hw_recovery"), a.tr("settings.allow_hw_recovery_desc"))
 
 		mui.PrimaryButton(a.tr("settings.save_btn")).
 			Disabled(func() bool { return !isUnlocked() || a.busy.Get() }).
@@ -343,6 +345,7 @@ func (a *App) saveVaultSettings() {
 	cfg.ClipboardClearSeconds = clipSec
 	cfg.CloseToTray = a.setCloseToTray.Peek()
 	cfg.HighSecurityPerOp = a.setHighSecPerOp.Peek()
+	cfg.DisableHardwareRecovery = !a.setAllowHWRecovery.Peek()
 	cfg.Language = string(a.lang.Peek())
 
 	a.runAsync("settings.save_btn", func(ctx context.Context, _ func(func())) error {

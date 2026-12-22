@@ -358,10 +358,10 @@ func TestExportBoundaryConditions(t *testing.T) {
 		t.Fatal("expected empty output path error")
 	}
 
-	// Missing / wrong master password.
+	// Missing / wrong master password under explicit ExportAuthPassword.
 	for _, pw := range []string{"", "WrongPassword#1234!"} {
 		if _, err := Export(ExportOptions{
-			Store: s, DataRootDir: dataDir, Password: pw, TOTPCode: freshTOTP(),
+			Store: s, DataRootDir: dataDir, AuthMode: ExportAuthPassword, Password: pw, TOTPCode: freshTOTP(),
 			OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: filepath.Join(outDir, "badpw.mygogpg"),
 		}); err == nil {
 			t.Fatalf("expected export with password %q to fail", pw)
@@ -379,14 +379,19 @@ func TestExportBoundaryConditions(t *testing.T) {
 			t.Fatalf("expected export with TOTP %q to fail", code)
 		}
 	}
-	// Missing / wrong offline recovery key.
-	for _, rk := range []string{"", "WRONG-OFFLINE-KEY-1234"} {
-		if _, err := Export(ExportOptions{
-			Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
-			OfflineRecoveryKey: rk, OutputPath: filepath.Join(outDir, "badrk.mygogpg"),
-		}); err == nil {
-			t.Fatalf("expected export with offline recovery key %q to fail", rk)
-		}
+	// Empty offline recovery key is now allowed (simplified A2 password+TOTP export),
+	// while a wrong non-empty offline recovery key MUST still be rejected!
+	if _, err := Export(ExportOptions{
+		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: "WRONG-OFFLINE-KEY-1234", OutputPath: filepath.Join(outDir, "badrk.mygogpg"),
+	}); err == nil {
+		t.Fatalf("expected export with wrong non-empty offline recovery key to fail")
+	}
+	if _, err := Export(ExportOptions{
+		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
+		OfflineRecoveryKey: "", OutputPath: filepath.Join(outDir, "pwonly.mygogpg"),
+	}); err != nil {
+		t.Fatalf("expected simplified password+TOTP export without offline recovery key to succeed: %v", err)
 	}
 
 	// Export inside dataDir (not just vaultDir) rejected.
@@ -751,8 +756,8 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 		fmt  string
 		ver  int
 	}{
-		{"wrong_magic", "evil-backup", 1},
-		{"wrong_version", backupFormat, 2},
+		{"wrong_magic", "evil-backup", 2},
+		{"wrong_version", backupFormat, 3},
 		{"zero_version", backupFormat, 0},
 	} {
 		bad := env
@@ -794,11 +799,21 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 	}
 
 	// 5. Malformed AuditLogBase64 inside authenticated envelope emits non-fatal warning rather than failing restore.
-	dataKey, err := crypto.UnwrapKeyWithAAD(goodPass, env.DataKeyByPassword, envelopePasswordAAD(env.VaultID, env.KeyEpoch))
+	backupSalt, err := base64.StdEncoding.DecodeString(env.BackupSalt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	innerPlain, err := crypto.DecryptWithAAD(dataKey, env.Payload, envelopePayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq))
+	origRoot, err := crypto.UnwrapKeyWithAAD(goodPass, *env.RootKeyByPassword, vaultSlotAAD(env.VaultID, "password", env.KeyEpoch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroBytes(origRoot)
+	dataKey, err := deriveV2BackupDataKey(origRoot, backupSalt, env.VaultID, env.KeyEpoch, env.CommitSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroBytes(dataKey)
+	innerPlain, err := crypto.DecryptWithAAD(dataKey, env.Payload, envelopeV2PayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq, backupSalt, env.RootKeyByHardware))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -808,7 +823,7 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 	}
 	inner.AuditLogBase64 = "!!!not-base64!!!"
 	modInner, _ := json.Marshal(inner)
-	reSealed, err := crypto.EncryptWithAAD(dataKey, modInner, envelopePayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq))
+	reSealed, err := crypto.EncryptWithAAD(dataKey, modInner, envelopeV2PayloadAAD(env.VaultID, env.Username, env.KeyEpoch, env.CommitSeq, backupSalt, env.RootKeyByHardware))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -850,7 +865,7 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 		_ = os.Remove(s1.AuditPath())
 	}
 
-	// 8. Export strips device-bound hardware slots & HighSecurityPerOp and emits explicit warning.
+	// 8. Export v2 retains TrustTierHardware slots in RootKeyByHardware and strips inner vault slots cleanly.
 	snap, box, err := s1.ReadSnapshotWithEncryptedVault()
 	if err != nil {
 		t.Fatal(err)
@@ -872,13 +887,13 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.Remove(filepath.Join(s1.Dir(), "totp_replay.json"))
-	hwBakPath := filepath.Join(dir, "hw-stripped.mygogpg")
+	hwBakPath := filepath.Join(dir, "hw-v2.mygogpg")
 	expHW, err := Export(ExportOptions{
 		Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: hwBakPath,
 	})
-	if err != nil || len(expHW.Warnings) == 0 {
-		t.Fatalf("expected hardware slot warning on Export, got %+v err=%v", expHW, err)
+	if err != nil || expHW.EnvelopeVersion != 2 || expHW.HardwareSlotsIncluded != 1 {
+		t.Fatalf("expected v2 Export to include 1 hardware slot, got %+v err=%v", expHW, err)
 	}
 	crypto.ZeroBytes(rk)
 	crypto.ZeroBytes(plainVault)
