@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,11 +21,16 @@ import (
 // ---- OpenPGP Key Management ----
 
 func (s *Service) GenerateKey(ctx context.Context, opts pgp.GenerateOptions, setDefault bool) (*pgp.KeySummary, error) {
+	target := strings.TrimSpace(opts.Email)
+	if target == "" {
+		target = strings.TrimSpace(opts.Name)
+	}
+	intent := formatOpIntent("Generate "+string(opts.Preset)+" key", target, "", "")
 	var summary *pgp.KeySummary
-	err := s.withSensitiveSession(ctx, "Generate OpenPGP keypair", func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload, meta SessionMeta) error {
 		rec, sum, err := pgp.GenerateKey(opts)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "key.generate", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "key.generate", "error", auditWithIntent(map[string]string{"error": err.Error(), "preset": string(opts.Preset)}, meta, ""))
 			return err
 		}
 		_, _, err = store.MutatePayload(rootKey, 0, func(_ *vault.State, payload *vault.VaultPayload) error {
@@ -34,14 +41,14 @@ func (s *Service) GenerateKey(ctx context.Context, opts pgp.GenerateOptions, set
 			return nil
 		})
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "key.generate", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "key.generate", "error", auditWithIntent(map[string]string{"error": err.Error(), "preset": string(opts.Preset)}, meta, ""))
 			return err
 		}
 		summary = sum
-		s.auditLog(store, snap.State.Username, "key.generate", "ok", map[string]string{
+		s.auditLog(store, snap.State.Username, "key.generate", "ok", auditWithIntent(map[string]string{
 			"fingerprint": rec.Fingerprint,
 			"preset":      string(opts.Preset),
-		})
+		}, meta, ""))
 		return nil
 	})
 	return summary, err
@@ -108,21 +115,22 @@ func (s *Service) ExportPublicKey(ctx context.Context, keyQuery string, armored 
 }
 
 func (s *Service) ExportPrivateKey(ctx context.Context, keyQuery, keyPassphrase, exportPassphrase string, allowUnencryptedDangerous bool) ([]byte, string, error) {
+	intent := formatOpIntent("Export private key", "", "", s.effectiveKeyHint(keyQuery))
 	var out []byte
 	var fpr string
-	err := s.withSensitiveSession(ctx, "Export private key", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		rec, err := pgp.FindKeyRecord(payload.Keys, resolveTargetSigningKey(payload, keyQuery), true)
 		if err != nil {
 			return err
 		}
 		b, err := pgp.ExportPrivateKey(*rec, keyPassphrase, exportPassphrase, allowUnencryptedDangerous)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "key.export_private", "error", map[string]string{"fingerprint": rec.Fingerprint, "error": err.Error()})
+			s.auditLog(store, snap.State.Username, "key.export_private", "error", auditWithIntent(map[string]string{"fingerprint": rec.Fingerprint, "error": err.Error()}, meta, ""))
 			return err
 		}
 		out = b
 		fpr = rec.Fingerprint
-		s.auditLog(store, snap.State.Username, "key.export_private", "ok", map[string]string{"fingerprint": rec.Fingerprint})
+		s.auditLog(store, snap.State.Username, "key.export_private", "ok", auditWithIntent(map[string]string{"fingerprint": rec.Fingerprint}, meta, ""))
 		return nil
 	})
 	return out, fpr, err
@@ -192,8 +200,9 @@ func (s *Service) TrustKey(ctx context.Context, keyQuery string, trusted bool) (
 }
 
 func (s *Service) DeleteKey(ctx context.Context, keyQuery string) (string, error) {
+	intent := formatOpIntent("Delete key", "", "", s.effectiveKeyHint(keyQuery))
 	var fpr string
-	err := s.withSensitiveSession(ctx, "Delete key from vault", func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload, meta SessionMeta) error {
 		_, _, err := store.MutatePayload(rootKey, 0, func(_ *vault.State, payload *vault.VaultPayload) error {
 			rec, err := pgp.FindKeyRecord(payload.Keys, keyQuery, false)
 			if err != nil {
@@ -221,15 +230,16 @@ func (s *Service) DeleteKey(ctx context.Context, keyQuery string) (string, error
 		if err != nil {
 			return err
 		}
-		s.auditLog(store, snap.State.Username, "key.delete", "ok", map[string]string{"fingerprint": fpr})
+		s.auditLog(store, snap.State.Username, "key.delete", "ok", auditWithIntent(map[string]string{"fingerprint": fpr}, meta, ""))
 		return nil
 	})
 	return fpr, err
 }
 
 func (s *Service) RotateSigningSubkey(ctx context.Context, keyQuery string, preset pgp.KeyPreset, lifetime time.Duration, keyPassphrase string) (*pgp.KeySummary, error) {
+	intent := formatOpIntent("Rotate signing subkey", string(preset), "", s.effectiveKeyHint(keyQuery))
 	var sum *pgp.KeySummary
-	err := s.withSensitiveSession(ctx, "Rotate signing subkey", func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload, meta SessionMeta) error {
 		_, _, err := store.MutatePayload(rootKey, 0, func(_ *vault.State, payload *vault.VaultPayload) error {
 			rec, err := pgp.FindKeyRecord(payload.Keys, resolveTargetSigningKey(payload, keyQuery), true)
 			if err != nil {
@@ -244,18 +254,19 @@ func (s *Service) RotateSigningSubkey(ctx context.Context, keyQuery string, pres
 			return nil
 		})
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "key.rotate_signing_subkey", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "key.rotate_signing_subkey", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, ""))
 			return err
 		}
-		s.auditLog(store, snap.State.Username, "key.rotate_signing_subkey", "ok", map[string]string{"fingerprint": sum.Fingerprint})
+		s.auditLog(store, snap.State.Username, "key.rotate_signing_subkey", "ok", auditWithIntent(map[string]string{"fingerprint": sum.Fingerprint, "preset": string(preset)}, meta, ""))
 		return nil
 	})
 	return sum, err
 }
 
 func (s *Service) RotateEncryptionSubkey(ctx context.Context, keyQuery string, preset pgp.KeyPreset, lifetime time.Duration, keyPassphrase string) (*pgp.KeySummary, error) {
+	intent := formatOpIntent("Rotate encryption subkey", string(preset), "", s.effectiveKeyHint(keyQuery))
 	var sum *pgp.KeySummary
-	err := s.withSensitiveSession(ctx, "Rotate encryption subkey", func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload, meta SessionMeta) error {
 		_, _, err := store.MutatePayload(rootKey, 0, func(_ *vault.State, payload *vault.VaultPayload) error {
 			rec, err := pgp.FindKeyRecord(payload.Keys, resolveTargetSigningKey(payload, keyQuery), true)
 			if err != nil {
@@ -270,18 +281,19 @@ func (s *Service) RotateEncryptionSubkey(ctx context.Context, keyQuery string, p
 			return nil
 		})
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "key.rotate_encryption_subkey", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "key.rotate_encryption_subkey", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, ""))
 			return err
 		}
-		s.auditLog(store, snap.State.Username, "key.rotate_encryption_subkey", "ok", map[string]string{"fingerprint": sum.Fingerprint})
+		s.auditLog(store, snap.State.Username, "key.rotate_encryption_subkey", "ok", auditWithIntent(map[string]string{"fingerprint": sum.Fingerprint, "preset": string(preset)}, meta, ""))
 		return nil
 	})
 	return sum, err
 }
 
 func (s *Service) RevokeSubkey(ctx context.Context, keyQuery, subkeyQuery, reason, description, keyPassphrase string) (*pgp.KeySummary, error) {
+	intent := formatOpIntent("Revoke subkey", intentKeyHint(subkeyQuery), "", s.effectiveKeyHint(keyQuery))
 	var sum *pgp.KeySummary
-	err := s.withSensitiveSession(ctx, "Revoke OpenPGP subkey", func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload, meta SessionMeta) error {
 		_, _, err := store.MutatePayload(rootKey, 0, func(_ *vault.State, payload *vault.VaultPayload) error {
 			rec, err := pgp.FindKeyRecord(payload.Keys, resolveTargetSigningKey(payload, keyQuery), true)
 			if err != nil {
@@ -296,10 +308,10 @@ func (s *Service) RevokeSubkey(ctx context.Context, keyQuery, subkeyQuery, reaso
 			return nil
 		})
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "key.revoke_subkey", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "key.revoke_subkey", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, ""))
 			return err
 		}
-		s.auditLog(store, snap.State.Username, "key.revoke_subkey", "ok", map[string]string{"fingerprint": sum.Fingerprint, "subkey": subkeyQuery})
+		s.auditLog(store, snap.State.Username, "key.revoke_subkey", "ok", auditWithIntent(map[string]string{"fingerprint": sum.Fingerprint, "subkey": subkeyQuery}, meta, ""))
 		return nil
 	})
 	return sum, err
@@ -325,58 +337,99 @@ type EncryptRequest struct {
 }
 
 func (s *Service) EncryptText(ctx context.Context, plaintext string, req EncryptRequest) (string, error) {
+	ptSHA := bytesSHA256Hex([]byte(plaintext))
+	keyHint := ""
+	if strings.TrimSpace(req.SignerKey) != "" {
+		keyHint = s.effectiveKeyHint(req.SignerKey)
+	}
+	intent := formatOpIntent(fmt.Sprintf("Encrypt text (%d B)", len(plaintext)), "", ptSHA, keyHint)
 	var out string
-	err := s.withSensitiveSession(ctx, "Encrypt text message", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, err := buildEncryptOpts(payload, req)
 		if err != nil {
 			return err
 		}
 		ct, err := pgp.EncryptText(ctx, plaintext, opts)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "pgp.encrypt_text", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.encrypt_text", "error", auditWithIntent(map[string]string{
+				"error":       err.Error(),
+				"input_bytes": strconv.Itoa(len(plaintext)),
+			}, meta, ""))
 			return err
 		}
 		out = ct
-		s.auditLog(store, snap.State.Username, "pgp.encrypt_text", "ok", map[string]string{"recipients": fmt.Sprintf("%d", len(opts.Recipients))})
+		s.auditLog(store, snap.State.Username, "pgp.encrypt_text", "ok", auditWithIntent(map[string]string{
+			"recipients":  fmt.Sprintf("%d", len(opts.Recipients)),
+			"input_bytes": strconv.Itoa(len(plaintext)),
+		}, meta, ""))
 		return nil
 	})
 	return out, err
 }
 
 func (s *Service) DecryptText(ctx context.Context, ciphertext []byte, keyPassphrase, symmetricPassphrase string) (string, *pgp.DecryptResult, error) {
+	// Privacy requirement (Codex P1-1): bind and audit ONLY ciphertext digest & length — NEVER decrypted plaintext or plaintext hash.
+	ctSHA := bytesSHA256Hex(ciphertext)
+	intent := formatOpIntent(fmt.Sprintf("Decrypt text (%d B)", len(ciphertext)), "", ctSHA, "")
 	var plain string
 	var res *pgp.DecryptResult
-	err := s.withSensitiveSession(ctx, "Decrypt text message", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		p, r, err := pgp.DecryptText(ctx, ciphertext, opts)
 		if err != nil {
 			err = wrapDecryptError(err, protectedKeyErr)
-			s.auditLog(store, snap.State.Username, "pgp.decrypt_text", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.decrypt_text", "error", auditWithIntent(map[string]string{
+				"error":             err.Error(),
+				"ciphertext_bytes":  strconv.Itoa(len(ciphertext)),
+				"ciphertext_sha256": ctSHA,
+			}, meta, ""))
 			return err
 		}
 		plain = p
 		res = r
-		s.auditLog(store, snap.State.Username, "pgp.decrypt_text", "ok", map[string]string{"signed": fmt.Sprintf("%t", r.IsSigned)})
+		s.auditLog(store, snap.State.Username, "pgp.decrypt_text", "ok", auditWithIntent(map[string]string{
+			"signed":            fmt.Sprintf("%t", r.IsSigned),
+			"ciphertext_bytes":  strconv.Itoa(len(ciphertext)),
+			"ciphertext_sha256": ctSHA,
+		}, meta, ""))
 		return nil
 	})
 	return plain, res, err
 }
 
 func (s *Service) EncryptFile(ctx context.Context, inputPath, outputPath string, req EncryptRequest, onProgress pgp.ProgressFunc) (int64, error) {
+	srcPath := inputPath
+	inputSHA := ""
+	keyHint := ""
+	if strings.TrimSpace(req.SignerKey) != "" {
+		keyHint = s.effectiveKeyHint(req.SignerKey)
+	}
+	if s.isHighSecurityActive() {
+		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+		if err != nil {
+			s.auditSnapshotError("pgp.encrypt_file", formatOpIntent("Encrypt file", filepath.Base(inputPath), "", keyHint), err)
+			return 0, err
+		}
+		defer cleanup()
+		srcPath = snapPath
+		inputSHA = fullSHA
+	}
+	intent := formatOpIntent("Encrypt file", filepath.Base(inputPath), inputSHA, keyHint)
 	var n int64
-	err := s.withSensitiveSession(ctx, "Encrypt file", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, err := buildEncryptOpts(payload, req)
 		if err != nil {
 			return err
 		}
+		opts.FileName = filepath.Base(inputPath)
 		opts.OnProgress = onProgress
-		written, err := pgp.EncryptFile(ctx, inputPath, outputPath, opts)
+		written, err := pgp.EncryptFile(ctx, srcPath, outputPath, opts)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "pgp.encrypt_file", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.encrypt_file", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, inputSHA))
 			return err
 		}
 		n = written
-		s.auditLog(store, snap.State.Username, "pgp.encrypt_file", "ok", map[string]string{"bytes": fmt.Sprintf("%d", written)})
+		s.auditLog(store, snap.State.Username, "pgp.encrypt_file", "ok", auditWithIntent(map[string]string{"bytes": fmt.Sprintf("%d", written)}, meta, inputSHA))
 		return nil
 	})
 	return n, err
@@ -387,27 +440,45 @@ func (s *Service) DecryptFile(ctx context.Context, inputPath, outputPath, keyPas
 }
 
 func (s *Service) DecryptFileWithOptions(ctx context.Context, inputPath, outputPath, keyPassphrase, symmetricPassphrase string, requireValidSig bool, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
+	srcPath := inputPath
+	inputSHA := ""
+	if s.isHighSecurityActive() {
+		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+		if err != nil {
+			s.auditSnapshotError("pgp.decrypt_file", formatOpIntent("Decrypt file", filepath.Base(inputPath), "", ""), err)
+			return nil, err
+		}
+		defer cleanup()
+		srcPath = snapPath
+		inputSHA = fullSHA
+	}
+	intent := formatOpIntent("Decrypt file", filepath.Base(inputPath), inputSHA, "")
 	var res *pgp.DecryptResult
-	err := s.withSensitiveSession(ctx, "Decrypt file", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
-		r, err := pgp.DecryptFileSafe(ctx, inputPath, outputPath, opts)
+		r, err := pgp.DecryptFileSafe(ctx, srcPath, outputPath, opts)
 		if err != nil {
 			err = wrapDecryptError(err, protectedKeyErr)
-			s.auditLog(store, snap.State.Username, "pgp.decrypt_file", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.decrypt_file", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, inputSHA))
 			return err
 		}
 		res = r
-		s.auditLog(store, snap.State.Username, "pgp.decrypt_file", "ok", map[string]string{"bytes": fmt.Sprintf("%d", r.BytesWritten)})
+		s.auditLog(store, snap.State.Username, "pgp.decrypt_file", "ok", auditWithIntent(map[string]string{"bytes": fmt.Sprintf("%d", r.BytesWritten)}, meta, inputSHA))
 		return nil
 	})
 	return res, err
 }
 
 func (s *Service) EncryptDirectory(ctx context.Context, srcDir, outputPath string, req EncryptRequest, onProgress pgp.ProgressFunc) (int64, error) {
+	keyHint := ""
+	if strings.TrimSpace(req.SignerKey) != "" {
+		keyHint = s.effectiveKeyHint(req.SignerKey)
+	}
+	intent := formatOpIntent("Encrypt directory", filepath.Base(srcDir), "", keyHint)
 	var n int64
-	err := s.withSensitiveSession(ctx, "Encrypt directory archive", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, err := buildEncryptOpts(payload, req)
 		if err != nil {
 			return err
@@ -415,49 +486,70 @@ func (s *Service) EncryptDirectory(ctx context.Context, srcDir, outputPath strin
 		opts.OnProgress = onProgress
 		written, err := pgp.EncryptDirectory(ctx, srcDir, outputPath, opts)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, ""))
 			return err
 		}
 		n = written
-		s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "ok", map[string]string{"bytes": fmt.Sprintf("%d", written)})
+		s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "ok", auditWithIntent(map[string]string{"bytes": fmt.Sprintf("%d", written)}, meta, ""))
 		return nil
 	})
 	return n, err
 }
 
 func (s *Service) DecryptDirectory(ctx context.Context, inputPath, targetDir, keyPassphrase, symmetricPassphrase string, requireValidSig bool, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
+	srcPath := inputPath
+	inputSHA := ""
+	if s.isHighSecurityActive() {
+		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+		if err != nil {
+			s.auditSnapshotError("pgp.decrypt_dir", formatOpIntent("Decrypt directory", filepath.Base(inputPath), "", ""), err)
+			return nil, err
+		}
+		defer cleanup()
+		srcPath = snapPath
+		inputSHA = fullSHA
+	}
+	intent := formatOpIntent("Decrypt directory", filepath.Base(inputPath), inputSHA, "")
 	var res *pgp.DecryptResult
-	err := s.withSensitiveSession(ctx, "Decrypt and extract directory archive", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
-		r, err := pgp.DecryptDirectorySafe(ctx, inputPath, targetDir, opts, requireValidSig)
+		r, err := pgp.DecryptDirectorySafe(ctx, srcPath, targetDir, opts, requireValidSig)
 		if err != nil {
 			err = wrapDecryptError(err, protectedKeyErr)
-			s.auditLog(store, snap.State.Username, "pgp.decrypt_dir", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.decrypt_dir", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, inputSHA))
 			return err
 		}
 		res = r
-		s.auditLog(store, snap.State.Username, "pgp.decrypt_dir", "ok", map[string]string{"bytes": fmt.Sprintf("%d", r.BytesWritten)})
+		s.auditLog(store, snap.State.Username, "pgp.decrypt_dir", "ok", auditWithIntent(map[string]string{"bytes": fmt.Sprintf("%d", r.BytesWritten)}, meta, inputSHA))
 		return nil
 	})
 	return res, err
 }
 
 func (s *Service) SignTextClearsign(ctx context.Context, text, keyQuery, subkeyQuery, keyPassphrase string) (string, error) {
+	textSHA := bytesSHA256Hex([]byte(text))
+	intent := formatOpIntent(fmt.Sprintf("Clearsign text (%d B)", len(text)), "", textSHA, s.effectiveKeyHint(keyQuery))
 	var out string
-	err := s.withSensitiveSession(ctx, "Clearsign text message", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
 		}
 		signed, err := pgp.SignCleartext([]byte(text), priv)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "pgp.clearsign", "error", map[string]string{"error": err.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.clearsign", "error", auditWithIntent(map[string]string{
+				"error":       err.Error(),
+				"input_bytes": strconv.Itoa(len(text)),
+			}, meta, ""))
 			return err
 		}
 		out = string(signed)
-		s.auditLog(store, snap.State.Username, "pgp.clearsign", "ok", map[string]string{"fingerprint": rec.Fingerprint})
+		s.auditLog(store, snap.State.Username, "pgp.clearsign", "ok", auditWithIntent(map[string]string{
+			"fingerprint": rec.Fingerprint,
+			"input_bytes": strconv.Itoa(len(text)),
+		}, meta, ""))
 		return nil
 	})
 	return out, err
@@ -488,25 +580,39 @@ func (s *Service) SignFileDetached(ctx context.Context, inputPath, sigOutputPath
 			sigOutputPath = inputPath + ".sig"
 		}
 	}
-	err := s.withSensitiveSession(ctx, "Create detached file signature", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	srcPath := inputPath
+	inputSHA := ""
+	keyHint := s.effectiveKeyHint(keyQuery)
+	if s.isHighSecurityActive() {
+		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+		if err != nil {
+			s.auditSnapshotError("pgp.sign_detached", formatOpIntent("Sign file", filepath.Base(inputPath), "", keyHint), err)
+			return "", err
+		}
+		defer cleanup()
+		srcPath = snapPath
+		inputSHA = fullSHA
+	}
+	intent := formatOpIntent("Sign file", filepath.Base(inputPath), inputSHA, keyHint)
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
 		}
-		f, err := os.Open(inputPath)
+		f, err := os.Open(srcPath)
 		if err != nil {
 			return err
 		}
 		sigBytes, signErr := pgp.SignDetached(f, priv, armored)
 		_ = f.Close()
 		if signErr != nil {
-			s.auditLog(store, snap.State.Username, "pgp.sign_detached", "error", map[string]string{"error": signErr.Error()})
+			s.auditLog(store, snap.State.Username, "pgp.sign_detached", "error", auditWithIntent(map[string]string{"error": signErr.Error()}, meta, inputSHA))
 			return signErr
 		}
 		if _, err := fsutil.WriteFileAtomic(sigOutputPath, sigBytes, 0o644); err != nil {
 			return err
 		}
-		s.auditLog(store, snap.State.Username, "pgp.sign_detached", "ok", map[string]string{"fingerprint": rec.Fingerprint})
+		s.auditLog(store, snap.State.Username, "pgp.sign_detached", "ok", auditWithIntent(map[string]string{"fingerprint": rec.Fingerprint}, meta, inputSHA))
 		return nil
 	})
 	return sigOutputPath, err
@@ -542,23 +648,53 @@ func (s *Service) VerifyFileDetached(ctx context.Context, inputPath, sigPath str
 // ---- Pure Go RPM Signing & Verification ----
 
 func (s *Service) SignRPM(ctx context.Context, inputPath, outputPath, keyQuery, subkeyQuery, keyPassphrase string) (*rpm.SignResult, error) {
+	return s.SignRPMWithOptions(ctx, inputPath, outputPath, keyQuery, subkeyQuery, keyPassphrase, rpm.SignOptions{})
+}
+
+func (s *Service) SignRPMWithOptions(ctx context.Context, inputPath, outputPath, keyQuery, subkeyQuery, keyPassphrase string, opts rpm.SignOptions) (*rpm.SignResult, error) {
+	outPath := outputPath
+	if outPath == "" {
+		outPath = inputPath
+	}
+	srcPath := inputPath
+	inputSHA := ""
+	keyHint := s.effectiveKeyHint(keyQuery)
+	if s.isHighSecurityActive() {
+		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, inputPath, maxIntentSnapshotBytes)
+		if err != nil {
+			s.auditSnapshotError("rpm.sign", formatOpIntent("Sign RPM", filepath.Base(inputPath), "", keyHint), err)
+			return nil, err
+		}
+		defer cleanup()
+		srcPath = snapPath
+		inputSHA = fullSHA
+	}
+	intent := formatOpIntent("Sign RPM", filepath.Base(inputPath), inputSHA, keyHint)
 	var res *rpm.SignResult
-	err := s.withSensitiveSession(ctx, "Sign RPM package", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
 		}
-		r, err := rpm.SignFile(ctx, inputPath, outputPath, priv)
+		r, err := rpm.SignFileWithOptions(ctx, srcPath, outPath, priv, opts)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "rpm.sign", "error", map[string]string{"error": err.Error()})
+			details := map[string]string{"error": err.Error()}
+			if opts.AllowV6Experimental {
+				details["experimental_v6"] = "true"
+			}
+			s.auditLog(store, snap.State.Username, "rpm.sign", "error", auditWithIntent(details, meta, inputSHA))
 			return err
 		}
 		res = r
-		s.auditLog(store, snap.State.Username, "rpm.sign", "ok", map[string]string{
+		details := map[string]string{
 			"package":     r.Package.Name,
 			"fingerprint": rec.Fingerprint,
 			"tags":        r.HeaderSigTag + "+" + r.PayloadSigTag,
-		})
+		}
+		if opts.AllowV6Experimental {
+			details["experimental_v6"] = "true"
+		}
+		s.auditLog(store, snap.State.Username, "rpm.sign", "ok", auditWithIntent(details, meta, inputSHA))
 		return nil
 	})
 	return res, err
@@ -582,19 +718,49 @@ func (s *Service) VerifyRPM(ctx context.Context, path string) (*rpm.VerifyResult
 }
 
 func (s *Service) SignRepomd(ctx context.Context, repomdPath, outPath, keyQuery, subkeyQuery, keyPassphrase string) (string, error) {
+	return s.SignRepomdWithOptions(ctx, repomdPath, outPath, keyQuery, subkeyQuery, keyPassphrase, rpm.SignOptions{})
+}
+
+func (s *Service) SignRepomdWithOptions(ctx context.Context, repomdPath, outPath, keyQuery, subkeyQuery, keyPassphrase string, opts rpm.SignOptions) (string, error) {
+	sigOutPath := outPath
+	if sigOutPath == "" {
+		sigOutPath = repomdPath + ".asc"
+	}
+	srcPath := repomdPath
+	inputSHA := ""
+	keyHint := s.effectiveKeyHint(keyQuery)
+	if s.isHighSecurityActive() {
+		snapPath, _, fullSHA, cleanup, err := snapshotRegularFileForIntent(ctx, repomdPath, maxIntentSnapshotBytes)
+		if err != nil {
+			s.auditSnapshotError("rpm.sign_repomd", formatOpIntent("Sign repomd", filepath.Base(repomdPath), "", keyHint), err)
+			return "", err
+		}
+		defer cleanup()
+		srcPath = snapPath
+		inputSHA = fullSHA
+	}
+	intent := formatOpIntent("Sign repomd", filepath.Base(repomdPath), inputSHA, keyHint)
 	var sigPath string
-	err := s.withSensitiveSession(ctx, "Sign RPM repomd.xml", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
 		}
-		p, err := rpm.SignRepomd(repomdPath, outPath, priv)
+		p, err := rpm.SignRepomdWithOptions(srcPath, sigOutPath, priv, opts)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "rpm.sign_repomd", "error", map[string]string{"error": err.Error()})
+			details := map[string]string{"error": err.Error()}
+			if opts.AllowV6Experimental {
+				details["experimental_v6"] = "true"
+			}
+			s.auditLog(store, snap.State.Username, "rpm.sign_repomd", "error", auditWithIntent(details, meta, inputSHA))
 			return err
 		}
 		sigPath = p
-		s.auditLog(store, snap.State.Username, "rpm.sign_repomd", "ok", map[string]string{"fingerprint": rec.Fingerprint})
+		details := map[string]string{"fingerprint": rec.Fingerprint}
+		if opts.AllowV6Experimental {
+			details["experimental_v6"] = "true"
+		}
+		s.auditLog(store, snap.State.Username, "rpm.sign_repomd", "ok", auditWithIntent(details, meta, inputSHA))
 		return nil
 	})
 	return sigPath, err
@@ -624,8 +790,17 @@ func (s *Service) InspectDeb(path string) (*apt.DebPackage, error) {
 }
 
 func (s *Service) BuildAndSignAPTRepo(ctx context.Context, opts apt.BuildRepoOptions, keyQuery, subkeyQuery, keyPassphrase string) (*apt.BuildRepoResult, error) {
+	dist := strings.TrimSpace(opts.Suite)
+	if dist == "" {
+		dist = strings.TrimSpace(opts.Codename)
+	}
+	target := filepath.Base(opts.RepoRoot)
+	if dist != "" {
+		target = target + " (" + dist + ")"
+	}
+	intent := formatOpIntent("Build & sign APT repo", target, "", s.effectiveKeyHint(keyQuery))
 	var res *apt.BuildRepoResult
-	err := s.withSensitiveSession(ctx, "Build and sign APT repository", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
@@ -636,15 +811,23 @@ func (s *Service) BuildAndSignAPTRepo(ctx context.Context, opts apt.BuildRepoOpt
 		}
 		r, err := apt.BuildAndSignRepo(opts, priv)
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "apt.build_repo", "error", map[string]string{"error": err.Error()})
+			details := map[string]string{"error": err.Error()}
+			if opts.AllowV6Experimental {
+				details["experimental_v6"] = "true"
+			}
+			s.auditLog(store, snap.State.Username, "apt.build_repo", "error", auditWithIntent(details, meta, ""))
 			return err
 		}
 		res = r
-		s.auditLog(store, snap.State.Username, "apt.build_repo", "ok", map[string]string{
+		details := map[string]string{
 			"layout":      string(r.Layout),
 			"packages":    fmt.Sprintf("%d", r.PackageCount),
 			"fingerprint": rec.Fingerprint,
-		})
+		}
+		if opts.AllowV6Experimental {
+			details["experimental_v6"] = "true"
+		}
+		s.auditLog(store, snap.State.Username, "apt.build_repo", "ok", auditWithIntent(details, meta, ""))
 		return nil
 	})
 	return res, err
@@ -702,7 +885,7 @@ func buildEncryptOpts(payload *vault.VaultPayload, req EncryptRequest) (pgp.Encr
 				return opts, fmt.Errorf("recipient %q: %w", q, err)
 			}
 			if !rec.Trusted {
-				return opts, fmt.Errorf("recipient key %s is not marked trusted; verify its 40-char fingerprint and trust it first", rec.Fingerprint)
+				return opts, fmt.Errorf("recipient key %s is not marked trusted; verify its full fingerprint and trust it first", rec.Fingerprint)
 			}
 			ent, err := pgp.DecodeRecordPublic(*rec)
 			if err != nil {

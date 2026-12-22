@@ -46,8 +46,9 @@ func (p *LinuxSecretServiceProvider) TrustTier() TrustTier { return TrustTierOSC
 
 func (p *LinuxSecretServiceProvider) Available() Capability {
 	capOut := Capability{
-		Kind:      SlotKindLinuxSecretService,
-		TrustTier: TrustTierOSConvenience,
+		Kind:                 SlotKindLinuxSecretService,
+		TrustTier:            TrustTierOSConvenience,
+		DisplaysPromptReason: false,
 	}
 	if os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
 		capOut.Reason = "DBUS_SESSION_BUS_ADDRESS is not set (no desktop session keyring)"
@@ -73,6 +74,9 @@ func (p *LinuxSecretServiceProvider) Available() Capability {
 }
 
 func (p *LinuxSecretServiceProvider) Enroll(ctx context.Context, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -157,6 +161,9 @@ func (p *LinuxSecretServiceProvider) Enroll(ctx context.Context, vaultID string,
 }
 
 func (p *LinuxSecretServiceProvider) Unlock(ctx context.Context, vaultID string, keyEpoch uint64, slot HardwareSlot, _ string) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

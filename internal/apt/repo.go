@@ -50,8 +50,9 @@ type BuildRepoOptions struct {
 	ValidFor        time.Duration // Optional Valid-Until duration (e.g. 30*24h)
 	CopyDebsToPool  bool          // Copy external .debs into pool/<component>/ (standard) or repo root (flat)
 	ExportPubKey    *pgp.StoredKeyRecord
-	PubKeyArmorName string // Optional e.g. "repo.asc"
-	PubKeyBinName   string // Optional e.g. "repo.gpg"
+	PubKeyArmorName     string // Optional e.g. "repo.asc"
+	PubKeyBinName       string // Optional e.g. "repo.gpg"
+	AllowV6Experimental bool   // Permit experimental OpenPGP v6 / PQC APT repository signing
 }
 
 type BuildRepoResult struct {
@@ -68,6 +69,7 @@ type BuildRepoResult struct {
 	PubKeyGPGPath string       `json:"pubkey_gpg_path,omitempty"`
 	Generated     []string     `json:"generated_files"`
 	Packages      []DebPackage `json:"packages"`
+	Warnings      []string     `json:"warnings,omitempty"`
 }
 
 type RepoIndexEntry struct {
@@ -101,6 +103,10 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 	}
 	if signerKey.Encrypted {
 		return nil, errors.New("signing private key is locked")
+	}
+	isV6OrPQ := pgp.IsV6OrPostQuantumKey(&signerKey.PublicKey)
+	if isV6OrPQ && !opts.AllowV6Experimental {
+		return nil, pgp.ErrV6PackageSigningUnsupported
 	}
 	if strings.TrimSpace(opts.RepoRoot) == "" {
 		return nil, errors.New("repository root directory is required")
@@ -438,6 +444,9 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 		ReleaseGPG:    releaseGPGPath,
 		Generated:     generatedPaths,
 		Packages:      packages,
+	}
+	if isV6OrPQ {
+		res.Warnings = append(res.Warnings, "Experimental OpenPGP v6/PQC APT signatures generated; target verifiers (e.g. sqv/gpgv) must support OpenPGP v6/PQC")
 	}
 
 	if opts.ExportPubKey != nil {

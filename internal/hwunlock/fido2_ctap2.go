@@ -122,8 +122,9 @@ func (p *FIDO2Provider) TrustTier() TrustTier { return TrustTierHardware }
 
 func (p *FIDO2Provider) Available() Capability {
 	capOut := Capability{
-		Kind:      SlotKindFIDO2HMACSecret,
-		TrustTier: TrustTierHardware,
+		Kind:                 SlotKindFIDO2HMACSecret,
+		TrustTier:            TrustTierHardware,
+		DisplaysPromptReason: false,
 	}
 	if p.opener == nil {
 		capOut.Reason = "no FIDO2 HID transport configured on this platform"
@@ -136,6 +137,9 @@ func (p *FIDO2Provider) Available() Capability {
 }
 
 func (p *FIDO2Provider) Enroll(ctx context.Context, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -212,6 +216,9 @@ func (p *FIDO2Provider) Enroll(ctx context.Context, vaultID string, keyEpoch uin
 }
 
 func (p *FIDO2Provider) Unlock(ctx context.Context, vaultID string, keyEpoch uint64, slot HardwareSlot, _ string) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -540,6 +547,9 @@ func ctap2GetInfo(ctx context.Context, dev HIDDevice, cid uint32) (*ctap2Info, e
 }
 
 func ctap2ObtainPinToken(ctx context.Context, dev HIDDevice, cid uint32, pinProto int, pinProvider FIDO2PINProvider) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if pinProvider == nil {
 		return nil, errors.New("FIDO2 security key requires a ClientPIN (no built-in biometric UV and no PIN provider configured)")
 	}

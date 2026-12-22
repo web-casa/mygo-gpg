@@ -99,6 +99,7 @@ type App struct {
 	// Busy / Progress / Update Check
 	busy       *mui.Signal[bool]
 	busyLabel  *mui.Signal[string]
+	opIntent   *mui.Signal[string]
 	progress   *mui.Signal[float64]
 	updateInfo *mui.Signal[*buildinfo.ReleaseInfo]
 
@@ -250,6 +251,7 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 
 		busy:       mui.NewSignal(false),
 		busyLabel:  mui.NewSignal(""),
+		opIntent:   mui.NewSignal(""),
 		progress:   mui.NewSignal(0.0),
 		updateInfo: mui.NewSignal[*buildinfo.ReleaseInfo](nil),
 
@@ -373,6 +375,11 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 	})
 	if svc != nil {
 		svc.SetFIDO2PINProvider(a.PromptFIDO2PIN)
+		svc.SetIntentObserver(func(intent string) {
+			a.postUI(func() {
+				a.opIntent.Set(intent)
+			})
+		})
 	}
 	a.RefreshAll()
 	return a
@@ -734,6 +741,7 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 
 	a.busy.Set(false)
 	a.busyLabel.Set("")
+	a.opIntent.Set("")
 	a.progress.Set(0)
 
 	// Close all sensitive modals so their OnCleanup hooks also scrub local password signals.
@@ -938,6 +946,7 @@ func (a *App) runAsync(labelKey string, work func(ctx context.Context, post func
 
 		a.busy.Set(false)
 		a.busyLabel.Set("")
+		a.opIntent.Set("")
 		a.RefreshAll()
 		if onDone != nil {
 			onDone(err)
@@ -1022,7 +1031,8 @@ func (a *App) parseIntInRange(raw, labelKey string, minVal, maxVal int) (int, er
 	return n, nil
 }
 
-// helper to format 40-char fingerprints into 10 space-separated 4-char blocks.
+// formatFingerprint formats 64-char OpenPGP v6 fingerprints as 2 lines of 8x4 hex groups
+// and 40-char OpenPGP v4 fingerprints as 1 line of 10x4 hex groups.
 func formatFingerprint(fpr string) string {
 	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(fpr), " ", ""))
 	if len(s) < 8 {
@@ -1033,15 +1043,92 @@ func formatFingerprint(fpr string) string {
 		end := min(i+4, len(s))
 		parts = append(parts, s[i:end])
 	}
+	if len(s) == 64 && len(parts) == 16 {
+		return strings.Join(parts[:8], " ") + "\n" + strings.Join(parts[8:], " ")
+	}
 	return strings.Join(parts, " ")
 }
 
 func shortKeyID(fpr string) string {
 	s := strings.ToUpper(strings.TrimSpace(fpr))
+	if len(s) == 64 {
+		// RFC 9580 §5.5.4: v6 Key ID is the leftmost 64 bits (16 hex chars).
+		return s[:16]
+	}
 	if len(s) > 16 {
 		return s[len(s)-16:]
 	}
 	return s
+}
+
+func effectiveKeyVersion(k pgp.KeySummary) int {
+	if k.KeyVersion == 6 || len(strings.TrimSpace(k.Fingerprint)) == 64 {
+		return 6
+	}
+	return 4
+}
+
+func effectiveSubkeyVersion(sk pgp.SubkeySummary) int {
+	if sk.KeyVersion == 6 || len(strings.TrimSpace(sk.Fingerprint)) == 64 {
+		return 6
+	}
+	return 4
+}
+
+func isKeyV6OrPQC(k pgp.KeySummary) bool {
+	return effectiveKeyVersion(k) == 6 || k.PostQuantum
+}
+
+func keyDisplayID(k pgp.KeySummary) string {
+	if id := strings.ToUpper(strings.TrimSpace(k.KeyID)); id != "" {
+		return id
+	}
+	return shortKeyID(k.Fingerprint)
+}
+
+func subkeyDisplayID(sk pgp.SubkeySummary) string {
+	if id := strings.ToUpper(strings.TrimSpace(sk.KeyID)); id != "" {
+		return id
+	}
+	return shortKeyID(sk.Fingerprint)
+}
+
+func (a *App) keyIDForFingerprint(fpr string) string {
+	for _, k := range a.keys.Get() {
+		if strings.EqualFold(k.Fingerprint, fpr) {
+			return keyDisplayID(k)
+		}
+	}
+	return shortKeyID(fpr)
+}
+
+func presetLabelKey(preset string) string {
+	switch preset {
+	case string(pgp.PresetEd25519):
+		return "modal.genkey.preset.ed25519"
+	case string(pgp.PresetRSA3072):
+		return "modal.genkey.preset.rsa3072"
+	case string(pgp.PresetRSA4096):
+		return "modal.genkey.preset.rsa4096"
+	case string(pgp.PresetPQCHybrid):
+		return "modal.genkey.preset.pqc_hybrid"
+	case string(pgp.PresetPQCHigh):
+		return "modal.genkey.preset.pqc_high"
+	default:
+		return preset
+	}
+}
+
+func rotatePresetOptionsForKey(k *pgp.KeySummary) (options []string, initial string) {
+	if k != nil && effectiveKeyVersion(*k) == 6 {
+		opts := []string{string(pgp.PresetPQCHybrid), string(pgp.PresetPQCHigh)}
+		init := string(pgp.PresetPQCHybrid)
+		if strings.Contains(strings.ToLower(k.Algorithm), "87") {
+			init = string(pgp.PresetPQCHigh)
+		}
+		return opts, init
+	}
+	return []string{string(pgp.PresetEd25519), string(pgp.PresetRSA3072), string(pgp.PresetRSA4096)}, string(pgp.PresetEd25519)
 }
 
 func countExpiringKeys(keys []pgp.KeySummary) int {

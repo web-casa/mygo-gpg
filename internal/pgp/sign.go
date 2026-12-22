@@ -3,6 +3,7 @@ package pgp
 import (
 	"bytes"
 	"crypto"
+	_ "crypto/sha3"
 	"errors"
 	"fmt"
 	"io"
@@ -19,10 +20,11 @@ import (
 
 const maxSignatureBytes = 1 << 20 // 1 MiB
 
-// IsStrongSignatureHash enforces a modern digest allowlist (SHA-256/384/512), rejecting MD5/SHA-1.
+// IsStrongSignatureHash enforces a modern digest allowlist (SHA-256/384/512 and SHA3-256/512),
+// rejecting MD5, SHA-1, RIPEMD-160, and SHA-224.
 func IsStrongSignatureHash(h crypto.Hash) bool {
 	switch h {
-	case crypto.SHA256, crypto.SHA384, crypto.SHA512:
+	case crypto.SHA256, crypto.SHA384, crypto.SHA512, crypto.SHA3_256, crypto.SHA3_512:
 		return true
 	default:
 		return false
@@ -44,16 +46,19 @@ type VerifyCleartextResult struct {
 	Plaintext string `json:"plaintext,omitempty"`
 }
 
-func signingPacketConfig(now time.Time) *packet.Config {
+func signingPacketConfig(signerPub *packet.PublicKey, now time.Time) *packet.Config {
 	nonDet := false
+	isV6 := signerPub != nil && signerPub.Version == 6
 	return &packet.Config{
-		DefaultHash:                         crypto.SHA256,
+		DefaultHash:                         PreferredSignatureHash(signerPub),
+		V6Keys:                              isV6,
 		Time:                                func() time.Time { return now },
 		NonDeterministicSignaturesViaNotation: &nonDet, // Maximize compatibility with gpgv / apt / rpm verifiers.
 	}
 }
 
-// SignDetached produces an ASCII-armored or binary OpenPGP v4 detached signature over src.
+// SignDetached produces an ASCII-armored or binary OpenPGP v4 or v6 detached signature over src.
+// Per RFC 9580 §6.1, armored v6 signatures omit the legacy CRC-24 checksum line.
 func SignDetached(src io.Reader, signerKey *packet.PrivateKey, armored bool) ([]byte, error) {
 	if signerKey == nil {
 		return nil, errors.New("signing private key is required")
@@ -62,26 +67,35 @@ func SignDetached(src io.Reader, signerKey *packet.PrivateKey, armored bool) ([]
 		return nil, errors.New("signing private key is locked")
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	cfg := signingPacketConfig(now)
+	isV6 := signerKey.Version == 6
+	hashAlgo := PreferredSignatureHash(&signerKey.PublicKey)
+	cfg := signingPacketConfig(&signerKey.PublicKey, now)
 
-	h := crypto.SHA256.New()
-	if _, err := io.Copy(h, src); err != nil {
-		return nil, err
-	}
 	sig := &packet.Signature{
+		Version:           signerKey.Version,
 		SigType:           packet.SigTypeBinary,
 		PubKeyAlgo:        signerKey.PubKeyAlgo,
-		Hash:              crypto.SHA256,
+		Hash:              hashAlgo,
 		CreationTime:      now,
-		IssuerKeyId:       &signerKey.KeyId,
+		IssuerKeyVersion:  uint8(signerKey.Version),
 		IssuerFingerprint: signerKey.Fingerprint,
+	}
+	if !isV6 {
+		sig.IssuerKeyId = &signerKey.KeyId
+	}
+	h, err := sig.PrepareSign(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("prepare detached signature: %w", err)
+	}
+	if _, err := io.Copy(h, src); err != nil {
+		return nil, err
 	}
 	if err := sig.Sign(h, signerKey, cfg); err != nil {
 		return nil, fmt.Errorf("create detached signature: %w", err)
 	}
 	var out bytes.Buffer
 	if armored {
-		w, err := armor.Encode(&out, openpgp.SignatureType, nil)
+		w, err := armor.EncodeWithChecksumOption(&out, openpgp.SignatureType, nil, !isV6)
 		if err != nil {
 			return nil, err
 		}
@@ -122,9 +136,10 @@ func VerifyDetached(signed, signature io.Reader, keyring openpgp.EntityList) (*V
 	return classifySigVerify(sig, signer, err, sigBytes), nil
 }
 
-// SignCleartext generates a standards-compliant RFC 4880 cleartext-signed document
-// with mandatory CRC24 armor checksum and trailing newline (required for universal
-// interoperability with Debian/Ubuntu gpgv 2.x and apt-get across RSA & Ed25519 keys).
+// SignCleartext generates a standards-compliant cleartext-signed document.
+// For OpenPGP v4 keys it emits a Hash header and CRC-24 footer for universal gpgv/apt
+// compatibility. For OpenPGP v6 keys (RFC 9580 §6.1 / §6.2.2.3) it omits both the Hash
+// header line and the legacy CRC-24 armor checksum.
 func SignCleartext(plaintext []byte, signerKey *packet.PrivateKey) ([]byte, error) {
 	if signerKey == nil {
 		return nil, errors.New("signing private key is required")
@@ -133,19 +148,40 @@ func SignCleartext(plaintext []byte, signerKey *packet.PrivateKey) ([]byte, erro
 		return nil, errors.New("signing private key is locked")
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	cfg := signingPacketConfig(now)
+	isV6 := signerKey.Version == 6
+	hashAlgo := PreferredSignatureHash(&signerKey.PublicKey)
+	cfg := signingPacketConfig(&signerKey.PublicKey, now)
 
-	// RFC 4880 Section 7.1 canonicalization:
+	sig := &packet.Signature{
+		Version:           signerKey.Version,
+		SigType:           packet.SigTypeText,
+		PubKeyAlgo:        signerKey.PubKeyAlgo,
+		Hash:              hashAlgo,
+		CreationTime:      now,
+		IssuerKeyVersion:  uint8(signerKey.Version),
+		IssuerFingerprint: signerKey.Fingerprint,
+	}
+	if !isV6 {
+		sig.IssuerKeyId = &signerKey.KeyId
+	}
+	h, err := sig.PrepareSign(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("prepare cleartext signature: %w", err)
+	}
+
+	// RFC 4880 Section 7.1 / RFC 9580 Section 7.1 canonicalization:
 	// - Normalize CRLF -> LF, split into lines.
 	// - Hash each line trimmed of trailing SP/TAB, separated by CRLF (no CRLF after final line).
 	// - Output dash-escaped lines followed by a single LF separator before the armor header.
 	normalized := bytes.ReplaceAll(plaintext, []byte("\r\n"), []byte("\n"))
 	lines := bytes.Split(normalized, []byte("\n"))
 
-	h := crypto.SHA256.New()
 	var out bytes.Buffer
 	out.WriteString("-----BEGIN PGP SIGNED MESSAGE-----\n")
-	out.WriteString("Hash: SHA256\n\n")
+	if !isV6 {
+		fmt.Fprintf(&out, "Hash: %s\n", strings.ReplaceAll(hashAlgo.String(), "-", ""))
+	}
+	out.WriteByte('\n')
 
 	for i, line := range lines {
 		if i > 0 {
@@ -161,22 +197,11 @@ func SignCleartext(plaintext []byte, signerKey *packet.PrivateKey) ([]byte, erro
 		out.WriteByte('\n')
 	}
 
-	sig := &packet.Signature{
-		Version:           signerKey.Version,
-		SigType:           packet.SigTypeText,
-		PubKeyAlgo:        signerKey.PubKeyAlgo,
-		Hash:              crypto.SHA256,
-		CreationTime:      now,
-		IssuerKeyId:       &signerKey.KeyId,
-		IssuerKeyVersion:  uint8(signerKey.Version),
-		IssuerFingerprint: signerKey.Fingerprint,
-	}
 	if err := sig.Sign(h, signerKey, cfg); err != nil {
 		return nil, fmt.Errorf("create cleartext signature: %w", err)
 	}
 
-	// Always include RFC 4880 CRC24 checksum (=XXXX) for full gpgv/apt compatibility.
-	w, err := armor.Encode(&out, openpgp.SignatureType, nil)
+	w, err := armor.EncodeWithChecksumOption(&out, openpgp.SignatureType, nil, !isV6)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +217,9 @@ func SignCleartext(plaintext []byte, signerKey *packet.PrivateKey) ([]byte, erro
 }
 
 // VerifyCleartext decodes and verifies an OpenPGP cleartext-signed message (such as APT InRelease).
-// Rejects both arbitrary unsigned prefixes before the BEGIN header and trailing data after END.
+// Rejects arbitrary unsigned prefixes before the BEGIN header, disallowed cleartext headers, and
+// trailing data after END. Per RFC 9580 §6.2.2.3, valid Hash header values are not required to
+// match the signature packet's cryptographic hash algorithm.
 func VerifyCleartext(signed []byte, keyring openpgp.EntityList) (*VerifyCleartextResult, error) {
 	trimmedStart := bytes.TrimLeft(signed, "\r\n")
 	if !bytes.HasPrefix(trimmedStart, []byte("-----BEGIN PGP SIGNED MESSAGE-----")) {
@@ -222,23 +249,6 @@ func VerifyCleartext(signed []byte, keyring openpgp.EntityList) (*VerifyCleartex
 	}
 	sig, signer, err := openpgp.VerifyDetachedSignature(keyring, bytes.NewReader(block.Bytes), block.ArmoredSignature.Body, &packet.Config{})
 	vr := classifySigVerify(sig, signer, err, nil)
-	if vr.Valid && sig != nil {
-		if hdrHashes := block.Headers.Values("Hash"); len(hdrHashes) > 0 {
-			wantName := strings.ToUpper(strings.ReplaceAll(sig.Hash.String(), "-", ""))
-			matched := false
-			for _, hVal := range hdrHashes {
-				if strings.EqualFold(strings.ReplaceAll(strings.TrimSpace(hVal), "-", ""), wantName) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				vr.Valid = false
-				vr.Status = "FAILED"
-				vr.Error = fmt.Sprintf("clearsign Hash header %v does not match signature hash %s", hdrHashes, sig.Hash)
-			}
-		}
-	}
 	return &VerifyCleartextResult{
 		VerifySignatureResult: *vr,
 		Plaintext:             string(block.Plaintext),
@@ -417,6 +427,9 @@ func validateSignatureSemantics(sig *packet.Signature, signer *openpgp.Entity, s
 		}
 		if sk.Sig == nil || sk.Sig.SigExpired(now) {
 			return "EXPIRED", "signing subkey binding signature has expired"
+		}
+		if !IsStrongSignatureHash(sk.Sig.Hash) {
+			return "FAILED", fmt.Sprintf("signing subkey binding signature uses weak or disallowed hash: %s", sk.Sig.Hash)
 		}
 		if sk.Sig.FlagsValid && !sk.Sig.FlagSign {
 			return "FAILED", "signing subkey does not have signing capability"

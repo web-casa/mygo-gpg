@@ -62,7 +62,16 @@ func (a *App) keyDisplayName(fpr string, emptyKey string) string {
 	}
 	for _, k := range a.keys.Get() {
 		if strings.EqualFold(k.Fingerprint, fpr) {
-			return fmt.Sprintf("%s (%s)", k.UserID, shortKeyID(k.Fingerprint))
+			suffix := ""
+			ver := effectiveKeyVersion(k)
+			if ver == 6 && k.PostQuantum {
+				suffix = " [v6 PQC]"
+			} else if ver == 6 {
+				suffix = " [v6]"
+			} else if k.PostQuantum {
+				suffix = " [PQC]"
+			}
+			return fmt.Sprintf("%s (%s)%s", k.UserID, keyDisplayID(k), suffix)
 		}
 	}
 	return shortKeyID(fpr)

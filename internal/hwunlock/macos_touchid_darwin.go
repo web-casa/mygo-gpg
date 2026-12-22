@@ -314,8 +314,9 @@ func (p *MacOSTouchIDProvider) TrustTier() TrustTier { return TrustTierHardware 
 
 func (p *MacOSTouchIDProvider) Available() Capability {
 	capOut := Capability{
-		Kind:      SlotKindMacOSTouchID,
-		TrustTier: TrustTierHardware,
+		Kind:                 SlotKindMacOSTouchID,
+		TrustTier:            TrustTierHardware,
+		DisplaysPromptReason: true,
 	}
 	api := loadDarwinSec()
 	if !api.ready {
@@ -382,6 +383,9 @@ func (p *MacOSTouchIDProvider) Available() Capability {
 }
 
 func (p *MacOSTouchIDProvider) Enroll(ctx context.Context, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -512,6 +516,9 @@ func (p *MacOSTouchIDProvider) Enroll(ctx context.Context, vaultID string, keyEp
 }
 
 func (p *MacOSTouchIDProvider) Unlock(ctx context.Context, vaultID string, keyEpoch uint64, slot HardwareSlot, promptReason string) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

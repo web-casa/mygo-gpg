@@ -22,9 +22,11 @@ import (
 type KeyPreset string
 
 const (
-	PresetEd25519 KeyPreset = "ed25519" // OpenPGP v4 EdDSA + Cv25519 (default modern)
-	PresetRSA3072 KeyPreset = "rsa3072" // OpenPGP v4 RSA-3072 (broad legacy RPM compatibility)
-	PresetRSA4096 KeyPreset = "rsa4096" // OpenPGP v4 RSA-4096
+	PresetEd25519   KeyPreset = "ed25519"    // OpenPGP v4 EdDSA + Cv25519 (default modern)
+	PresetRSA3072   KeyPreset = "rsa3072"    // OpenPGP v4 RSA-3072 (broad legacy RPM compatibility)
+	PresetRSA4096   KeyPreset = "rsa4096"    // OpenPGP v4 RSA-4096
+	PresetPQCHybrid KeyPreset = "pqc-hybrid" // OpenPGP v6 ML-DSA-65+Ed25519 + ML-KEM-768+X25519
+	PresetPQCHigh   KeyPreset = "pqc-high"   // OpenPGP v6 ML-DSA-87+Ed448 + ML-KEM-1024+X448
 
 	DefaultPrimaryLifetime = 3 * 365 * 24 * time.Hour
 	DefaultSubkeyLifetime  = 365 * 24 * time.Hour
@@ -33,6 +35,47 @@ const (
 	minSuffixQueryLen    = 8
 	maxRevokeDescription = 256
 )
+
+// ErrV6PackageSigningUnsupported is returned when an OpenPGP v6 or post-quantum key is used for
+// RPM/APT signing without explicit experimental opt-in.
+var ErrV6PackageSigningUnsupported = errors.New("target RPM/APT verifiers may not support OpenPGP v6/post-quantum signatures; use a v4 key or pass --allow-v6-experimental if your target verifier supports v6/PQC")
+
+// IsPostQuantumAlgorithm reports whether algo is a post-quantum or PQC-hybrid OpenPGP algorithm.
+func IsPostQuantumAlgorithm(algo packet.PublicKeyAlgorithm) bool {
+	switch algo {
+	case packet.PubKeyAlgoMldsa65Ed25519,
+		packet.PubKeyAlgoMldsa87Ed448,
+		packet.PubKeyAlgoMlkem768X25519,
+		packet.PubKeyAlgoMlkem1024X448,
+		packet.PubKeyAlgoSlhdsaShake128s,
+		packet.PubKeyAlgoSlhdsaShake128f,
+		packet.PubKeyAlgoSlhdsaShake256s:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsV6OrPostQuantumKey reports whether pk uses OpenPGP v6 format or a post-quantum algorithm.
+func IsV6OrPostQuantumKey(pk *packet.PublicKey) bool {
+	return pk != nil && (pk.Version == 6 || IsPostQuantumAlgorithm(pk.PubKeyAlgo))
+}
+
+// IsV6Preset reports whether preset generates OpenPGP v6 post-quantum keys.
+func IsV6Preset(preset KeyPreset) bool {
+	return preset == PresetPQCHybrid || preset == PresetPQCHigh
+}
+
+// PreferredSignatureHash returns SHA-512 for high-security 256-bit-category algorithms and SHA-256 otherwise.
+func PreferredSignatureHash(pk *packet.PublicKey) crypto.Hash {
+	if pk != nil {
+		switch pk.PubKeyAlgo {
+		case packet.PubKeyAlgoMldsa87Ed448, packet.PubKeyAlgoEd448, packet.PubKeyAlgoSlhdsaShake256s:
+			return crypto.SHA512
+		}
+	}
+	return crypto.SHA256
+}
 
 type KeySource string
 
@@ -72,6 +115,8 @@ type StoredKeyRecord struct {
 type KeySummary struct {
 	Fingerprint         string          `json:"fingerprint"`
 	KeyID               string          `json:"key_id"`
+	KeyVersion          int             `json:"key_version,omitempty"`
+	PostQuantum         bool            `json:"post_quantum,omitempty"`
 	UserID              string          `json:"user_id"`
 	Algorithm           string          `json:"algorithm"`
 	Status              string          `json:"status"` // active, expired, revoked
@@ -90,6 +135,8 @@ type KeySummary struct {
 type SubkeySummary struct {
 	Fingerprint  string     `json:"fingerprint"`
 	KeyID        string     `json:"key_id"`
+	KeyVersion   int        `json:"key_version,omitempty"`
+	PostQuantum  bool       `json:"post_quantum,omitempty"`
 	Algorithm    string     `json:"algorithm"`
 	Status       string     `json:"status"` // active, expired, revoked
 	CreatedAt    time.Time  `json:"created_at"`
@@ -115,7 +162,38 @@ func ParseRevokeReason(value string) (packet.ReasonForRevocation, string, error)
 	}
 }
 
-func baseV4Config(preset KeyPreset, lifetime time.Duration, now time.Time) (*packet.Config, error) {
+func argon2S2KConfig() *s2k.Config {
+	return &s2k.Config{
+		S2KMode: s2k.Argon2S2K,
+		Argon2Config: &s2k.Argon2Config{
+			NumberOfPasses:      3,
+			DegreeOfParallelism: 4,
+			Memory:              64 * 1024,
+		},
+	}
+}
+
+func secretProtectionConfig(pk *packet.PublicKey, now time.Time) *packet.Config {
+	isV6 := pk != nil && pk.Version == 6
+	cfg := &packet.Config{
+		DefaultHash:   PreferredSignatureHash(pk),
+		DefaultCipher: packet.CipherAES256,
+		V6Keys:        isV6,
+		Time:          func() time.Time { return now },
+	}
+	if isV6 {
+		cfg.AEADConfig = &packet.AEADConfig{DefaultMode: packet.AEADModeOCB}
+		cfg.S2KConfig = argon2S2KConfig()
+	} else {
+		cfg.S2KConfig = &s2k.Config{
+			Hash:     crypto.SHA256,
+			S2KCount: 16777216,
+		}
+	}
+	return cfg
+}
+
+func keyConfigForPreset(preset KeyPreset, lifetime time.Duration, now time.Time) (*packet.Config, error) {
 	cfg := &packet.Config{
 		DefaultHash:   crypto.SHA256,
 		DefaultCipher: packet.CipherAES256,
@@ -139,13 +217,27 @@ func baseV4Config(preset KeyPreset, lifetime time.Duration, now time.Time) (*pac
 	case PresetRSA4096:
 		cfg.Algorithm = packet.PubKeyAlgoRSA
 		cfg.RSABits = 4096
+	case PresetPQCHybrid:
+		cfg.V6Keys = true
+		cfg.Algorithm = packet.PubKeyAlgoMldsa65Ed25519
+		cfg.DefaultHash = crypto.SHA256
+		cfg.DefaultCipher = packet.CipherAES256
+		cfg.AEADConfig = &packet.AEADConfig{DefaultMode: packet.AEADModeOCB}
+		cfg.S2KConfig = argon2S2KConfig()
+	case PresetPQCHigh:
+		cfg.V6Keys = true
+		cfg.Algorithm = packet.PubKeyAlgoMldsa87Ed448
+		cfg.DefaultHash = crypto.SHA512
+		cfg.DefaultCipher = packet.CipherAES256
+		cfg.AEADConfig = &packet.AEADConfig{DefaultMode: packet.AEADModeOCB}
+		cfg.S2KConfig = argon2S2KConfig()
 	default:
-		return nil, fmt.Errorf("unsupported key preset %q (use ed25519, rsa3072, or rsa4096)", preset)
+		return nil, fmt.Errorf("unsupported key preset %q (use ed25519, rsa3072, rsa4096, pqc-hybrid, or pqc-high)", preset)
 	}
 	return cfg, nil
 }
 
-// GenerateKey creates an OpenPGP v4 keypair with:
+// GenerateKey creates an OpenPGP v4 or v6 PQC-hybrid keypair with:
 // - Primary key (default 3y),
 // - Encryption subkey (default 1y),
 // - Dedicated signing subkey with 0x19 primary-key back-signature (default 1y),
@@ -174,7 +266,7 @@ func GenerateKey(opts GenerateOptions) (*StoredKeyRecord, *KeySummary, error) {
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	primaryCfg, err := baseV4Config(opts.Preset, opts.PrimaryLifetime, now)
+	primaryCfg, err := keyConfigForPreset(opts.Preset, opts.PrimaryLifetime, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -187,7 +279,7 @@ func GenerateKey(opts GenerateOptions) (*StoredKeyRecord, *KeySummary, error) {
 	// Adjust initial encryption subkey lifetime to EncryptLifetime if different from primary.
 	if len(entity.Subkeys) > 0 && opts.EncryptLifetime != opts.PrimaryLifetime {
 		encLifetime := uint32(opts.EncryptLifetime / time.Second)
-		encCfg, err := baseV4Config(opts.Preset, opts.EncryptLifetime, now)
+		encCfg, err := keyConfigForPreset(opts.Preset, opts.EncryptLifetime, now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -198,7 +290,7 @@ func GenerateKey(opts GenerateOptions) (*StoredKeyRecord, *KeySummary, error) {
 	}
 
 	// Add dedicated signing subkey (ProtonMail/go-crypto automatically attaches 0x19 back-signature).
-	signCfg, err := baseV4Config(opts.Preset, opts.SigningLifetime, now)
+	signCfg, err := keyConfigForPreset(opts.Preset, opts.SigningLifetime, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -249,26 +341,33 @@ func GenerateRevocationCertificate(entity *openpgp.Entity, reason packet.ReasonF
 	if entity.PrivateKey.Encrypted {
 		return "", errors.New("primary private key must be unlocked before generating revocation certificate")
 	}
+	isV6 := entity.PrimaryKey.Version == 6
+	hashAlgo := PreferredSignatureHash(entity.PrimaryKey)
 	revSig := &packet.Signature{
-		Version:         entity.PrimaryKey.Version,
-		SigType:         packet.SigTypeKeyRevocation,
-		PubKeyAlgo:      entity.PrimaryKey.PubKeyAlgo,
-		Hash:            crypto.SHA256,
-		CreationTime:    now,
-		IssuerKeyId:     &entity.PrimaryKey.KeyId,
-		RevocationReason: &reason,
+		Version:              entity.PrimaryKey.Version,
+		SigType:              packet.SigTypeKeyRevocation,
+		PubKeyAlgo:           entity.PrimaryKey.PubKeyAlgo,
+		Hash:                 hashAlgo,
+		CreationTime:         now,
+		IssuerKeyVersion:     uint8(entity.PrimaryKey.Version),
+		IssuerFingerprint:    entity.PrimaryKey.Fingerprint,
+		RevocationReason:     &reason,
 		RevocationReasonText: reasonText,
 	}
+	if !isV6 {
+		revSig.IssuerKeyId = &entity.PrimaryKey.KeyId
+	}
 	if err := revSig.RevokeKey(entity.PrimaryKey, entity.PrivateKey, &packet.Config{
-		DefaultHash: crypto.SHA256,
+		DefaultHash: hashAlgo,
+		V6Keys:      isV6,
 		Time:        func() time.Time { return now },
 	}); err != nil {
 		return "", err
 	}
 	var buf bytes.Buffer
-	w, err := armor.Encode(&buf, openpgp.PublicKeyType, map[string]string{
+	w, err := armor.EncodeWithChecksumOption(&buf, openpgp.PublicKeyType, map[string]string{
 		"Comment": "OpenPGP revocation certificate generated by mygo-gpg",
-	})
+	}, !isV6)
 	if err != nil {
 		return "", err
 	}
@@ -294,11 +393,14 @@ func RotateSigningSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time.Du
 	if preset == "" {
 		preset = inferPreset(entity.PrimaryKey)
 	}
+	if err := validateSameVersionRotation(entity.PrimaryKey, preset); err != nil {
+		return nil, nil, err
+	}
 	if lifetime <= 0 {
 		lifetime = DefaultSubkeyLifetime
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	cfg, err := baseV4Config(preset, lifetime, now)
+	cfg, err := keyConfigForPreset(preset, lifetime, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -321,11 +423,14 @@ func RotateEncryptionSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time
 	if preset == "" {
 		preset = inferPreset(entity.PrimaryKey)
 	}
+	if err := validateSameVersionRotation(entity.PrimaryKey, preset); err != nil {
+		return nil, nil, err
+	}
 	if lifetime <= 0 {
 		lifetime = DefaultSubkeyLifetime
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	cfg, err := baseV4Config(preset, lifetime, now)
+	cfg, err := keyConfigForPreset(preset, lifetime, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -333,6 +438,19 @@ func RotateEncryptionSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time
 		return nil, nil, fmt.Errorf("add rotated encryption subkey: %w", err)
 	}
 	return reserializeUpdatedSecret(entity, rec, cfg, passphrase, now)
+}
+
+func validateSameVersionRotation(primary *packet.PublicKey, preset KeyPreset) error {
+	isV6Key := primary != nil && primary.Version == 6
+	isV6Preset := IsV6Preset(preset)
+	if isV6Key != isV6Preset {
+		presetVer := "v4"
+		if isV6Preset {
+			presetVer = "v6"
+		}
+		return fmt.Errorf("cannot rotate OpenPGP v%d primary key using %s preset %q (same-version rotation required)", primary.Version, presetVer, preset)
+	}
+	return nil
 }
 
 // RevokeSubkey creates a cryptographic subkey revocation signature on the matched subkey.
@@ -359,14 +477,7 @@ func RevokeSubkey(rec StoredKeyRecord, subkeyQuery, reasonInput, description, pa
 	if entity.Subkeys[subIdx].Revoked(now) {
 		return nil, nil, fmt.Errorf("subkey %s is already revoked", FingerprintHex(entity.Subkeys[subIdx].PublicKey))
 	}
-	cfg := &packet.Config{
-		DefaultHash: crypto.SHA256,
-		Time:        func() time.Time { return now },
-		S2KConfig: &s2k.Config{
-			Hash:     crypto.SHA256,
-			S2KCount: 16777216,
-		},
-	}
+	cfg := secretProtectionConfig(entity.PrimaryKey, now)
 	if err := entity.RevokeSubkey(&entity.Subkeys[subIdx], reason, description, cfg); err != nil {
 		return nil, nil, fmt.Errorf("revoke subkey: %w", err)
 	}
@@ -450,7 +561,8 @@ func SerializeEntityArmored(entity *openpgp.Entity, includePrivate bool) (string
 	if includePrivate {
 		blockType = openpgp.PrivateKeyType
 	}
-	w, err := armor.Encode(&buf, blockType, nil)
+	doChecksum := entity == nil || entity.PrimaryKey == nil || entity.PrimaryKey.Version < 6
+	w, err := armor.EncodeWithChecksumOption(&buf, blockType, nil, doChecksum)
 	if err != nil {
 		return "", err
 	}
@@ -502,13 +614,7 @@ func ExportPrivateKey(rec StoredKeyRecord, unlockPassphrase, exportPassphrase st
 		return nil, err
 	}
 	if exportPassphrase != "" {
-		cfg := &packet.Config{
-			DefaultHash: crypto.SHA256,
-			S2KConfig: &s2k.Config{
-				Hash:     crypto.SHA256,
-				S2KCount: 16777216,
-			},
-		}
+		cfg := secretProtectionConfig(entity.PrimaryKey, time.Now().UTC().Truncate(time.Second))
 		if err := entity.EncryptPrivateKeys([]byte(exportPassphrase), cfg); err != nil {
 			return nil, fmt.Errorf("encrypt exported private key: %w", err)
 		}
@@ -743,6 +849,7 @@ func SummarizeEntity(entity *openpgp.Entity, rec StoredKeyRecord, now time.Time,
 	}
 	expiringSoon := status == "active" && expiresAt != nil && expiresAt.Before(warnThreshold)
 
+	isPQ := IsPostQuantumAlgorithm(entity.PrimaryKey.PubKeyAlgo)
 	subkeys := make([]SubkeySummary, 0, len(entity.Subkeys))
 	for _, sk := range entity.Subkeys {
 		var skExp *time.Time
@@ -764,9 +871,15 @@ func SummarizeEntity(entity *openpgp.Entity, rec StoredKeyRecord, now time.Time,
 		if skSoon {
 			expiringSoon = true
 		}
+		skPQ := IsPostQuantumAlgorithm(sk.PublicKey.PubKeyAlgo)
+		if skPQ && skStatus != "revoked" {
+			isPQ = true
+		}
 		subkeys = append(subkeys, SubkeySummary{
 			Fingerprint:  FingerprintHex(sk.PublicKey),
 			KeyID:        KeyIDHex(sk.PublicKey),
+			KeyVersion:   sk.PublicKey.Version,
+			PostQuantum:  skPQ,
 			Algorithm:    AlgoName(sk.PublicKey.PubKeyAlgo),
 			Status:       skStatus,
 			CreatedAt:    sk.PublicKey.CreationTime.UTC(),
@@ -780,6 +893,8 @@ func SummarizeEntity(entity *openpgp.Entity, rec StoredKeyRecord, now time.Time,
 	return KeySummary{
 		Fingerprint:         FingerprintHex(entity.PrimaryKey),
 		KeyID:               KeyIDHex(entity.PrimaryKey),
+		KeyVersion:          entity.PrimaryKey.Version,
+		PostQuantum:         isPQ,
 		UserID:              uid,
 		Algorithm:           AlgoName(entity.PrimaryKey.PubKeyAlgo),
 		Status:              status,
@@ -822,6 +937,28 @@ func AlgoName(algo packet.PublicKeyAlgorithm) string {
 		return "ecdsa"
 	case packet.PubKeyAlgoDSA:
 		return "dsa"
+	case packet.PubKeyAlgoEd25519:
+		return "ed25519-v6"
+	case packet.PubKeyAlgoEd448:
+		return "ed448-v6"
+	case packet.PubKeyAlgoX25519:
+		return "x25519"
+	case packet.PubKeyAlgoX448:
+		return "x448"
+	case packet.PubKeyAlgoMldsa65Ed25519:
+		return "mldsa65-ed25519"
+	case packet.PubKeyAlgoMldsa87Ed448:
+		return "mldsa87-ed448"
+	case packet.PubKeyAlgoMlkem768X25519:
+		return "mlkem768-x25519"
+	case packet.PubKeyAlgoMlkem1024X448:
+		return "mlkem1024-x448"
+	case packet.PubKeyAlgoSlhdsaShake128s:
+		return "slhdsa-128s"
+	case packet.PubKeyAlgoSlhdsaShake128f:
+		return "slhdsa-128f"
+	case packet.PubKeyAlgoSlhdsaShake256s:
+		return "slhdsa-256s"
 	default:
 		return fmt.Sprintf("algo-%d", algo)
 	}
@@ -880,13 +1017,19 @@ func inferPreset(pk *packet.PublicKey) KeyPreset {
 	if pk == nil {
 		return PresetEd25519
 	}
-	if pk.PubKeyAlgo == packet.PubKeyAlgoRSA {
+	switch pk.PubKeyAlgo {
+	case packet.PubKeyAlgoMldsa65Ed25519:
+		return PresetPQCHybrid
+	case packet.PubKeyAlgoMldsa87Ed448:
+		return PresetPQCHigh
+	case packet.PubKeyAlgoRSA:
 		if bits, err := pk.BitLength(); err == nil && bits >= 4096 {
 			return PresetRSA4096
 		}
 		return PresetRSA3072
+	default:
+		return PresetEd25519
 	}
-	return PresetEd25519
 }
 
 func formatCaps(sig *packet.Signature) string {
@@ -949,7 +1092,7 @@ func findSubkeyIndex(entity *openpgp.Entity, query string) (int, error) {
 			exact = append(exact, idx)
 			continue
 		}
-		if len(norm) >= minSuffixQueryLen && isHex(norm) && strings.HasSuffix(fpr, norm) {
+		if len(norm) >= minSuffixQueryLen && isHex(norm) && (strings.HasSuffix(fpr, norm) || strings.HasPrefix(fpr, norm)) {
 			suffix = append(suffix, idx)
 		}
 	}
@@ -1002,11 +1145,13 @@ func entityMatchesSuffix(e *openpgp.Entity, norm string) bool {
 	if len(norm) < minSuffixQueryLen || !isHex(norm) {
 		return false
 	}
-	if strings.HasSuffix(FingerprintHex(e.PrimaryKey), norm) {
+	primaryFpr := FingerprintHex(e.PrimaryKey)
+	if strings.HasSuffix(primaryFpr, norm) || strings.HasPrefix(primaryFpr, norm) {
 		return true
 	}
 	for _, sk := range e.Subkeys {
-		if strings.HasSuffix(FingerprintHex(sk.PublicKey), norm) {
+		skFpr := FingerprintHex(sk.PublicKey)
+		if strings.HasSuffix(skFpr, norm) || strings.HasPrefix(skFpr, norm) {
 			return true
 		}
 	}

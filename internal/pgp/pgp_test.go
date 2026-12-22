@@ -332,7 +332,7 @@ func TestSignatureSemanticsRevokedSubkeyAndExpiredSignatures(t *testing.T) {
 	past := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
 	lifetime := uint32(60) // expired nearly 2 hours ago
 	payload := []byte("expired signature test\n")
-	cfg := signingPacketConfig(past)
+	cfg := signingPacketConfig(&signPriv.PublicKey, past)
 
 	hDet := crypto.SHA256.New()
 	_, _ = hDet.Write(payload)
@@ -441,7 +441,7 @@ func makeCleartextWithCustomSig(t *testing.T, payload []byte, signer *packet.Pri
 		IssuerKeyVersion:  uint8(signer.Version),
 		IssuerFingerprint: signer.Fingerprint,
 	}
-	if err := sig.Sign(h, signer, signingPacketConfig(creation)); err != nil {
+	if err := sig.Sign(h, signer, signingPacketConfig(&signer.PublicKey, creation)); err != nil {
 		t.Fatal(err)
 	}
 	aw, err := armor.Encode(&buf, openpgp.SignatureType, nil)
@@ -521,7 +521,7 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 
 	// Subtest 2: Expired signing subkey (while primary is still valid).
 	t.Run("expired_subkey", func(t *testing.T) {
-		primaryCfg, err := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		primaryCfg, err := keyConfigForPreset(PresetEd25519, 365*24*time.Hour, past)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -529,7 +529,7 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		subCfg, _ := baseV4Config(PresetEd25519, 3600*time.Second, past) // expired ~47h ago
+		subCfg, _ := keyConfigForPreset(PresetEd25519, 3600*time.Second, past) // expired ~47h ago
 		if err := ent.AddSigningSubkey(subCfg); err != nil {
 			t.Fatal(err)
 		}
@@ -665,7 +665,7 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 		}
 		encFile, encDir := encryptBoth(t, ent, ent)
 
-		if err := ent.RevokeKey(packet.KeyCompromised, "primary revoked", signingPacketConfig(curNow)); err != nil {
+		if err := ent.RevokeKey(packet.KeyCompromised, "primary revoked", signingPacketConfig(ent.PrimaryKey, curNow)); err != nil {
 			t.Fatal(err)
 		}
 		revKR := openpgp.EntityList{ent}
@@ -691,12 +691,12 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 
 	// Subtest 5: Expired primary key & expired subkey binding signature.
 	t.Run("expired_primary_and_binding_sig", func(t *testing.T) {
-		pCfg, _ := baseV4Config(PresetEd25519, 3600*time.Second, past)
+		pCfg, _ := keyConfigForPreset(PresetEd25519, 3600*time.Second, past)
 		ent, err := openpgp.NewEntity("ExpPrim", "", "expprim@example.com", pCfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		sCfg, _ := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		sCfg, _ := keyConfigForPreset(PresetEd25519, 365*24*time.Hour, past)
 		if err := ent.AddSigningSubkey(sCfg); err != nil {
 			t.Fatal(err)
 		}
@@ -718,12 +718,12 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 		}
 
 		// Subkey binding signature expired (SigLifetimeSecs on sk.Sig expired).
-		pCfg2, _ := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		pCfg2, _ := keyConfigForPreset(PresetEd25519, 365*24*time.Hour, past)
 		ent2, err := openpgp.NewEntity("ExpBind", "", "expbind@example.com", pCfg2)
 		if err != nil {
 			t.Fatal(err)
 		}
-		sCfg2, _ := baseV4Config(PresetEd25519, 365*24*time.Hour, past)
+		sCfg2, _ := keyConfigForPreset(PresetEd25519, 365*24*time.Hour, past)
 		if err := ent2.AddSigningSubkey(sCfg2); err != nil {
 			t.Fatal(err)
 		}
@@ -917,14 +917,24 @@ func TestClearsignNormalizationAndGPGInterop(t *testing.T) {
 		})
 	}
 
-	// Verify mismatched Hash header is rejected.
+	// Per RFC 9580 §6.2.2.3, valid Hash header values are informational and ignored during verification
+	// (cryptographic signature packet hash + IsStrongSignatureHash are authoritative), while unknown
+	// headers remain rejected.
 	signedOK, err := SignCleartext([]byte("hash check\n"), priv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	badHdr := bytes.Replace(signedOK, []byte("Hash: SHA256"), []byte("Hash: SHA512"), 1)
-	if vBad, err := VerifyCleartext(badHdr, kr); err != nil || vBad.Valid {
-		t.Fatalf("expected mismatched Hash header to fail, got %+v err=%v", vBad, err)
+	diffHdr := bytes.Replace(signedOK, []byte("Hash: SHA256"), []byte("Hash: SHA512"), 1)
+	if vDiff, err := VerifyCleartext(diffHdr, kr); err != nil || !vDiff.Valid {
+		t.Fatalf("expected RFC 9580 cleartext verify to ignore valid Hash header mismatch, got %+v err=%v", vDiff, err)
+	}
+	unknownHdr := bytes.Replace(signedOK, []byte("Hash: SHA256"), []byte("X-Evil: nope"), 1)
+	if vUnk, err := VerifyCleartext(unknownHdr, kr); err != nil || vUnk.Valid {
+		t.Fatalf("expected unknown cleartext header to fail, got %+v err=%v", vUnk, err)
+	}
+	emptyHdr := bytes.Replace(signedOK, []byte("Hash: SHA256"), []byte("Hash: "), 1)
+	if vEmpty, err := VerifyCleartext(emptyHdr, kr); err != nil || vEmpty.Valid {
+		t.Fatalf("expected empty Hash cleartext header to fail, got %+v err=%v", vEmpty, err)
 	}
 
 	// Weak hash (SHA-1) clearsign rejected.
@@ -1490,7 +1500,7 @@ func TestCodexDomainBRegressions(t *testing.T) {
 
 	// CODEX-B-06 & CODEX-C-08: Same-second signing subkey rotation tie-breaker + EncryptOptions.SignerSubkey.
 	fixedTime := time.Now().UTC().Truncate(time.Second)
-	cfg, err := baseV4Config(PresetEd25519, DefaultSubkeyLifetime, fixedTime)
+	cfg, err := keyConfigForPreset(PresetEd25519, DefaultSubkeyLifetime, fixedTime)
 	if err != nil {
 		t.Fatal(err)
 	}

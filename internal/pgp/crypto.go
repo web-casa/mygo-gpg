@@ -59,10 +59,15 @@ type DecryptResult struct {
 	DecryptedModTime time.Time `json:"decrypted_mod_time,omitempty"`
 }
 
-func encryptConfig(compress bool) *packet.Config {
+func encryptConfig(compress, useSEIPDv2 bool, signerPub *packet.PublicKey, now time.Time) *packet.Config {
 	cfg := &packet.Config{
-		DefaultHash:   crypto.SHA256,
+		DefaultHash:   PreferredSignatureHash(signerPub),
 		DefaultCipher: packet.CipherAES256,
+		V6Keys:        signerPub != nil && signerPub.Version == 6,
+		Time:          func() time.Time { return now },
+	}
+	if useSEIPDv2 {
+		cfg.AEADConfig = &packet.AEADConfig{DefaultMode: packet.AEADModeOCB}
 	}
 	if compress {
 		cfg.DefaultCompressionAlgo = packet.CompressionZLIB
@@ -86,6 +91,38 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 	if len(opts.Recipients) == 0 && opts.SymmetricPassphrase == "" {
 		return 0, errors.New("at least one recipient key or a symmetric passphrase is required")
 	}
+	now := time.Now().UTC().Truncate(time.Second)
+	var anyPQ, allPQ, allSEIPDv2 bool
+	if len(opts.Recipients) > 0 {
+		allPQ = true
+		allSEIPDv2 = true
+		for _, r := range opts.Recipients {
+			if r == nil || r.PrimaryKey == nil {
+				return 0, errors.New("recipient key is nil")
+			}
+			encKey, ok := r.EncryptionKey(now)
+			if !ok || encKey.PublicKey == nil {
+				return 0, fmt.Errorf("recipient %s has no valid encryption key", FingerprintHex(r.PrimaryKey))
+			}
+			if encKey.SelfSignature != nil && !IsStrongSignatureHash(encKey.SelfSignature.Hash) {
+				return 0, fmt.Errorf("recipient %s encryption subkey binding signature uses weak or disallowed hash: %s", FingerprintHex(r.PrimaryKey), encKey.SelfSignature.Hash)
+			}
+			if encKey.PublicKey.IsPQ() {
+				anyPQ = true
+			} else {
+				allPQ = false
+			}
+			primarySelfSig, _ := r.PrimarySelfSignature()
+			if primarySelfSig == nil || !primarySelfSig.SEIPDv2 {
+				allSEIPDv2 = false
+			}
+		}
+		if anyPQ && (!allPQ || !allSEIPDv2) {
+			return 0, errors.New("refusing to mix post-quantum and classical or non-SEIPDv2 recipients in a single ciphertext")
+		}
+	}
+	useSEIPDv2 := len(opts.Recipients) > 0 && allSEIPDv2
+
 	signer := opts.Signer
 	if len(opts.Recipients) > 0 && opts.Signer != nil && opts.SignerSubkey != nil {
 		var err error
@@ -94,11 +131,18 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 			return 0, err
 		}
 	}
+	var signerPub *packet.PublicKey
+	if opts.SignerSubkey != nil {
+		signerPub = &opts.SignerSubkey.PublicKey
+	} else if opts.Signer != nil {
+		signerPub = opts.Signer.PrimaryKey
+	}
 	out := dst
 	var armorWriter io.WriteCloser
 	if opts.Armor {
 		var err error
-		armorWriter, err = armor.Encode(dst, "PGP MESSAGE", nil)
+		// Per RFC 9580 §6.1, omit the legacy CRC-24 footer on SEIPDv2 messages; retain it on SEIPDv1.
+		armorWriter, err = armor.EncodeWithChecksumOption(dst, "PGP MESSAGE", nil, !useSEIPDv2)
 		if err != nil {
 			return 0, err
 		}
@@ -108,9 +152,9 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 	hints := &openpgp.FileHints{
 		IsBinary: true,
 		FileName: filepath.Base(opts.FileName),
-		ModTime:  time.Now().UTC(),
+		ModTime:  now,
 	}
-	cfg := encryptConfig(opts.Compress)
+	cfg := encryptConfig(opts.Compress, useSEIPDv2, signerPub, now)
 
 	var plainWriter io.WriteCloser
 	var err error
@@ -525,40 +569,15 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 	return res, nil
 }
 
-const (
-	maxArmorLineBytes = 4096
-	openPGPCRC24Init  = uint32(0xB704CE)
-	openPGPCRC24Poly  = uint32(0x1864CFB)
-)
-
-type crc24Reader struct {
-	r   io.Reader
-	crc uint32
-}
-
-func (c *crc24Reader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	for i := range n {
-		c.crc ^= uint32(p[i]) << 16
-		for range 8 {
-			c.crc <<= 1
-			if c.crc&0x1000000 != 0 {
-				c.crc ^= openPGPCRC24Poly
-			}
-		}
-		c.crc &= 0xFFFFFF
-	}
-	return n, err
-}
+const maxArmorLineBytes = 4096
 
 type strictArmorLineReader struct {
-	br           *bufio.Reader
-	blockType    string
-	buf          []byte
-	eof          bool
-	sawChecksum  bool
-	checksumLine string
-	sawEnd       bool
+	br          *bufio.Reader
+	blockType   string
+	buf         []byte
+	eof         bool
+	sawChecksum bool
+	sawEnd      bool
 }
 
 func (l *strictArmorLineReader) Read(p []byte) (int, error) {
@@ -590,9 +609,10 @@ func (l *strictArmorLineReader) Read(p []byte) (int, error) {
 		l.eof = true
 		return 0, io.EOF
 	}
-	if len(line) == 5 && line[0] == '=' {
+	// RFC 9580 §6.1: recognize an optional leading '=' checksum line and stop base64 feeding
+	// without rejecting solely on absent, mismatched, or malformed CRC-24 checksums.
+	if line[0] == '=' {
 		l.sawChecksum = true
-		l.checksumLine = string(line[1:])
 		l.eof = true
 		return 0, io.EOF
 	}
@@ -610,7 +630,6 @@ type strictArmorDecoder struct {
 	br        *bufio.Reader
 	blockType string
 	lineR     strictArmorLineReader
-	crcR      *crc24Reader
 	body      io.Reader
 }
 
@@ -657,27 +676,13 @@ func newStrictArmorDecoder(br *bufio.Reader) (*strictArmorDecoder, error) {
 		blockType: blockType,
 	}
 	d.lineR = strictArmorLineReader{br: br, blockType: blockType}
-	d.crcR = &crc24Reader{
-		r:   base64.NewDecoder(base64.StdEncoding, &d.lineR),
-		crc: openPGPCRC24Init,
-	}
-	d.body = d.crcR
+	d.body = base64.NewDecoder(base64.StdEncoding, &d.lineR)
 	return d, nil
 }
 
 func (d *strictArmorDecoder) finish() error {
-	if d.lineR.sawChecksum {
-		rawCRC, err := base64.StdEncoding.DecodeString(d.lineR.checksumLine)
-		if err != nil || len(rawCRC) != 3 {
-			return errors.New("malformed PGP armor CRC-24 checksum")
-		}
-		wantCRC := uint32(rawCRC[0])<<16 | uint32(rawCRC[1])<<8 | uint32(rawCRC[2])
-		if d.crcR.crc != wantCRC {
-			return fmt.Errorf("PGP armor CRC-24 checksum mismatch (got 0x%06x, want 0x%06x)", d.crcR.crc, wantCRC)
-		}
-	}
-	// If base64 decoding stopped before observing the checksum/END line (e.g., due to trailing
-	// base64 bytes inside the armor block), consume/validate the END line explicitly.
+	// If base64 decoding stopped before observing the checksum/END line (e.g., due to an optional
+	// CRC-24 line or trailing bytes inside the armor block), require the very next line to be END.
 	if !d.lineR.sawEnd {
 		want := "-----END " + d.blockType + "-----"
 		line, err := readArmorLine(d.br, maxArmorLineBytes)

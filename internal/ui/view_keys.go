@@ -86,15 +86,24 @@ func (a *App) renderKeysView() {
 								mui.Row().Style(s.Gap(6), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 									uid := k.UserID
 									if uid == "" {
-										uid = shortKeyID(k.Fingerprint)
+										uid = keyDisplayID(k)
 									}
 									mui.Text(uid).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
 									if isDef {
 										uiPill(a.tr("common.default"), toneAccent)
 									}
 								})
-								mui.Text(shortKeyID(k.Fingerprint)).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								mui.Text(keyDisplayID(k)).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 								mui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
+									ver := effectiveKeyVersion(k)
+									if ver == 6 {
+										uiPill("v6", toneAccent)
+									} else {
+										uiPill("v4", toneMuted)
+									}
+									if k.PostQuantum {
+										uiPill(a.tr("keys.badge.pqc"), toneAccent)
+									}
 									uiPill(k.Algorithm, toneMuted)
 									if k.HasSecret {
 										uiPill(a.tr("common.secret_key"), toneAccent)
@@ -153,6 +162,17 @@ func (a *App) selectedKey() *pgp.KeySummary {
 	return nil
 }
 
+func (a *App) selectedKeyPeek() *pgp.KeySummary {
+	selFpr := a.selectedKeyFpr.Peek()
+	for _, k := range a.keys.Peek() {
+		if strings.EqualFold(k.Fingerprint, selFpr) {
+			cp := k
+			return &cp
+		}
+	}
+	return nil
+}
+
 func (a *App) renderKeyDetail(k pgp.KeySummary) {
 	st := a.status.Get()
 	unlocked := st != nil && st.Unlocked
@@ -164,6 +184,14 @@ func (a *App) renderKeyDetail(k pgp.KeySummary) {
 			mui.Column().Style(s.Gap(3), s.Grow(1), s.MinWidth(0)).Children(func() {
 				mui.Text(k.UserID).Style(stTitleLG)
 				mui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+					if effectiveKeyVersion(k) == 6 {
+						uiPill("v6", toneAccent)
+					} else {
+						uiPill("v4", toneMuted)
+					}
+					if k.PostQuantum {
+						uiPill(a.tr("keys.badge.pqc"), toneAccent)
+					}
 					uiPill(k.Algorithm, toneMuted)
 					if k.Capabilities != "" {
 						uiPill(k.Capabilities, toneMuted)
@@ -197,9 +225,13 @@ func (a *App) renderKeyDetail(k pgp.KeySummary) {
 			})
 		})
 
-		// 40-char Fingerprint Box + Concealed Copy.
+		// Primary Fingerprint Box + Concealed Copy.
 		mui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
-			mui.Text(a.tr("keys.fingerprint")).Style(stLabel)
+			fpLabelKey := "keys.fingerprint"
+			if effectiveKeyVersion(k) == 6 {
+				fpLabelKey = "keys.fingerprint_v6"
+			}
+			mui.Text(a.tr(fpLabelKey)).Style(stLabel)
 			mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 				mui.Text(formatFingerprint(k.Fingerprint)).Style(stMonoBlock, s.Grow(1)).Selectable()
 				mui.Button(a.tr("common.copy")).OnClick(func() {
@@ -315,7 +347,15 @@ func (a *App) renderKeyDetail(k pgp.KeySummary) {
 				mui.Row().Style(stSubCard, s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill)).Children(func() {
 					mui.Column().Style(s.Gap(4), s.Grow(1), s.MinWidth(0)).Children(func() {
 						mui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-							mui.Text(shortKeyID(sub.Fingerprint)).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Semibold))
+							mui.Text(subkeyDisplayID(sub)).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Semibold))
+							if effectiveSubkeyVersion(sub) == 6 {
+								uiPill("v6", toneAccent)
+							} else {
+								uiPill("v4", toneMuted)
+							}
+							if sub.PostQuantum {
+								uiPill(a.tr("keys.badge.pqc"), toneAccent)
+							}
 							uiPill(sub.Algorithm, toneMuted)
 							if sub.Capabilities != "" {
 								uiPill(sub.Capabilities, toneAccent)
@@ -361,7 +401,7 @@ func (a *App) exportPublicKeyFlow(fpr string, armored bool) {
 	if !armored {
 		ext = "gpg"
 	}
-	defaultName := fmt.Sprintf("key-%s.%s", shortKeyID(fpr), ext)
+	defaultName := fmt.Sprintf("key-%s.%s", a.keyIDForFingerprint(fpr), ext)
 	if a.hooks.SaveDialog == nil {
 		// Headless/no-dialog fallback: copy ASCII armor to concealed clipboard when armored.
 		if armored {
@@ -401,7 +441,7 @@ func (a *App) exportPublicKeyFlow(fpr string, armored bool) {
 }
 
 func (a *App) exportRevocationFlow(fpr string) {
-	defaultName := fmt.Sprintf("revoke-%s.asc", shortKeyID(fpr))
+	defaultName := fmt.Sprintf("revoke-%s.asc", a.keyIDForFingerprint(fpr))
 	if a.hooks.SaveDialog == nil {
 		a.runAsync("keys.btn.export_rev", func(ctx context.Context, post func(func())) error {
 			rev, _, err := a.svc.ExportRevocationCert(ctx, fpr)

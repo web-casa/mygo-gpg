@@ -31,6 +31,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 	// ci rpm-sign
 	{
 		var keyFile, passFile, subkeyID, outPath string
+		var allowV6Exp bool
 		rpmSign := &cobra.Command{
 			Use:   "rpm-sign <package.rpm>...",
 			Short: "Sign RPM package(s) in headless CI mode",
@@ -43,9 +44,10 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
+				signOpts := rpm.SignOptions{AllowV6Experimental: allowV6Exp}
 				results := make([]*rpm.SignResult, 0, len(args))
 				for _, f := range args {
-					res, err := rpm.SignFile(cmd.Context(), f, outPath, mat.PrivateKey)
+					res, err := rpm.SignFileWithOptions(cmd.Context(), f, outPath, mat.PrivateKey, signOpts)
 					if err != nil {
 						return rc.emitFail(results, err, nil)
 					}
@@ -60,6 +62,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 		rpmSign.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file (or MYGO_GPG_CI_PASSPHRASE_FILE / MYGO_GPG_CI_PASSPHRASE)")
 		rpmSign.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		rpmSign.Flags().StringVarP(&outPath, "output", "o", "", "Optional output path (single file)")
+		rpmSign.Flags().BoolVar(&allowV6Exp, "allow-v6-experimental", false, "Allow experimental OpenPGP v6 / PQC RPM signing (requires strong PAYLOADDIGEST)")
 		ciCmd.AddCommand(rpmSign)
 	}
 
@@ -102,6 +105,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 	// ci repomd-sign
 	{
 		var keyFile, passFile, subkeyID, outPath string
+		var allowV6Exp bool
 		repomdSign := &cobra.Command{
 			Use:   "repomd-sign <repomd.xml>",
 			Short: "Sign repomd.xml -> repomd.xml.asc in headless CI mode",
@@ -111,7 +115,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
-				sigPath, err := rpm.SignRepomd(args[0], outPath, mat.PrivateKey)
+				sigPath, err := rpm.SignRepomdWithOptions(args[0], outPath, mat.PrivateKey, rpm.SignOptions{AllowV6Experimental: allowV6Exp})
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
@@ -124,6 +128,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 		repomdSign.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file")
 		repomdSign.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		repomdSign.Flags().StringVarP(&outPath, "output", "o", "", "Output signature path")
+		repomdSign.Flags().BoolVar(&allowV6Exp, "allow-v6-experimental", false, "Allow experimental OpenPGP v6 / PQC repomd.xml signing")
 		ciCmd.AddCommand(repomdSign)
 	}
 
@@ -161,7 +166,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 	{
 		var keyFile, passFile, subkeyID, layout, suite, codename, component, origin, label, desc, pubAsc, pubGpg string
 		var debSources []string
-		var copyDebs bool
+		var copyDebs, allowV6Exp bool
 		var validDays int
 		aptBuild := &cobra.Command{
 			Use:   "apt-build <repo-root>",
@@ -177,19 +182,20 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 					validFor = time.Duration(validDays) * 24 * time.Hour
 				}
 				opts := apt.BuildRepoOptions{
-					RepoRoot:        args[0],
-					DebSources:      debSources,
-					Layout:          apt.RepoLayout(layout),
-					Suite:           suite,
-					Codename:        codename,
-					Component:       component,
-					Origin:          origin,
-					Label:           label,
-					Description:     desc,
-					ValidFor:        validFor,
-					CopyDebsToPool:  copyDebs,
-					PubKeyArmorName: pubAsc,
-					PubKeyBinName:   pubGpg,
+					RepoRoot:            args[0],
+					DebSources:          debSources,
+					Layout:              apt.RepoLayout(layout),
+					Suite:               suite,
+					Codename:            codename,
+					Component:           component,
+					Origin:              origin,
+					Label:               label,
+					Description:         desc,
+					ValidFor:            validFor,
+					CopyDebsToPool:      copyDebs,
+					PubKeyArmorName:     pubAsc,
+					PubKeyBinName:       pubGpg,
+					AllowV6Experimental: allowV6Exp,
 				}
 				if pubAsc != "" || pubGpg != "" {
 					cp := mat.Record
@@ -219,6 +225,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 		aptBuild.Flags().IntVar(&validDays, "valid-days", 0, "Optional Valid-Until duration in days")
 		aptBuild.Flags().StringVar(&pubAsc, "export-asc", "", "Optional armored repo pubkey filename")
 		aptBuild.Flags().StringVar(&pubGpg, "export-gpg", "", "Optional binary repo pubkey filename")
+		aptBuild.Flags().BoolVar(&allowV6Exp, "allow-v6-experimental", false, "Allow experimental OpenPGP v6 / PQC APT repository signing")
 		ciCmd.AddCommand(aptBuild)
 	}
 

@@ -42,13 +42,35 @@ var (
 	ErrProviderUnavailable = errors.New("hardware unlock provider is not available on this host")
 	ErrUserCanceled        = errors.New("hardware unlock canceled by user")
 	ErrHighSecTierRequired = errors.New("high-security per-operation confirmation requires a hardware-backed unlock slot")
+	ErrNonInteractive      = errors.New("hardware unlock interaction is disabled in non-interactive mode")
 )
 
+type nonInteractiveCtxKey struct{}
+
+// WithNonInteractive marks ctx so hardware unlock enrollment, unlock, and PIN prompts fail fast
+// without touching OS biometric APIs or HID devices.
+func WithNonInteractive(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, nonInteractiveCtxKey{}, true)
+}
+
+// IsNonInteractive reports whether ctx disables hardware unlock interaction.
+func IsNonInteractive(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(nonInteractiveCtxKey{}).(bool)
+	return v
+}
+
 type Capability struct {
-	Kind      SlotKind  `json:"kind"`
-	TrustTier TrustTier `json:"trust_tier"`
-	Available bool      `json:"available"`
-	Reason    string    `json:"reason,omitempty"`
+	Kind                 SlotKind  `json:"kind"`
+	TrustTier            TrustTier `json:"trust_tier"`
+	Available            bool      `json:"available"`
+	DisplaysPromptReason bool      `json:"displays_prompt_reason"`
+	Reason               string    `json:"reason,omitempty"`
 }
 
 // HardwareSlot stores the public metadata and wrapped rootKey blob for a bound biometric/Passkey device.
@@ -163,4 +185,28 @@ func (r *Registry) Capabilities() []Capability {
 		out = append(out, p.Available())
 	}
 	return out
+}
+
+// Enroll dispatches enrollment to the provider for kind unless ctx forbids interaction.
+func (r *Registry) Enroll(ctx context.Context, kind SlotKind, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
+	p, err := r.Get(kind)
+	if err != nil {
+		return nil, err
+	}
+	return p.Enroll(ctx, vaultID, keyEpoch, label, rootKey)
+}
+
+// Unlock dispatches unlock to the provider for slot.Kind unless ctx forbids interaction.
+func (r *Registry) Unlock(ctx context.Context, vaultID string, keyEpoch uint64, slot HardwareSlot, promptReason string) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
+	p, err := r.Get(slot.Kind)
+	if err != nil {
+		return nil, err
+	}
+	return p.Unlock(ctx, vaultID, keyEpoch, slot, promptReason)
 }

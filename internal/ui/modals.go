@@ -229,11 +229,27 @@ func (a *App) renderGenerateKeyModal() {
 		mui.Row().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
 			mui.Column().Style(s.Grow(1), s.Gap(5)).Children(func() {
 				mui.Text(a.tr("modal.genkey.preset")).Style(stLabel)
-				mui.Select(preset, []string{string(pgp.PresetEd25519), string(pgp.PresetRSA3072), string(pgp.PresetRSA4096)}).
-					Label(a.tr("modal.genkey.preset")).Style(s.Width(s.Fill))
+				mui.SelectNamed(preset, []string{
+					string(pgp.PresetEd25519),
+					string(pgp.PresetRSA3072),
+					string(pgp.PresetRSA4096),
+					string(pgp.PresetPQCHybrid),
+					string(pgp.PresetPQCHigh),
+				}, func(v string) string {
+					return i18n.T(a.lang.Get(), presetLabelKey(v))
+				}).Label(a.tr("modal.genkey.preset")).Style(s.Width(s.Fill))
 			})
 			uiFormField(a.tr("modal.genkey.expiry"), func() {
 				mui.TextInput(expiryYears).Label(a.tr("modal.genkey.expiry")).Style(s.Width(s.Fill))
+			})
+		})
+		mui.Show(func() bool {
+			p := preset.Get()
+			return p == string(pgp.PresetPQCHybrid) || p == string(pgp.PresetPQCHigh)
+		}, func() {
+			mui.Row().Style(stBannerAccent, s.Width(s.Fill)).Children(func() {
+				mui.Icon(lucide.ShieldCheck()).Style(stIcon18)
+				mui.Text(a.tr("modal.genkey.pqc_info")).Style(s.FontSize(12), s.Grow(1))
 			})
 		})
 		uiCheckboxRow(setDefault, a.tr("modal.genkey.set_default"))
@@ -518,9 +534,10 @@ func (a *App) renderRotateSubkeyModal() {
 		if mode == "encrypt" {
 			titleKey = "modal.rot_sub.title_enc"
 		}
-		panel.Label(a.tr(titleKey)).Style(s.Width(460), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr(titleKey)).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
 
-		preset := mui.NewSignal(string(pgp.PresetEd25519))
+		presetOpts, initPreset := rotatePresetOptionsForKey(a.selectedKeyPeek())
+		preset := mui.NewSignal(initPreset)
 		days := mui.NewSignal("365")
 		keyPass := mui.NewSignal("")
 		formErr := mui.NewSignal("")
@@ -530,8 +547,9 @@ func (a *App) renderRotateSubkeyModal() {
 		mui.Show(func() bool { return formErr.Get() != "" }, func() {
 			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
 		})
-		mui.Select(preset, []string{string(pgp.PresetEd25519), string(pgp.PresetRSA3072), string(pgp.PresetRSA4096)}).
-			Label(a.tr("modal.genkey.preset")).Style(s.Width(s.Fill))
+		mui.SelectNamed(preset, presetOpts, func(v string) string {
+			return i18n.T(a.lang.Get(), presetLabelKey(v))
+		}).Label(a.tr("modal.genkey.preset")).Style(s.Width(s.Fill))
 		uiFormField(a.tr("pkg.apt.valid_days"), func() {
 			mui.TextInput(days).Label(a.tr("pkg.apt.valid_days")).Style(s.Width(s.Fill))
 		})
@@ -1144,7 +1162,7 @@ func (a *App) renderDeleteConfirms() {
 		panel.Label(a.tr("keys.delete.confirm_title")).Style(s.Width(420), s.Padding(22), s.Gap(12), s.Radius(14))
 		mui.Text(a.tr("keys.delete.confirm_title")).Style(stTitleLG)
 		mui.Text(func() string {
-			return i18n.Tf(a.lang.Get(), "keys.delete.confirm_msg", shortKeyID(a.alertDeleteKeyFpr.Get()))
+			return i18n.Tf(a.lang.Get(), "keys.delete.confirm_msg", a.keyIDForFingerprint(a.alertDeleteKeyFpr.Get()))
 		}).Style(stMuted)
 		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
 			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.alertDeleteKeyOpen.Set(false) })

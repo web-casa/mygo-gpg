@@ -13,13 +13,14 @@ import (
 // MockProvider implements an in-memory software provider for deterministic M1/M2 testing of both
 // hardware-tier and OS-convenience-tier enrollment, unlock, cancellation, and high-security flows.
 type MockProvider struct {
-	kind      SlotKind
-	tier      TrustTier
-	mu        sync.Mutex
-	secrets   map[string][]byte // slotID -> simulated hardware PRF secret
-	NextErr   error
-	AvailableFlag bool
-	UnlockCalls   int
+	kind                 SlotKind
+	tier                 TrustTier
+	mu                   sync.Mutex
+	secrets              map[string][]byte // slotID -> simulated hardware PRF secret
+	NextErr              error
+	AvailableFlag        bool
+	DisplaysPromptReason bool
+	UnlockCalls          int
 }
 
 func NewMockProvider(tier TrustTier) *MockProvider {
@@ -28,10 +29,11 @@ func NewMockProvider(tier TrustTier) *MockProvider {
 		kind = SlotKindMockConvenience
 	}
 	return &MockProvider{
-		kind:          kind,
-		tier:          tier,
-		secrets:       make(map[string][]byte),
-		AvailableFlag: true,
+		kind:                 kind,
+		tier:                 tier,
+		secrets:              make(map[string][]byte),
+		AvailableFlag:        true,
+		DisplaysPromptReason: tier == TrustTierHardware,
 	}
 }
 
@@ -46,14 +48,18 @@ func (m *MockProvider) Available() Capability {
 		reason = "disabled by test"
 	}
 	return Capability{
-		Kind:      m.kind,
-		TrustTier: m.tier,
-		Available: m.AvailableFlag,
-		Reason:    reason,
+		Kind:                 m.kind,
+		TrustTier:            m.tier,
+		Available:            m.AvailableFlag,
+		DisplaysPromptReason: m.DisplaysPromptReason,
+		Reason:               reason,
 	}
 }
 
 func (m *MockProvider) Enroll(ctx context.Context, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -107,6 +113,9 @@ func (m *MockProvider) Enroll(ctx context.Context, vaultID string, keyEpoch uint
 }
 
 func (m *MockProvider) Unlock(ctx context.Context, vaultID string, keyEpoch uint64, slot HardwareSlot, _ string) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

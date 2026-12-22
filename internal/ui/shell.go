@@ -355,6 +355,22 @@ func (a *App) renderMainPane(bar mui.Reader[mui.TitleBar]) {
 
 		mui.Divider()
 
+		// App-level operation intent banner (visible while awaiting hardware confirmation on platforms
+		// such as Windows Hello / FIDO2 whose OS dialogs do not display promptReason).
+		mui.Show(func() bool { return a.opIntent.Get() != "" }, func() {
+			mui.Column().Style(s.Padding(10, 22, 0, 22), s.NoShrink(true)).Children(func() {
+				mui.Row().Style(stBannerAccent, s.Width(s.Fill)).Children(func() {
+					mui.Icon(lucide.Fingerprint()).Style(stIcon18)
+					mui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+						mui.Text(func() string {
+							return i18n.T(a.lang.Get(), "intent.banner_title") + " " + a.opIntent.Get()
+						}).Style(s.FontSize(12), s.FontWeight(s.Semibold)).Selectable()
+						mui.Text(a.tr("intent.banner_app_only_note")).Style(s.FontSize(11))
+					})
+				})
+			})
+		})
+
 		// Main Route Body.
 		mui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
 			mui.Dynamic(func() {

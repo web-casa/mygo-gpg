@@ -178,15 +178,32 @@ type SignResult struct {
 	SignedAt          time.Time   `json:"signed_at"`
 }
 
+// SignOptions configures RPM package and repomd signing behavior.
+type SignOptions struct {
+	// AllowV6Experimental permits experimental OpenPGP v6 / post-quantum signing into
+	// RPMSIGTAG_OPENPGP (tag 278) when the RPM carries a strong PAYLOADDIGEST.
+	AllowV6Experimental bool
+}
+
 // SignFile signs an RPM v4 or v6 package in pure Go, preserving the original Lead, Main Header bytes,
 // and Compressed Payload bytes verbatim. For RPM v3/v4 (lead major 3), it writes RSA+PGP or DSA+GPG
 // tags; for RPM v6 (lead major 4), it writes RPMSIGTAG_OPENPGP (tag 278) header signatures.
+// OpenPGP v6 / post-quantum keys are rejected by default; use SignFileWithOptions to opt in.
 func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *packet.PrivateKey) (*SignResult, error) {
+	return SignFileWithOptions(ctx, inputPath, outputPath, signerKey, SignOptions{})
+}
+
+// SignFileWithOptions signs an RPM v4 or v6 package with explicit options.
+func SignFileWithOptions(ctx context.Context, inputPath, outputPath string, signerKey *packet.PrivateKey, opts SignOptions) (*SignResult, error) {
 	if signerKey == nil {
 		return nil, errors.New("signing private key is required")
 	}
 	if signerKey.Encrypted {
 		return nil, errors.New("signing private key is locked")
+	}
+	isV6OrPQ := pgp.IsV6OrPostQuantumKey(&signerKey.PublicKey)
+	if isV6OrPQ && !opts.AllowV6Experimental {
+		return nil, pgp.ErrV6PackageSigningUnsupported
 	}
 	if outputPath == "" {
 		outputPath = inputPath
@@ -238,6 +255,16 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 	}
 
 	payloadChecks := getMainPayloadDigestChecks(mainHdr)
+	hasStrongPayloadDigest := false
+	for _, pc := range payloadChecks {
+		if pc.strong {
+			hasStrongPayloadDigest = true
+			break
+		}
+	}
+	if isV6OrPQ && !hasStrongPayloadDigest {
+		return nil, errors.New("experimental OpenPGP v6/PQC RPM signing requires a strong (SHA-256, SHA-512, or SHA3-256) PAYLOADDIGEST in the main header")
+	}
 	payloadPass1Hash := sha256.New()
 	writers := []io.Writer{combHash, md5Hash, payloadPass1Hash}
 	for i := range payloadChecks {
@@ -256,13 +283,14 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 	}
 
 	isRPMv6 := lead[4] == 4
+	useOpenPGPTag := isRPMv6 || isV6OrPQ
 	now := time.Now().UTC().Truncate(time.Second)
-	hdrSigBytes, err := createRPMPGPSignature(hdrHash, signerKey, now)
+	hdrSigBytes, err := createRPMPGPSignatureForData(mainHdr.Raw, signerKey, now)
 	if err != nil {
 		return nil, fmt.Errorf("create RPM header signature: %w", err)
 	}
 	var combSigBytes []byte
-	if !isRPMv6 {
+	if !useOpenPGPTag {
 		combSigBytes, err = createRPMPGPSignature(combHash, signerKey, now)
 		if err != nil {
 			return nil, fmt.Errorf("create RPM header+payload signature: %w", err)
@@ -308,7 +336,7 @@ func SignFile(ctx context.Context, inputPath, outputPath string, signerKey *pack
 	delete(updatedEntries, sigTagOpenPGP)
 
 	var headerTagName, payloadTagName string
-	if isRPMv6 {
+	if useOpenPGPTag {
 		headerTagName = "OPENPGP"
 		updatedEntries[sigTagOpenPGP] = makeStringArrayEntry([]string{base64.StdEncoding.EncodeToString(hdrSigBytes)})
 	} else {
@@ -522,7 +550,11 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 			pending = append(pending, pendingSig{tagName: sp.name, coverage: sp.coverage, pkt: pkt, parseErr: "signature contains unsupported critical notation"})
 			continue
 		}
-		h := pkt.Hash.New()
+		h, pErr := pkt.PrepareVerify()
+		if pErr != nil {
+			pending = append(pending, pendingSig{tagName: sp.name, coverage: sp.coverage, pkt: pkt, parseErr: fmt.Sprintf("prepare signature verification: %v", pErr)})
+			continue
+		}
 		h.Write(mainHdr.Raw)
 		if sp.withBody {
 			payloadWriters = append(payloadWriters, h)
@@ -555,7 +587,11 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 				pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", pkt: pkt, parseErr: "signature contains unsupported critical notation"})
 				continue
 			}
-			h := pkt.Hash.New()
+			h, pErr := pkt.PrepareVerify()
+			if pErr != nil {
+				pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", pkt: pkt, parseErr: fmt.Sprintf("prepare signature verification: %v", pErr)})
+				continue
+			}
 			h.Write(mainHdr.Raw)
 			pending = append(pending, pendingSig{tagName: "OPENPGP", coverage: "header", pkt: pkt, hasher: h})
 		}
@@ -747,7 +783,22 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 }
 
 // SignRepomd creates repomd.xml.asc next to repomdPath (or at explicit outPath) via pure Go OpenPGP.
+// OpenPGP v6 / post-quantum keys are rejected by default; use SignRepomdWithOptions to opt in.
 func SignRepomd(repomdPath, outPath string, signerKey *packet.PrivateKey) (string, error) {
+	return SignRepomdWithOptions(repomdPath, outPath, signerKey, SignOptions{})
+}
+
+// SignRepomdWithOptions creates repomd.xml.asc with explicit signing options.
+func SignRepomdWithOptions(repomdPath, outPath string, signerKey *packet.PrivateKey, opts SignOptions) (string, error) {
+	if signerKey == nil {
+		return "", errors.New("signing private key is required")
+	}
+	if signerKey.Encrypted {
+		return "", errors.New("signing private key is locked")
+	}
+	if pgp.IsV6OrPostQuantumKey(&signerKey.PublicKey) && !opts.AllowV6Experimental {
+		return "", pgp.ErrV6PackageSigningUnsupported
+	}
 	if outPath == "" {
 		outPath = repomdPath + ".asc"
 	}
@@ -971,20 +1022,64 @@ func serializeSignatureHeader(entries map[int]headerEntry) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-func createRPMPGPSignature(h hash.Hash, key *packet.PrivateKey, now time.Time) ([]byte, error) {
+func createRPMPGPSignatureForData(data []byte, key *packet.PrivateKey, now time.Time) ([]byte, error) {
 	nonDet := false
+	isV6 := key.Version == 6
+	hashAlgo := pgp.PreferredSignatureHash(&key.PublicKey)
 	cfg := &packet.Config{
-		DefaultHash:                         crypto.SHA256,
+		DefaultHash:                         hashAlgo,
+		V6Keys:                              isV6,
 		Time:                                func() time.Time { return now },
 		NonDeterministicSignaturesViaNotation: &nonDet,
 	}
 	sig := &packet.Signature{
+		Version:           key.Version,
 		SigType:           packet.SigTypeBinary,
 		CreationTime:      now,
 		PubKeyAlgo:        key.PubKeyAlgo,
-		Hash:              crypto.SHA256,
-		IssuerKeyId:       &key.KeyId,
+		Hash:              hashAlgo,
+		IssuerKeyVersion:  uint8(key.Version),
 		IssuerFingerprint: key.Fingerprint,
+	}
+	if !isV6 {
+		sig.IssuerKeyId = &key.KeyId
+	}
+	h, err := sig.PrepareSign(cfg)
+	if err != nil {
+		return nil, err
+	}
+	h.Write(data)
+	if err := sig.Sign(h, key, cfg); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := sig.Serialize(&buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func createRPMPGPSignature(h hash.Hash, key *packet.PrivateKey, now time.Time) ([]byte, error) {
+	nonDet := false
+	isV6 := key.Version == 6
+	hashAlgo := pgp.PreferredSignatureHash(&key.PublicKey)
+	cfg := &packet.Config{
+		DefaultHash:                         hashAlgo,
+		V6Keys:                              isV6,
+		Time:                                func() time.Time { return now },
+		NonDeterministicSignaturesViaNotation: &nonDet,
+	}
+	sig := &packet.Signature{
+		Version:           key.Version,
+		SigType:           packet.SigTypeBinary,
+		CreationTime:      now,
+		PubKeyAlgo:        key.PubKeyAlgo,
+		Hash:              hashAlgo,
+		IssuerKeyVersion:  uint8(key.Version),
+		IssuerFingerprint: key.Fingerprint,
+	}
+	if !isV6 {
+		sig.IssuerKeyId = &key.KeyId
 	}
 	if err := sig.Sign(h, key, cfg); err != nil {
 		return nil, err

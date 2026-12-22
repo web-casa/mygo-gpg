@@ -237,8 +237,9 @@ func (p *WindowsWebAuthnProvider) TrustTier() TrustTier { return TrustTierHardwa
 
 func (p *WindowsWebAuthnProvider) Available() Capability {
 	capOut := Capability{
-		Kind:      p.kind,
-		TrustTier: TrustTierHardware,
+		Kind:                 p.kind,
+		TrustTier:            TrustTierHardware,
+		DisplaysPromptReason: false,
 	}
 	if err := modWebAuthn.Load(); err != nil {
 		capOut.Reason = "webauthn.dll is not available on this Windows version"
@@ -262,6 +263,9 @@ func (p *WindowsWebAuthnProvider) Available() Capability {
 }
 
 func (p *WindowsWebAuthnProvider) Enroll(ctx context.Context, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -317,6 +321,9 @@ func (p *WindowsWebAuthnProvider) Enroll(ctx context.Context, vaultID string, ke
 }
 
 func (p *WindowsWebAuthnProvider) Unlock(ctx context.Context, vaultID string, keyEpoch uint64, slot HardwareSlot, _ string) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -587,17 +594,21 @@ func (p *WindowsDPAPIProvider) TrustTier() TrustTier { return TrustTierOSConveni
 
 func (p *WindowsDPAPIProvider) Available() Capability {
 	if err := modCrypt32.Load(); err != nil {
-		return Capability{Kind: p.Kind(), TrustTier: p.TrustTier(), Available: false, Reason: err.Error()}
+		return Capability{Kind: p.Kind(), TrustTier: p.TrustTier(), Available: false, DisplaysPromptReason: false, Reason: err.Error()}
 	}
 	return Capability{
-		Kind:      p.Kind(),
-		TrustTier: p.TrustTier(),
-		Available: true,
-		Reason:    "Windows DPAPI current-user convenience store (not eligible for High-Security Per-Op)",
+		Kind:                 p.Kind(),
+		TrustTier:            p.TrustTier(),
+		Available:            true,
+		DisplaysPromptReason: false,
+		Reason:               "Windows DPAPI current-user convenience store (not eligible for High-Security Per-Op)",
 	}
 }
 
 func (p *WindowsDPAPIProvider) Enroll(ctx context.Context, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -650,6 +661,9 @@ func (p *WindowsDPAPIProvider) Enroll(ctx context.Context, vaultID string, keyEp
 }
 
 func (p *WindowsDPAPIProvider) Unlock(ctx context.Context, vaultID string, keyEpoch uint64, slot HardwareSlot, _ string) ([]byte, error) {
+	if IsNonInteractive(ctx) {
+		return nil, ErrNonInteractive
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

@@ -564,6 +564,28 @@ func (s *Store) readSnapshotAndEncBytesUnlocked() (*Snapshot, []byte, error) {
 	if idx.Username != state.Username || idx.Settings != state.Settings {
 		return nil, nil, errors.New("index.json security settings or username mismatch against state.json")
 	}
+	// Normalize legacy index.json entries that predate the key_version field.
+	// Runs strictly after state.IndexDigest verification so raw bytes stay untouched.
+	for i := range idx.Keys {
+		if idx.Keys[i].KeyVersion == 0 {
+			switch len(idx.Keys[i].Fingerprint) {
+			case 64:
+				idx.Keys[i].KeyVersion = 6
+			case 40:
+				idx.Keys[i].KeyVersion = 4
+			}
+		}
+		for j := range idx.Keys[i].Subkeys {
+			if idx.Keys[i].Subkeys[j].KeyVersion == 0 {
+				switch len(idx.Keys[i].Subkeys[j].Fingerprint) {
+				case 64:
+					idx.Keys[i].Subkeys[j].KeyVersion = 6
+				case 40:
+					idx.Keys[i].Subkeys[j].KeyVersion = 4
+				}
+			}
+		}
+	}
 
 	return &Snapshot{
 		Pointer: ptr,

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,12 +101,25 @@ func newVaultRecoverResponse(res *vault.OfflineRecoveryResult) vaultRecoverRespo
 }
 
 type rootContext struct {
-	dataDir    string
-	profile    string
-	jsonOutput bool
-	out        io.Writer
-	errOut     io.Writer
-	hwRegistry *hwunlock.Registry
+	dataDir        string
+	profile        string
+	jsonOutput     bool
+	nonInteractive bool
+	out            io.Writer
+	errOut         io.Writer
+	hwRegistry     *hwunlock.Registry
+}
+
+func (rc *rootContext) resolveNonInteractive(cmd *cobra.Command) bool {
+	if cmd != nil && (cmd.Flags().Changed("non-interactive") || cmd.Root().PersistentFlags().Changed("non-interactive")) {
+		return rc.nonInteractive
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MYGO_GPG_NON_INTERACTIVE"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 func NewRootCmd(out, errOut io.Writer, hwRegistry *hwunlock.Registry) *cobra.Command {
@@ -126,12 +140,22 @@ func NewRootCmd(out, errOut io.Writer, hwRegistry *hwunlock.Registry) *cobra.Com
 		Short:         "Pure Go OpenPGP Vault, RPM & DEB/APT Signing CLI",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+			ni := rc.resolveNonInteractive(cmd)
+			prompt.SetNonInteractive(ni)
+			if ni {
+				ctx := prompt.WithNonInteractive(cmd.Context())
+				ctx = hwunlock.WithNonInteractive(ctx)
+				cmd.SetContext(ctx)
+			}
+		},
 	}
 	root.SetOut(out)
 	root.SetErr(errOut)
 	root.PersistentFlags().StringVar(&rc.dataDir, "data-dir", "", "Override application data directory")
 	root.PersistentFlags().StringVar(&rc.profile, "profile", "", "Select Vault profile by name or UUID")
 	root.PersistentFlags().BoolVar(&rc.jsonOutput, "json", false, "Emit clean versioned JSON output on stdout")
+	root.PersistentFlags().BoolVar(&rc.nonInteractive, "non-interactive", false, "Fail fast instead of prompting interactively or waiting on hardware unlock (overrides MYGO_GPG_NON_INTERACTIVE)")
 
 	root.AddCommand(
 		rc.newVersionCmd(),
@@ -151,6 +175,9 @@ func NewRootCmd(out, errOut io.Writer, hwRegistry *hwunlock.Registry) *cobra.Com
 
 // Execute runs the CLI and translates errors cleanly for both --json and human modes.
 func Execute(args []string, out, errOut io.Writer, hwRegistry *hwunlock.Registry) error {
+	restoreNI := prompt.SetNonInteractive(prompt.IsNonInteractive())
+	defer restoreNI()
+
 	cmd := NewRootCmd(out, errOut, hwRegistry)
 	cmd.SetArgs(args)
 	err := cmd.Execute()
@@ -235,7 +262,7 @@ func (rc *rootContext) openService() (*app.Service, error) {
 
 // unlockForCommand unlocks a vault for a single CLI invocation using interactive prompts
 // (or optional restricted secret files via env MYGO_GPG_VAULT_PASSWORD_FILE / TOTP prompt).
-func (rc *rootContext) unlockForCommand(svc *app.Service) error {
+func (rc *rootContext) unlockForCommand(ctx context.Context, svc *app.Service) error {
 	st, err := svc.Status()
 	if err != nil {
 		return err
@@ -250,11 +277,11 @@ func (rc *rootContext) unlockForCommand(svc *app.Service) error {
 	if st.Index != nil {
 		username = st.Index.Username
 	}
-	pw, err := readVaultPasswordInteractive()
+	pw, err := readVaultPasswordInteractive(ctx)
 	if err != nil {
 		return err
 	}
-	totpCode, err := prompt.ReadSecret("TOTP or recovery code")
+	totpCode, err := prompt.ReadSecretContext(ctx, "TOTP or recovery code")
 	if err != nil {
 		return err
 	}
@@ -262,7 +289,7 @@ func (rc *rootContext) unlockForCommand(svc *app.Service) error {
 	return err
 }
 
-func readVaultPasswordInteractive() (string, error) {
+func readVaultPasswordInteractive(ctx context.Context) (string, error) {
 	if pwFile := strings.TrimSpace(os.Getenv("MYGO_GPG_VAULT_PASSWORD_FILE")); pwFile != "" {
 		raw, err := app.ReadRestrictedSecretFile(pwFile, 4096)
 		if err != nil {
@@ -270,7 +297,7 @@ func readVaultPasswordInteractive() (string, error) {
 		}
 		return strings.TrimRight(string(raw), "\r\n"), nil
 	}
-	return prompt.ReadSecret("Vault master password")
+	return prompt.ReadSecretContext(ctx, "Vault master password")
 }
 
 // ---- version ----
@@ -454,7 +481,7 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 						defer crypto.ZeroBytes(raw)
 						authOpts.Password = strings.TrimRight(string(raw), "\r\n")
 					} else {
-						pw, err := prompt.ReadSecret("Master password to confirm permanent vault deletion")
+						pw, err := prompt.ReadSecretContext(cmd.Context(), "Master password to confirm permanent vault deletion")
 						if err != nil {
 							return rc.emitFail(nil, err, nil)
 						}
@@ -525,12 +552,12 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 				return rc.emitFail(nil, err, nil)
 			}
 			if strings.TrimSpace(initUsername) == "" {
-				initUsername, err = prompt.ReadLine("Vault account username")
+				initUsername, err = prompt.ReadLineContext(cmd.Context(), "Vault account username")
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
 			}
-			pw, err := prompt.ReadConfirmedSecret("New master password (>=12 chars)", "Confirm master password")
+			pw, err := prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm master password")
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -565,11 +592,11 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			curPw, err := prompt.ReadSecret("Current master password")
+			curPw, err := prompt.ReadSecretContext(cmd.Context(), "Current master password")
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			newPw, err := prompt.ReadConfirmedSecret("New master password (>=12 chars)", "Confirm new master password")
+			newPw, err := prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm new master password")
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -605,11 +632,11 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			recKey, err := prompt.ReadSecret("Offline recovery key")
+			recKey, err := prompt.ReadSecretContext(cmd.Context(), "Offline recovery key")
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			newPw, err := prompt.ReadConfirmedSecret("New master password (>=12 chars)", "Confirm new master password")
+			newPw, err := prompt.ReadConfirmedSecretContext(cmd.Context(), "New master password (>=12 chars)", "Confirm new master password")
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -645,7 +672,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			if err := rc.unlockForCommand(svc); err != nil {
+			if err := rc.unlockForCommand(cmd.Context(), svc); err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
 			defer svc.Lock()
@@ -655,7 +682,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 				return rc.emitFail(nil, err, nil)
 			}
 			writef(rc.errOut, "New TOTP Secret: %s\nProvision URL: %s\n", pending.Secret, pending.ProvisionURL)
-			code, err := prompt.ReadLine("Enter 6-digit code from authenticator to confirm")
+			code, err := prompt.ReadLineContext(cmd.Context(), "Enter 6-digit code from authenticator to confirm")
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
@@ -681,7 +708,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			if err := rc.unlockForCommand(svc); err != nil {
+			if err := rc.unlockForCommand(cmd.Context(), svc); err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
 			defer svc.Lock()

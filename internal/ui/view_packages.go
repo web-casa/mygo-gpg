@@ -28,10 +28,52 @@ func (a *App) renderPackagesView() {
 	})
 }
 
+func (a *App) isSelectedSignerV6OrPQC(selection string) bool {
+	fpr := a.resolveSignerSelection(selection)
+	if fpr == "" {
+		return false
+	}
+	for _, k := range a.keys.Get() {
+		if strings.EqualFold(k.Fingerprint, fpr) {
+			return isKeyV6OrPQC(k)
+		}
+	}
+	return false
+}
+
+func (a *App) packageKeyDisplayName(fpr string, emptyKey string) string {
+	l := a.lang.Get()
+	if fpr == "" {
+		return i18n.T(l, emptyKey)
+	}
+	if fpr == "__default__" {
+		defFpr := a.defaultSigningKey.Get()
+		for _, k := range a.keys.Get() {
+			if strings.EqualFold(k.Fingerprint, defFpr) && isKeyV6OrPQC(k) {
+				return i18n.T(l, "crypto.signer.default") + " " + i18n.T(l, "pkg.signer_v6_suffix")
+			}
+		}
+		return i18n.T(l, "crypto.signer.default")
+	}
+	for _, k := range a.keys.Get() {
+		if strings.EqualFold(k.Fingerprint, fpr) {
+			base := fmt.Sprintf("%s (%s)", k.UserID, keyDisplayID(k))
+			if isKeyV6OrPQC(k) {
+				return base + " " + i18n.T(l, "pkg.signer_v6_suffix")
+			}
+			return base
+		}
+	}
+	return shortKeyID(fpr)
+}
+
 func (a *App) renderRPMTab() {
 	isUnlocked := func() bool {
 		st := a.status.Get()
 		return st != nil && st.Unlocked
+	}
+	rpmSignerIsV6 := func() bool {
+		return a.isSelectedSignerV6OrPQC(a.rpmSigner.Get())
 	}
 	signOpts := a.signingKeyOptions()
 
@@ -41,11 +83,18 @@ func (a *App) renderRPMTab() {
 			a.appendUniquePaths(a.rpmFiles, files, ".rpm")
 		})
 
+		mui.Show(rpmSignerIsV6, func() {
+			mui.Row().Style(stBannerWarning, s.Width(s.Fill)).Children(func() {
+				mui.Icon(lucide.AlertTriangle()).Style(stIcon18)
+				mui.Text(a.tr("pkg.v6_guard_warn")).Style(s.FontSize(12), s.Grow(1))
+			})
+		})
+
 		mui.Row().Style(s.Gap(12), s.Width(s.Fill), s.Wrap(true)).Children(func() {
 			mui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
 				mui.Text(a.tr("crypto.signer")).Style(stLabel)
 				mui.SelectNamed(a.rpmSigner, signOpts, func(v string) string {
-					return a.keyDisplayName(v, "crypto.signer.none")
+					return a.packageKeyDisplayName(v, "crypto.signer.none")
 				}).Label(a.tr("crypto.signer")).Style(s.Width(s.Fill))
 			})
 			mui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(5)).Children(func() {
@@ -65,7 +114,7 @@ func (a *App) renderRPMTab() {
 				})
 			})
 			mui.PrimaryButton(a.tr("pkg.rpm.batch_sign")).
-				Disabled(func() bool { return !isUnlocked() || a.busy.Get() || len(a.rpmFiles.Get()) == 0 }).
+				Disabled(func() bool { return !isUnlocked() || a.busy.Get() || len(a.rpmFiles.Get()) == 0 || rpmSignerIsV6() }).
 				OnClick(func() { a.doBatchRPM(true) })
 			mui.Button(a.tr("pkg.rpm.batch_verify")).
 				Disabled(func() bool { return !isUnlocked() || a.busy.Get() || len(a.rpmFiles.Get()) == 0 }).
@@ -126,7 +175,7 @@ func (a *App) renderRPMTab() {
 		})
 		mui.Row().Style(s.Gap(8)).Children(func() {
 			mui.PrimaryButton(a.tr("pkg.rpm.sign_repomd")).
-				Disabled(func() bool { return !isUnlocked() || a.busy.Get() }).
+				Disabled(func() bool { return !isUnlocked() || a.busy.Get() || rpmSignerIsV6() }).
 				OnClick(func() {
 					p := strings.TrimSpace(a.repomdPath.Peek())
 					if p == "" {
@@ -212,6 +261,9 @@ func (a *App) renderAPTTab() {
 		st := a.status.Get()
 		return st != nil && st.Unlocked
 	}
+	aptSignerIsV6 := func() bool {
+		return a.isSelectedSignerV6OrPQC(a.aptSigner.Get())
+	}
 	signOpts := a.signingKeyOptions()
 
 	// Card 1: .deb Package Inspector.
@@ -295,11 +347,18 @@ func (a *App) renderAPTTab() {
 		})
 
 		// Explicit visible APT Signing Key & Key Passphrase controls.
+		mui.Show(aptSignerIsV6, func() {
+			mui.Row().Style(stBannerWarning, s.Width(s.Fill)).Children(func() {
+				mui.Icon(lucide.AlertTriangle()).Style(stIcon18)
+				mui.Text(a.tr("pkg.v6_guard_warn")).Style(s.FontSize(12), s.Grow(1))
+			})
+		})
+
 		mui.Row().Style(s.Gap(12), s.Width(s.Fill), s.Wrap(true)).Children(func() {
 			mui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
 				mui.Text(a.tr("crypto.signer")).Style(stLabel)
 				mui.SelectNamed(a.aptSigner, signOpts, func(v string) string {
-					return a.keyDisplayName(v, "crypto.signer.none")
+					return a.packageKeyDisplayName(v, "crypto.signer.none")
 				}).Label(a.tr("crypto.signer")).Style(s.Width(s.Fill))
 			})
 			mui.Column().Style(s.Grow(1), s.MinWidth(200), s.Gap(5)).Children(func() {
@@ -358,7 +417,7 @@ func (a *App) renderAPTTab() {
 		uiCheckboxRow(a.aptExportPubKey, a.tr("pkg.apt.export_pubkey"))
 
 		mui.PrimaryButton(a.tr("pkg.apt.build_btn")).
-			Disabled(func() bool { return !isUnlocked() || a.busy.Get() }).
+			Disabled(func() bool { return !isUnlocked() || a.busy.Get() || aptSignerIsV6() }).
 			OnClick(func() { a.doBuildAPTRepo() })
 
 		mui.Show(func() bool { return a.aptBuildResult.Get() != "" }, func() {

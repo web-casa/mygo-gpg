@@ -292,7 +292,7 @@ func (a *App) renderUnlockedDashboard() {
 				if fpr == "" {
 					return i18n.T(a.lang.Get(), "overview.dash.no_default_key")
 				}
-				return i18n.Tf(a.lang.Get(), "overview.dash.default_signer", shortKeyID(fpr))
+				return i18n.Tf(a.lang.Get(), "overview.dash.default_signer", a.keyIDForFingerprint(fpr))
 			}).Style(stSmall)
 		}).Style(s.Grow(1), s.Width(0))
 
