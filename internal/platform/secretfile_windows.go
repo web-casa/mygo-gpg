@@ -197,6 +197,10 @@ func OpenRestrictedSecretFile(path string) (*os.File, error) {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("secret file %q must be a regular file", path)
 	}
+	if ft, err := windows.GetFileType(h); err != nil || ft != windows.FILE_TYPE_DISK {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("secret file %q must be a regular file", path)
+	}
 	if err := verifyRestrictedSecretFileDACL(h, path); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
@@ -205,6 +209,15 @@ func OpenRestrictedSecretFile(path string) (*os.File, error) {
 	if f == nil {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("wrap Windows file handle for %q", path)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat secret file %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("secret file %q must be a regular file", path)
 	}
 	return f, nil
 }

@@ -414,6 +414,7 @@ func (p *MacOSTouchIDProvider) Enroll(ctx context.Context, vaultID string, keyEp
 
 	var eciesCiphertext []byte
 	var opErr error
+	createdKey := false
 	api.withPool(func() {
 		var acErr uintptr
 		ac := api.secAccessControlCreate(0, api.kSecAttrAccessibleWhenUnlockedThisDeviceOnly, kSecAccessControlBiometryCurrentSet|kSecAccessControlPrivateKeyUsage, &acErr)
@@ -461,6 +462,7 @@ func (p *MacOSTouchIDProvider) Enroll(ctx context.Context, vaultID string, keyEp
 			}
 			return
 		}
+		createdKey = true
 		defer api.cfRelease(privKey)
 
 		pubKey := api.secKeyCopyPublicKey(privKey)
@@ -485,6 +487,9 @@ func (p *MacOSTouchIDProvider) Enroll(ctx context.Context, vaultID string, keyEp
 		eciesCiphertext = api.goBytes(cipherCF)
 	})
 	if opErr != nil {
+		if createdKey {
+			_ = p.Remove(ctx, HardwareSlot{CredentialID: tag})
+		}
 		return nil, opErr
 	}
 

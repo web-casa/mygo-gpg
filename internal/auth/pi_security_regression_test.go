@@ -50,8 +50,11 @@ func TestPiP105CheckAndMarkMapCrossStepAndExpiry(t *testing.T) {
 	if CheckAndMarkMap(seen, "backup.export", "SECRET", "123456", base.Add(31*time.Second)) {
 		t.Fatalf("expected cross-step replay to be rejected")
 	}
-	if !CheckAndMarkMap(seen, "backup.restore:normal:v1", "SECRET", "123456", base.Add(31*time.Second)) {
-		t.Fatalf("expected distinct scope to succeed")
+	if CheckAndMarkMap(seen, "backup.restore:normal:v1", "SECRET", "123456", base.Add(31*time.Second)) {
+		t.Fatalf("expected cross-scope replay for same secret to be rejected")
+	}
+	if !CheckAndMarkMap(seen, "backup.export", "OTHER_SECRET", "123456", base.Add(31*time.Second)) {
+		t.Fatalf("expected distinct secret to be allowed")
 	}
 	if !CheckAndMarkMap(seen, "backup.export", "SECRET", "123456", base.Add(220*time.Second)) {
 		t.Fatalf("expected expired entry to be purged and accepted again")

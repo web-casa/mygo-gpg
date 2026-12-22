@@ -42,7 +42,18 @@ type SessionMeta struct {
 	IntentDisplay string // "os_biometric_dialog", "app_ui_only", "cli_stderr", "none", or "session_cached"
 }
 
-type highSecPreparer func(store *vault.Store) (promptReason string, cleanup func(), err error)
+type snapshotExpectation struct {
+	path   string
+	sha256 string
+}
+
+type preparedHighSec struct {
+	promptReason string
+	verify       []snapshotExpectation
+	cleanup      func()
+}
+
+type highSecPreparer func(store *vault.Store) (preparedHighSec, error)
 
 type Service struct {
 	profiles   *vault.ProfileStore
@@ -61,6 +72,9 @@ type Service struct {
 	lastActivity   time.Time
 	intentObserver func(intent string)
 	intentChannel  string
+
+	intentMu    sync.Mutex
+	intentToken uint64
 
 	intentSnapMu    sync.Mutex
 	activeSnapshots map[string]struct{}
@@ -139,6 +153,24 @@ func (s *Service) notifyIntent(intent string) {
 	if fn != nil {
 		fn(intent)
 	}
+}
+
+func (s *Service) beginIntent(intent string) uint64 {
+	s.intentMu.Lock()
+	defer s.intentMu.Unlock()
+	s.intentToken++
+	tok := s.intentToken
+	s.notifyIntent(intent)
+	return tok
+}
+
+func (s *Service) endIntent(token uint64) {
+	s.intentMu.Lock()
+	defer s.intentMu.Unlock()
+	if s.intentToken != token {
+		return
+	}
+	s.notifyIntent("")
 }
 
 func (s *Service) effectiveKeyHint(keyQuery string) string {
@@ -295,9 +327,9 @@ func (s *Service) DeleteProfile(ctx context.Context, idOrName string, authOpts D
 				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwunlock.ErrHighSecTierRequired.Error()})
 				return nil, hwunlock.ErrHighSecTierRequired
 			}
-			s.notifyIntent(delIntent)
+			tok := s.beginIntent(delIntent)
 			hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, delIntent, true)
-			s.notifyIntent("")
+			s.endIntent(tok)
 			if hwErr != nil {
 				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwErr.Error()})
 				return nil, hwErr
@@ -311,9 +343,9 @@ func (s *Service) DeleteProfile(ctx context.Context, idOrName string, authOpts D
 			hwRes.RootKey = nil
 			hwRes.Payload = nil
 		} else if authOpts.UseHardware {
-			s.notifyIntent(delIntent)
+			tok := s.beginIntent(delIntent)
 			hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, delIntent, false)
-			s.notifyIntent("")
+			s.endIntent(tok)
 			if hwErr != nil {
 				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwErr.Error()})
 				return nil, hwErr
@@ -765,24 +797,26 @@ func (s *Service) withSensitiveSessionPrepared(ctx context.Context, promptReason
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var verifyList []snapshotExpectation
 		if prepareHighSec != nil {
-			preparedReason, cleanup, err := prepareHighSec(store)
+			prep, err := prepareHighSec(store)
 			if err != nil {
 				return err
 			}
-			if cleanup != nil {
-				defer cleanup()
+			if prep.cleanup != nil {
+				defer prep.cleanup()
 			}
-			if strings.TrimSpace(preparedReason) != "" {
-				promptReason = preparedReason
+			if strings.TrimSpace(prep.promptReason) != "" {
+				promptReason = prep.promptReason
 			}
+			verifyList = prep.verify
 		}
 		if promptReason == "" {
 			promptReason = "Authorize sensitive mygo-gpg operation"
 		}
 		meta.Intent = promptReason
-		s.notifyIntent(promptReason)
-		defer s.notifyIntent("")
+		tok := s.beginIntent(promptReason)
+		defer s.endIntent(tok)
 		unlockRes, err := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, promptReason, true)
 		if err != nil {
 			return err
@@ -792,6 +826,11 @@ func (s *Service) withSensitiveSessionPrepared(ctx context.Context, promptReason
 			unlockRes.RootKey = nil
 			unlockRes.Payload = nil
 		}()
+		for _, exp := range verifyList {
+			if vErr := verifyFileSHA256(exp.path, exp.sha256); vErr != nil {
+				return fmt.Errorf("high-security snapshot integrity check failed: %w", vErr)
+			}
+		}
 		if unlockRes.UsedHardwareSlot != nil {
 			meta.IntentDisplay = s.intentDisplayForKind(unlockRes.UsedHardwareSlot.Kind, true)
 		} else {
@@ -867,9 +906,9 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	pwIntentDisplay := "session_cached"
 	if snap, sErr := store.ReadSnapshot(); sErr == nil && snap.State.Settings.HighSecurityPerOp {
 		pwIntent = formatOpIntent(verb, snap.State.Username, "", "")
-		s.notifyIntent(pwIntent)
+		tok := s.beginIntent(pwIntent)
 		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, pwIntent, true)
-		s.notifyIntent("")
+		s.endIntent(tok)
 		if hwErr != nil {
 			s.auditLog(store, snap.State.Username, "vault.change_password", "error", map[string]string{"intent": pwIntent, "error": hwErr.Error()})
 			return "", nil, hwErr
@@ -1058,8 +1097,8 @@ func (s *Service) RecoverWithHardware(ctx context.Context, opts vault.HardwareRe
 		} else {
 			hwIntentDisplay = s.intentDisplayForKind("", false)
 		}
-		s.notifyIntent(hwIntent)
-		defer s.notifyIntent("")
+		tok := s.beginIntent(hwIntent)
+		defer s.endIntent(tok)
 	}
 
 	res, err := store.RecoverWithHardware(ctx, s.hwRegistry, opts)
@@ -1130,15 +1169,16 @@ func (s *Service) RecoverTOTPWithPassword(ctx context.Context, username, passwor
 	totpIntent := formatOpIntent("Reset vault TOTP (High-Security Per-Op)", username, "", "")
 	totpIntentDisplay := "none"
 	matchedSlotID := ""
+	hwAuthorized := false
 	if snap, snapErr := store.ReadSnapshot(); snapErr == nil && snap.State.Settings.HighSecurityPerOp {
 		totpIntent = formatOpIntent("Reset vault TOTP (High-Security Per-Op)", snap.State.Username, "", "")
 		errDisplay := s.intentDisplayForKind("", false)
 		if slot, ok := s.matchHardwareSlot(snap, ""); ok {
 			errDisplay = s.intentDisplayForKind(slot.Kind, true)
 		}
-		s.notifyIntent(totpIntent)
+		tok := s.beginIntent(totpIntent)
 		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, "", "Reset vault TOTP (High-Security Per-Op)", true)
-		s.notifyIntent("")
+		s.endIntent(tok)
 		if hwErr != nil {
 			s.auditLog(store, snap.State.Username, "vault.recover_totp", "error", map[string]string{
 				"intent":         totpIntent,
@@ -1147,6 +1187,7 @@ func (s *Service) RecoverTOTPWithPassword(ctx context.Context, username, passwor
 			})
 			return nil, hwErr
 		}
+		hwAuthorized = true
 		if hwRes.UsedHardwareSlot != nil {
 			matchedSlotID = hwRes.UsedHardwareSlot.SlotID
 			totpIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
@@ -1167,7 +1208,7 @@ func (s *Service) RecoverTOTPWithPassword(ctx context.Context, username, passwor
 		return nil, snapErr
 	}
 
-	res, err := store.RecoverTOTPWithPasswordContext(ctx, username, password, recoveryCode)
+	res, err := store.RecoverTOTPWithPasswordAuthorized(ctx, username, password, recoveryCode, hwAuthorized)
 	if err != nil {
 		details := map[string]string{
 			"intent_display": totpIntentDisplay,
@@ -1222,6 +1263,17 @@ type PendingTOTPRotation struct {
 	Secret            string `json:"secret"`
 	ProvisionURL      string `json:"provision_url"`
 	QRPNG             []byte `json:"qr_png,omitempty"`
+}
+
+// Zeroize clears sensitive TOTP secret material and rendered QR PNG bytes from memory.
+func (p *PendingTOTPRotation) Zeroize() {
+	if p == nil {
+		return
+	}
+	crypto.ZeroBytes(p.QRPNG)
+	p.QRPNG = nil
+	p.Secret = ""
+	p.ProvisionURL = ""
 }
 
 func (s *Service) BeginRotateTOTP(ctx context.Context) (*PendingTOTPRotation, error) {
@@ -1394,16 +1446,16 @@ func (s *Service) ExportBackup(ctx context.Context, opts backup.ExportOptions) (
 		} else {
 			exportIntentDisplay = s.intentDisplayForKind("", false)
 		}
-		s.notifyIntent(exportIntent)
-		defer s.notifyIntent("")
+		tok := s.beginIntent(exportIntent)
+		defer s.endIntent(tok)
 	} else if highSec {
 		errDisplay := s.intentDisplayForKind("", false)
 		if slot, ok := s.matchHardwareSlot(snap, hwSlotID); ok {
 			errDisplay = s.intentDisplayForKind(slot.Kind, true)
 		}
-		s.notifyIntent(exportIntent)
+		tok := s.beginIntent(exportIntent)
 		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, exportIntent, true)
-		s.notifyIntent("")
+		s.endIntent(tok)
 		if hwErr != nil {
 			s.auditLog(store, account, "backup.export", "error", map[string]string{
 				"output":         filepath.Base(opts.OutputPath),
@@ -1459,16 +1511,23 @@ func (s *Service) RestoreBackup(ctx context.Context, opts backup.RestoreOptions)
 	}
 	restoreIntent := formatOpIntent("Restore encrypted vault backup", filepath.Base(opts.BackupPath), "", "")
 	restoreIntentDisplay := "session_cached"
-	// Protect High-Security Per-Op vaults against unauthorized non-offline overwrite.
-	if opts.Mode != backup.ModeOfflineRoot {
-		if existing, sErr := store.ReadSnapshot(); sErr == nil && existing.State.Settings.HighSecurityPerOp {
+	// Protect High-Security Per-Op vaults against unauthorized overwrite across ALL restore modes.
+	// ModeOfflineRoot bypasses hardware confirmation ONLY if the caller proves possession of the
+	// TARGET vault's own 256-bit offline recovery key.
+	if existing, sErr := store.ReadSnapshot(); sErr == nil && existing.State.Settings.HighSecurityPerOp {
+		authorizedByTargetOfflineKey := false
+		if opts.Mode == backup.ModeOfflineRoot && store.VerifyOfflineRecoveryKey(opts.OfflineRecoveryKey) == nil {
+			authorizedByTargetOfflineKey = true
+			restoreIntentDisplay = "target_offline_recovery_key"
+		}
+		if !authorizedByTargetOfflineKey {
 			errDisplay := s.intentDisplayForKind("", false)
 			if slot, ok := s.matchHardwareSlot(existing, ""); ok {
 				errDisplay = s.intentDisplayForKind(slot.Kind, true)
 			}
-			s.notifyIntent(restoreIntent)
+			tok := s.beginIntent(restoreIntent)
 			hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, "", restoreIntent, true)
-			s.notifyIntent("")
+			s.endIntent(tok)
 			if hwErr != nil {
 				s.auditLog(store, opts.Username, "backup.restore", "error", map[string]string{
 					"mode":           string(opts.Mode),
@@ -1497,8 +1556,8 @@ func (s *Service) RestoreBackup(ctx context.Context, opts backup.RestoreOptions)
 		} else {
 			restoreIntentDisplay = s.intentDisplayForKind("", false)
 		}
-		s.notifyIntent(restoreIntent)
-		defer s.notifyIntent("")
+		tok := s.beginIntent(restoreIntent)
+		defer s.endIntent(tok)
 	}
 	opts.Context = ctx
 	opts.HardwareRegistry = s.hwRegistry
@@ -1532,9 +1591,9 @@ func (s *Service) MigrateGPGToolsBackup(ctx context.Context, opts backup.Migrate
 		if !opts.ForceOverwrite {
 			return nil, errors.New("target vault is initialized in High-Security mode; pass --force and complete hardware confirmation to overwrite")
 		}
-		s.notifyIntent(migrateIntent)
+		tok := s.beginIntent(migrateIntent)
 		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, "", migrateIntent, true)
-		s.notifyIntent("")
+		s.endIntent(tok)
 		if hwErr != nil {
 			s.auditLog(store, existing.State.Username, "migrate.gpgtools", "error", map[string]string{"intent": migrateIntent, "error": hwErr.Error()})
 			return nil, hwErr

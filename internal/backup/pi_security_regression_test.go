@@ -297,7 +297,7 @@ func TestPiP212RestoreCleansUpTargetHardwareSlots(t *testing.T) {
 		t.Fatalf("expected old dstInit.RootKey not to decrypt after restore rotated rootKey")
 	}
 	_ = snapRe
-	uRes, err := sDst.UnlockWithPassword("admin", goodPass, freshTOTP())
+	uRes, err := sDst.UnlockWithPassword("admin", goodPass, initRes.RecoveryCodes[0])
 	if err != nil {
 		t.Fatal(err)
 	}

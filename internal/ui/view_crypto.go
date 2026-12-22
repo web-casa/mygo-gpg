@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Cyenoch/mygoicons/lucide"
 	"github.com/egoist/mygo"
@@ -124,7 +126,11 @@ func (a *App) renderTextCryptoTab() {
 						if err != nil {
 							return err
 						}
-						post(func() { a.textOutput.Set(out) })
+						post(func() {
+							a.textOutput.Set(out)
+							a.textSymPass.Set("")
+							a.textKeyPass.Set("")
+						})
 						return nil
 					}, nil)
 				})
@@ -142,6 +148,8 @@ func (a *App) renderTextCryptoTab() {
 						}
 						post(func() {
 							a.textOutput.Set(plain)
+							a.textSymPass.Set("")
+							a.textKeyPass.Set("")
 							switch {
 							case res != nil && res.IsSigned && res.SignatureValid:
 								a.textVerifyKind.Set(verifyValid)
@@ -175,7 +183,10 @@ func (a *App) renderTextCryptoTab() {
 						if err != nil {
 							return err
 						}
-						post(func() { a.textOutput.Set(out) })
+						post(func() {
+							a.textOutput.Set(out)
+							a.textKeyPass.Set("")
+						})
 						return nil
 					}, nil)
 				})
@@ -190,11 +201,13 @@ func (a *App) renderTextCryptoTab() {
 							return err
 						}
 						post(func() {
-							a.textOutput.Set(res.Plaintext)
 							if res.Valid {
+								a.textOutput.Set(res.Plaintext)
 								a.textVerifyKind.Set(verifyValid)
 								a.textVerifyStatus.Set(a.tf("crypto.sig.valid", shortKeyID(res.SignerFingerprint)))
 							} else {
+								// [S1-P2-3] Never place untrusted plaintext into output on invalid signature.
+								a.textOutput.Set("")
 								reason := res.Status
 								if res.Error != "" {
 									reason = res.Status + ": " + res.Error
@@ -411,10 +424,42 @@ func (a *App) resolveSignerSelection(sel string) string {
 	}
 }
 
+func newThrottledProgressCallback(total int64, post func(func()), set func(float64)) func(int64) {
+	var (
+		mu       sync.Mutex
+		lastPost time.Time
+		lastFrac = -1.0
+	)
+	return func(done int64) {
+		if total <= 0 {
+			return
+		}
+		frac := min(1.0, float64(done)/float64(total))
+		if frac < 0 {
+			frac = 0
+		}
+		now := time.Now()
+		mu.Lock()
+		if lastFrac >= 1.0 {
+			mu.Unlock()
+			return
+		}
+		shouldPost := lastFrac < 0 || frac >= 1.0 || frac-lastFrac >= 0.01 || now.Sub(lastPost) >= 100*time.Millisecond
+		if !shouldPost {
+			mu.Unlock()
+			return
+		}
+		lastPost = now
+		lastFrac = frac
+		mu.Unlock()
+		post(func() { set(frac) })
+	}
+}
+
 func (a *App) doEncryptFileOrDir() {
 	inPath := strings.TrimSpace(a.fileInputPath.Peek())
 	if inPath == "" {
-		a.toastError(errors.New("input file or directory path is required"))
+		a.toastError(errors.New(a.t("crypto.file.err_input_required")))
 		return
 	}
 	outPath := strings.TrimSpace(a.fileOutputPath.Peek())
@@ -426,13 +471,7 @@ func (a *App) doEncryptFileOrDir() {
 		if err != nil {
 			return err
 		}
-		total := info.Size()
-		progressCb := func(done int64) {
-			if total > 0 {
-				frac := min(1.0, float64(done)/float64(total))
-				post(func() { a.progress.Set(frac) })
-			}
-		}
+		progressCb := newThrottledProgressCallback(info.Size(), post, a.progress.Set)
 		if info.IsDir() {
 			if outPath == "" {
 				outPath = strings.TrimRight(inPath, string(filepath.Separator)) + ".tar.gz.gpg"
@@ -444,7 +483,11 @@ func (a *App) doEncryptFileOrDir() {
 			if err != nil {
 				return err
 			}
-			post(func() { a.fileResultText.Set(fmt.Sprintf("Encrypted directory -> %s (%d bytes)", outPath, n)) })
+			post(func() {
+				a.textSymPass.Set("")
+				a.textKeyPass.Set("")
+				a.fileResultText.Set(a.tf("crypto.file.encrypted_dir", outPath, n))
+			})
 			return nil
 		}
 		if outPath == "" {
@@ -458,7 +501,11 @@ func (a *App) doEncryptFileOrDir() {
 		if err != nil {
 			return err
 		}
-		post(func() { a.fileResultText.Set(fmt.Sprintf("Encrypted file -> %s (%d bytes)", outPath, n)) })
+		post(func() {
+			a.textSymPass.Set("")
+			a.textKeyPass.Set("")
+			a.fileResultText.Set(a.tf("crypto.file.encrypted_file", outPath, n))
+		})
 		return nil
 	}, nil)
 }
@@ -466,7 +513,7 @@ func (a *App) doEncryptFileOrDir() {
 func (a *App) doDecryptFileOrDir() {
 	inPath := strings.TrimSpace(a.fileInputPath.Peek())
 	if inPath == "" {
-		a.toastError(errors.New("input encrypted file path is required"))
+		a.toastError(errors.New(a.t("crypto.file.err_input_required")))
 		return
 	}
 	outPath := strings.TrimSpace(a.fileOutputPath.Peek())
@@ -479,12 +526,7 @@ func (a *App) doDecryptFileOrDir() {
 		if info, sErr := os.Stat(inPath); sErr == nil {
 			total = info.Size()
 		}
-		progressCb := func(done int64) {
-			if total > 0 {
-				frac := min(1.0, float64(done)/float64(total))
-				post(func() { a.progress.Set(frac) })
-			}
-		}
+		progressCb := newThrottledProgressCallback(total, post, a.progress.Set)
 		lower := strings.ToLower(inPath)
 		if strings.HasSuffix(lower, ".tar.gz.gpg") || strings.HasSuffix(lower, ".tar.gz.asc") {
 			if outPath == "" {
@@ -496,7 +538,9 @@ func (a *App) doDecryptFileOrDir() {
 				return err
 			}
 			post(func() {
-				a.fileResultText.Set(fmt.Sprintf("Extracted directory -> %s (%d bytes, signed=%t, valid=%t)", outPath, res.BytesWritten, res.IsSigned, res.SignatureValid))
+				a.textSymPass.Set("")
+				a.textKeyPass.Set("")
+				a.fileResultText.Set(a.tf("crypto.file.decrypted_dir", outPath, res.BytesWritten, res.IsSigned, res.SignatureValid))
 			})
 			return nil
 		}
@@ -511,7 +555,9 @@ func (a *App) doDecryptFileOrDir() {
 			return err
 		}
 		post(func() {
-			a.fileResultText.Set(fmt.Sprintf("Decrypted file -> %s (%d bytes, signed=%t, valid=%t)", outPath, res.BytesWritten, res.IsSigned, res.SignatureValid))
+			a.textSymPass.Set("")
+			a.textKeyPass.Set("")
+			a.fileResultText.Set(a.tf("crypto.file.decrypted_file", outPath, res.BytesWritten, res.IsSigned, res.SignatureValid))
 		})
 		return nil
 	}, nil)
@@ -520,7 +566,7 @@ func (a *App) doDecryptFileOrDir() {
 func (a *App) doSignFileDetached() {
 	inPath := strings.TrimSpace(a.fileInputPath.Peek())
 	if inPath == "" {
-		a.toastError(errors.New("input file path is required"))
+		a.toastError(errors.New(a.t("crypto.file.err_input_required")))
 		return
 	}
 	sigOut := strings.TrimSpace(a.fileSigPath.Peek())
@@ -534,8 +580,9 @@ func (a *App) doSignFileDetached() {
 			return err
 		}
 		post(func() {
+			a.textKeyPass.Set("")
 			a.fileSigPath.Set(out)
-			a.fileResultText.Set(fmt.Sprintf("Created detached signature -> %s", out))
+			a.fileResultText.Set(a.tf("crypto.file.detached_created", out))
 		})
 		return nil
 	}, nil)
@@ -545,7 +592,7 @@ func (a *App) doVerifyFileDetached() {
 	inPath := strings.TrimSpace(a.fileInputPath.Peek())
 	sigPath := strings.TrimSpace(a.fileSigPath.Peek())
 	if inPath == "" || sigPath == "" {
-		a.toastError(errors.New("input file path and signature file path are required"))
+		a.toastError(errors.New(a.t("crypto.file.err_verify_required")))
 		return
 	}
 	a.runAsync("crypto.file.btn_verify", func(ctx context.Context, post func(func())) error {
@@ -554,7 +601,7 @@ func (a *App) doVerifyFileDetached() {
 			return err
 		}
 		post(func() {
-			a.fileResultText.Set(fmt.Sprintf("Detached signature valid=%t | status=%s | signer=%s", res.Valid, res.Status, res.SignerFingerprint))
+			a.fileResultText.Set(a.tf("crypto.file.detached_verified", res.Valid, res.Status, res.SignerFingerprint))
 		})
 		return nil
 	}, nil)

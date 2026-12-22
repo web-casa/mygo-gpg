@@ -233,6 +233,10 @@ func TestGAP209CompactViewportScrollableModals(t *testing.T) {
 			if !tt.HasText(initRes.TOTPSecret) || !tt.HasText(initRes.OfflineRecoveryKey) {
 				t.Fatalf("init modal result secrets missing at %.0fx%.0f", vp.w, vp.h)
 			}
+			if err := tt.Click(i18n.T(i18n.LangEN, "modal.init.ack_saved")); err != nil {
+				t.Fatalf("init modal ack checkbox not clickable at %.0fx%.0f: %v", vp.w, vp.h, err)
+			}
+			tt.Frame()
 			if err := tt.Click(i18n.T(i18n.LangEN, "common.done")); err != nil {
 				t.Fatalf("init modal Done button not clickable at %.0fx%.0f: %v", vp.w, vp.h, err)
 			}
@@ -275,6 +279,10 @@ func TestGAP209CompactViewportScrollableModals(t *testing.T) {
 			if !tt.HasText(initRes.OfflineRecoveryKey) || !tt.HasText("gpg.conf") {
 				t.Fatalf("migrate modal result missing content at %.0fx%.0f", vp.w, vp.h)
 			}
+			if err := tt.Click(i18n.T(i18n.LangEN, "modal.init.ack_saved")); err != nil {
+				t.Fatalf("migrate modal ack checkbox not clickable at %.0fx%.0f: %v", vp.w, vp.h, err)
+			}
+			tt.Frame()
 			if err := tt.Click(i18n.T(i18n.LangEN, "common.done")); err != nil {
 				t.Fatalf("migrate modal Done button not clickable at %.0fx%.0f: %v", vp.w, vp.h, err)
 			}

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -10,13 +11,21 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/platform"
+)
+
+var (
+	isPIDAliveFn          = isPIDAlive
+	globalIntentSnapMu    sync.Mutex
+	globalActiveSnapshots = make(map[string]struct{})
 )
 
 const (
@@ -97,7 +106,8 @@ func snapshotRegularFileForIntentTracked(
 	if createLock != nil {
 		createLock.Lock()
 	}
-	tmp, err = os.CreateTemp(resolvedDir, intentSnapshotPrefix+"*")
+	prefix := fmt.Sprintf("%sp%d-", intentSnapshotPrefix, os.Getpid())
+	tmp, err = os.CreateTemp(resolvedDir, prefix+"*")
 	if err == nil && onCreate != nil {
 		unregister = onCreate(tmp.Name())
 	}
@@ -177,46 +187,240 @@ func (s *Service) intentTmpDir() string {
 	return filepath.Join(s.profiles.DataDir(), ".tmp-intent")
 }
 
+func (s *Service) trackIntentSnapshotPath(p string) func() {
+	if s.activeSnapshots == nil {
+		s.activeSnapshots = make(map[string]struct{})
+	}
+	s.activeSnapshots[p] = struct{}{}
+	globalIntentSnapMu.Lock()
+	globalActiveSnapshots[p] = struct{}{}
+	globalIntentSnapMu.Unlock()
+	return func() {
+		s.intentSnapMu.Lock()
+		delete(s.activeSnapshots, p)
+		globalIntentSnapMu.Lock()
+		delete(globalActiveSnapshots, p)
+		globalIntentSnapMu.Unlock()
+		s.intentSnapMu.Unlock()
+	}
+}
+
 func (s *Service) snapshotForIntent(ctx context.Context, srcPath string, maxBytes int64) (snapPath string, origMode os.FileMode, size int64, fullSHA256 string, cleanup func(), err error) {
 	return snapshotRegularFileForIntentTracked(
 		ctx,
 		s.intentTmpDir(),
 		srcPath,
 		maxBytes,
-		func(p string) func() {
-			if s.activeSnapshots == nil {
-				s.activeSnapshots = make(map[string]struct{})
-			}
-			s.activeSnapshots[p] = struct{}{}
-			return func() {
-				s.intentSnapMu.Lock()
-				delete(s.activeSnapshots, p)
-				s.intentSnapMu.Unlock()
-			}
-		},
+		s.trackIntentSnapshotPath,
 		&s.intentSnapMu,
 	)
 }
 
-// sweepStaleIntentSnapshots removes orphaned mygo-gpg-intent-* files inside the vault-private
-// .tmp-intent directory that are not tracked as active by this Service instance.
+type limitedCountingWriter struct {
+	w        io.Writer
+	maxBytes int64
+	written  int64
+}
+
+func (l *limitedCountingWriter) Write(p []byte) (int, error) {
+	if l.maxBytes > 0 && l.written+int64(len(p)) > l.maxBytes {
+		return 0, fmt.Errorf("high-security directory snapshot exceeds limit (%d bytes)", l.maxBytes)
+	}
+	n, err := l.w.Write(p)
+	l.written += int64(n)
+	return n, err
+}
+
+// snapshotDirForIntent archives srcDir into a tracked 0600 .tar.gz snapshot inside the
+// vault-private .tmp-intent directory while computing its exact SHA-256 hex digest.
+func (s *Service) snapshotDirForIntent(ctx context.Context, srcDir string, maxBytes int64) (snapPath string, size int64, fullSHA256 string, cleanup func(), err error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", 0, "", func() {}, ctx.Err()
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxIntentSnapshotBytes
+	}
+	info, err := os.Lstat(srcDir)
+	if err != nil {
+		return "", 0, "", func() {}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", 0, "", func() {}, fmt.Errorf("refusing symlink directory %q", srcDir)
+	}
+	if !info.IsDir() {
+		return "", 0, "", func() {}, fmt.Errorf("source path %q is not a directory", srcDir)
+	}
+	resolvedDir, err := ensurePrivateIntentTempDir(s.intentTmpDir())
+	if err != nil {
+		return "", 0, "", func() {}, err
+	}
+	prefix := fmt.Sprintf("%sp%d-", intentSnapshotPrefix, os.Getpid())
+	s.intentSnapMu.Lock()
+	tmp, err := os.CreateTemp(resolvedDir, prefix+"*.tar.gz")
+	var unregister func()
+	if err == nil {
+		unregister = s.trackIntentSnapshotPath(tmp.Name())
+	}
+	s.intentSnapMu.Unlock()
+	if err != nil {
+		return "", 0, "", func() {}, fmt.Errorf("create high-security directory snapshot: %w", err)
+	}
+	tmpPath := tmp.Name()
+	var once sync.Once
+	clean := func() {
+		once.Do(func() {
+			_ = os.Remove(tmpPath)
+			if unregister != nil {
+				unregister()
+			}
+		})
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		clean()
+		return "", 0, "", func() {}, fmt.Errorf("chmod high-security directory snapshot: %w", err)
+	}
+	h := sha256.New()
+	cw := &limitedCountingWriter{w: io.MultiWriter(tmp, h), maxBytes: maxBytes}
+	if err := fsutil.ArchiveDirectoryTarGz(ctx, srcDir, cw, fsutil.DefaultArchiveLimits(), false); err != nil {
+		_ = tmp.Close()
+		clean()
+		return "", 0, "", func() {}, err
+	}
+	if err := tmp.Close(); err != nil {
+		clean()
+		return "", 0, "", func() {}, fmt.Errorf("finalize high-security directory snapshot: %w", err)
+	}
+	return tmpPath, cw.written, hex.EncodeToString(h.Sum(nil)), clean, nil
+}
+
+// mkIntentTempDir creates a tracked 0700 staging directory inside the vault-private .tmp-intent directory.
+func (s *Service) mkIntentTempDir(ctx context.Context, tag string) (dirPath string, cleanup func(), err error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", func() {}, ctx.Err()
+	}
+	resolvedDir, err := ensurePrivateIntentTempDir(s.intentTmpDir())
+	if err != nil {
+		return "", func() {}, err
+	}
+	prefix := fmt.Sprintf("%sp%d-", intentSnapshotPrefix, os.Getpid())
+	if strings.TrimSpace(tag) != "" {
+		prefix += tag + "-"
+	}
+	s.intentSnapMu.Lock()
+	dir, err := os.MkdirTemp(resolvedDir, prefix+"*")
+	var unregister func()
+	if err == nil {
+		unregister = s.trackIntentSnapshotPath(dir)
+	}
+	s.intentSnapMu.Unlock()
+	if err != nil {
+		return "", func() {}, fmt.Errorf("create high-security staging dir: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			_ = os.RemoveAll(dir)
+			if unregister != nil {
+				unregister()
+			}
+			return "", func() {}, fmt.Errorf("chmod high-security staging dir: %w", err)
+		}
+	}
+	var once sync.Once
+	clean := func() {
+		once.Do(func() {
+			_ = os.RemoveAll(dir)
+			if unregister != nil {
+				unregister()
+			}
+		})
+	}
+	return dir, clean, nil
+}
+
+// parseIntentSnapshotPID parses PID from filenames formatted as "mygo-gpg-intent-p<pid>-...".
+func parseIntentSnapshotPID(name string) (int, bool) {
+	prefix := intentSnapshotPrefix + "p"
+	if !strings.HasPrefix(name, prefix) {
+		return 0, false
+	}
+	rest := name[len(prefix):]
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	pidStr := rest[:dash]
+	for i := 0; i < len(pidStr); i++ {
+		if pidStr[i] < '0' || pidStr[i] > '9' {
+			return 0, false
+		}
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+// verifyFileSHA256 verifies that path is a regular (non-symlink) file whose SHA-256 matches expectedHex.
+func verifyFileSHA256(path, expectedHex string) error {
+	want := strings.ToLower(strings.TrimSpace(expectedHex))
+	if want == "" {
+		return nil
+	}
+	f, info, err := platform.OpenRegularFileNoSymlink(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular snapshot %q", path)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("hash snapshot %q: %w", path, err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		return fmt.Errorf("snapshot SHA-256 mismatch for %q: expected %s, got %s", path, abbrevSHA256(want), abbrevSHA256(got))
+	}
+	return nil
+}
+
+// sweepStaleIntentSnapshots removes orphaned mygo-gpg-intent-* files/dirs inside the vault-private
+// .tmp-intent directory that are not tracked as active by this Service instance and do not belong
+// to another live process.
 func (s *Service) sweepStaleIntentSnapshots() {
 	dir := s.intentTmpDir()
 	s.intentSnapMu.Lock()
 	defer s.intentSnapMu.Unlock()
+	globalIntentSnapMu.Lock()
+	defer globalIntentSnapMu.Unlock()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
+	selfPID := os.Getpid()
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), intentSnapshotPrefix) {
+		name := entry.Name()
+		if !strings.HasPrefix(name, intentSnapshotPrefix) {
 			continue
 		}
-		full := filepath.Join(dir, entry.Name())
+		full := filepath.Join(dir, name)
 		if _, active := s.activeSnapshots[full]; active {
 			continue
 		}
-		_ = os.Remove(full)
+		if _, active := globalActiveSnapshots[full]; active {
+			continue
+		}
+		if pid, ok := parseIntentSnapshotPID(name); ok && pid != selfPID && isPIDAliveFn(pid) {
+			continue
+		}
+		if entry.IsDir() {
+			_ = os.RemoveAll(full)
+		} else {
+			_ = os.Remove(full)
+		}
 	}
 }
 

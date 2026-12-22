@@ -53,15 +53,30 @@ const (
 	ctap2StatusUVBlocked         = byte(0x3C)
 
 	maxCTAP2PINAttempts = 3
+	defaultFIDO2Timeout = 60 * time.Second
 
 	fido2RPID   = "mygo-gpg.local"
 	fido2RPName = "mygo-gpg"
 )
 
 var (
-	errCTAP2PINInvalid    = errors.New("FIDO2 ClientPIN is incorrect")
-	errCTAP2NoCredentials = errors.New("FIDO2 credential not recognized by attached security key")
+	errCTAP2PINInvalid            = errors.New("FIDO2 ClientPIN is incorrect")
+	errCTAP2PINBlocked            = errors.New("FIDO2 ClientPIN is blocked (too many failed attempts; reset required)")
+	errCTAP2PINAuthBlocked        = errors.New("FIDO2 ClientPIN authentication is temporarily blocked (remove and reinsert security key)")
+	errCTAP2UVBlocked             = errors.New("FIDO2 user verification is locked/blocked")
+	errCTAP2NoCredentials         = errors.New("FIDO2 credential not recognized by attached security key")
+	errCTAP2UnsupportedCapability = errors.New("attached FIDO2 authenticator lacks required capability")
 )
+
+func isAbortFIDO2Error(err error) bool {
+	return errors.Is(err, ErrUserCanceled) ||
+		errors.Is(err, ErrNonInteractive) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errCTAP2PINBlocked) ||
+		errors.Is(err, errCTAP2PINAuthBlocked) ||
+		errors.Is(err, errCTAP2UVBlocked)
+}
 
 // HIDDevice represents an open raw 64-byte CTAPHID transport (real /dev/hidraw or test simulator).
 type HIDDevice interface {
@@ -140,18 +155,66 @@ func (p *FIDO2Provider) Enroll(ctx context.Context, vaultID string, keyEpoch uin
 	if IsNonInteractive(ctx) {
 		return nil, ErrNonInteractive
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultFIDO2Timeout)
+		defer cancel()
 	}
 	if p.opener == nil {
 		return nil, ErrProviderUnavailable
 	}
+	if multi, ok := p.opener.(MultiHIDOpener); ok {
+		openFns, err := multi.Enumerate(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
+		}
+		if len(openFns) == 0 {
+			return nil, fmt.Errorf("%w: no FIDO2 device found", ErrProviderUnavailable)
+		}
+		var lastErr error
+		var openedAny bool
+		for _, openFn := range openFns {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			dev, err := openFn(ctx)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			openedAny = true
+			slot, err := p.enrollWithDevice(ctx, dev, vaultID, keyEpoch, label, rootKey)
+			_ = dev.Close()
+			if err == nil {
+				return slot, nil
+			}
+			if isAbortFIDO2Error(err) {
+				return nil, err
+			}
+			lastErr = err
+		}
+		if !openedAny && lastErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, lastErr)
+		}
+		return nil, lastErr
+	}
+
 	dev, err := p.opener.Open(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
 	}
 	defer func() { _ = dev.Close() }()
 
+	return p.enrollWithDevice(ctx, dev, vaultID, keyEpoch, label, rootKey)
+}
+
+func (p *FIDO2Provider) enrollWithDevice(ctx context.Context, dev HIDDevice, vaultID string, keyEpoch uint64, label string, rootKey []byte) (*HardwareSlot, error) {
 	cid, err := ctaphidInit(ctx, dev)
 	if err != nil {
 		return nil, err
@@ -161,10 +224,10 @@ func (p *FIDO2Provider) Enroll(ctx context.Context, vaultID string, keyEpoch uin
 		return nil, err
 	}
 	if !info.HasHMACSecret {
-		return nil, errors.New("attached FIDO2 authenticator does not support the hmac-secret extension")
+		return nil, fmt.Errorf("%w: attached FIDO2 authenticator does not support the hmac-secret extension", errCTAP2UnsupportedCapability)
 	}
 	if !info.HasInternalUV && !info.HasClientPIN {
-		return nil, errors.New("FIDO2 security key has neither built-in user verification (UV) nor ClientPIN configured; set a FIDO2 PIN before enrolling for hardware-tier unlock")
+		return nil, fmt.Errorf("%w: FIDO2 security key has neither built-in user verification (UV) nor ClientPIN configured; set a FIDO2 PIN before enrolling for hardware-tier unlock", errCTAP2UnsupportedCapability)
 	}
 
 	slotID, err := crypto.NewUUIDv4()
@@ -219,8 +282,16 @@ func (p *FIDO2Provider) Unlock(ctx context.Context, vaultID string, keyEpoch uin
 	if IsNonInteractive(ctx) {
 		return nil, ErrNonInteractive
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultFIDO2Timeout)
+		defer cancel()
 	}
 	if p.opener == nil {
 		return nil, ErrProviderUnavailable
@@ -245,7 +316,7 @@ func (p *FIDO2Provider) Unlock(ctx context.Context, vaultID string, keyEpoch uin
 		var lastErr error
 		var openedAny bool
 		for _, openFn := range openFns {
-			if ctx != nil && ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			dev, err := openFn(ctx)
@@ -259,14 +330,10 @@ func (p *FIDO2Provider) Unlock(ctx context.Context, vaultID string, keyEpoch uin
 			if err == nil {
 				return rootKey, nil
 			}
-			if errors.Is(err, ErrUserCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if isAbortFIDO2Error(err) {
 				return nil, err
 			}
-			if errors.Is(err, errCTAP2NoCredentials) {
-				lastErr = err
-				continue
-			}
-			return nil, err
+			lastErr = err
 		}
 		if !openedAny && lastErr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, lastErr)
@@ -296,10 +363,10 @@ func (p *FIDO2Provider) unlockWithDevice(ctx context.Context, dev HIDDevice, vau
 		return nil, err
 	}
 	if !info.HasHMACSecret {
-		return nil, errors.New("attached FIDO2 authenticator does not support hmac-secret")
+		return nil, fmt.Errorf("%w: attached FIDO2 authenticator does not support hmac-secret", errCTAP2UnsupportedCapability)
 	}
 	if !info.HasInternalUV && !info.HasClientPIN {
-		return nil, errors.New("FIDO2 security key lacks user verification (UV) and ClientPIN")
+		return nil, fmt.Errorf("%w: FIDO2 security key lacks user verification (UV) and ClientPIN", errCTAP2UnsupportedCapability)
 	}
 
 	hwSecret, err := ctap2GetHMACSecret(ctx, dev, cid, credID, salt, info, p.getPINProvider())
@@ -476,11 +543,11 @@ func mapCTAP2Status(status byte) error {
 	case ctap2StatusPINInvalid:
 		return errCTAP2PINInvalid
 	case ctap2StatusPINBlocked:
-		return errors.New("FIDO2 ClientPIN is blocked (too many failed attempts; reset required)")
+		return errCTAP2PINBlocked
 	case ctap2StatusPINAuthInvalid:
 		return errors.New("FIDO2 PIN/UV auth parameter is invalid")
 	case ctap2StatusPINAuthBlocked:
-		return errors.New("FIDO2 ClientPIN authentication is temporarily blocked (remove and reinsert security key)")
+		return errCTAP2PINAuthBlocked
 	case ctap2StatusPINNotSet:
 		return errors.New("FIDO2 ClientPIN is not set on this security key")
 	case ctap2StatusPINRequired:
@@ -490,7 +557,7 @@ func mapCTAP2Status(status byte) error {
 	case ctap2StatusUPRequired:
 		return errors.New("FIDO2 authenticator requires user presence touch")
 	case ctap2StatusUVBlocked:
-		return errors.New("FIDO2 user verification is locked/blocked")
+		return errCTAP2UVBlocked
 	default:
 		return fmt.Errorf("CTAP2 error 0x%02x", status)
 	}

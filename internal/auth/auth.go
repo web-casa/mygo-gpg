@@ -52,7 +52,8 @@ func ValidateTOTP(secret, code string) bool {
 const totpReplayRetention = 180 * time.Second
 
 // TOTPReplayGuard prevents replay of the exact same TOTP code within the retention window
-// (including across 30-second step boundaries under ±1 step skew) per scope.
+// (including across 30-second step boundaries under ±1 step skew) across all operation scopes
+// for the same TOTP secret (RFC 6238 single-use enforcement).
 type TOTPReplayGuard struct {
 	mu   sync.Mutex
 	seen map[string]time.Time
@@ -62,8 +63,11 @@ func NewTOTPReplayGuard() *TOTPReplayGuard {
 	return &TOTPReplayGuard{seen: make(map[string]time.Time)}
 }
 
-// CheckAndMark records (scope, sha256(secret||0x00||trimmedCode)) and returns false if already
-// seen within the 180-second retention window. Entries older than 180 seconds are purged.
+// CheckAndMark records sha256(secret||0x00||trimmedCode) and returns false if already
+// seen within the 180-second retention window across any scope. The scope parameter is retained
+// for caller compatibility and ignored for replay-key isolation so a single TOTP code cannot be
+// replayed across different operations (e.g. vault.unlock -> backup.export -> backup.restore).
+// Entries older than 180 seconds are purged.
 func (g *TOTPReplayGuard) CheckAndMark(scope, secret, code string, now time.Time) bool {
 	if g == nil {
 		return true
@@ -77,9 +81,12 @@ func (g *TOTPReplayGuard) CheckAndMark(scope, secret, code string, now time.Time
 }
 
 // CheckAndMarkMap purges entries older than the 180-second retention window from seen, checks
-// whether (scope, sha256(secret||0x00||trimmedCode)) was already recorded, and inserts it if not.
+// whether sha256(secret||0x00||trimmedCode) was already recorded, and inserts it if not.
+// The scope parameter is retained for backward compatibility and ignored in the replay key to
+// enforce RFC 6238 single-use per-secret protection across all operation scopes.
 // No raw secrets or TOTP codes are stored in seen.
 func CheckAndMarkMap(seen map[string]time.Time, scope, secret, code string, now time.Time) bool {
+	_ = scope
 	trimmed := strings.TrimSpace(code)
 	if trimmed == "" || seen == nil {
 		return false
@@ -89,7 +96,7 @@ func CheckAndMarkMap(seen map[string]time.Time, scope, secret, code string, now 
 	_, _ = h.Write([]byte(secret))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(trimmed))
-	key := scope + ":" + fmt.Sprintf("%x", h.Sum(nil))
+	key := fmt.Sprintf("totp:%x", h.Sum(nil))
 
 	cutoff := now.Add(-totpReplayRetention)
 	for k, ts := range seen {

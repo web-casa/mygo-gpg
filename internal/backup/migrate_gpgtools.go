@@ -92,6 +92,9 @@ type MigrateGPGToolsResult struct {
 // prevent GnuPG config RCE), extracts standard OpenPGP keys, rotates to a brand-new rootKey,
 // and upgrades recovery codes to 80-bit Argon2id.
 func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*MigrateGPGToolsResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if opts.TargetStore == nil {
 		return nil, errors.New("target vault store is required")
 	}
@@ -111,6 +114,14 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 		return nil, fmt.Errorf("cannot safely inspect target vault before migration: %w", sErr)
 	}
 
+	// Follow symlinks while rejecting directories, FIFOs, and device nodes.
+	srcInfo, err := os.Stat(opts.LegacyBackupPath)
+	if err != nil {
+		return nil, err
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("legacy backup path %q must be a regular file", opts.LegacyBackupPath)
+	}
 	raw, err := fsutil.ReadFileLimited(opts.LegacyBackupPath, maxEnvelopeBytes)
 	if err != nil {
 		return nil, err
@@ -349,6 +360,9 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 		if err = commitFn(); err != nil {
 			return nil, err
 		}
+	}
+	if snap != nil && snap.SyncWarning != "" {
+		warnings = append(warnings, snap.SyncWarning)
 	}
 
 	return &MigrateGPGToolsResult{
@@ -691,6 +705,9 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 func (c *cappedBuffer) String() string { return c.buf.String() }
 
 func killIsolatedGPGAgent(ctx context.Context, gpgHome string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	gpgconfBin, err := exec.LookPath("gpgconf")
 	if err != nil {
 		return

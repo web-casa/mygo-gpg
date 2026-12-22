@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -79,7 +80,7 @@ func (a *App) renderInitVaultModal() {
 			res := a.initResult.Get()
 			if res != nil {
 				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG, s.NoShrink(true))
-				mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+				mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(340), s.Width(s.Fill)).Children(func() {
 					mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
 						mui.Row().Style(stBannerWarning).Children(func() {
 							mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
@@ -115,11 +116,24 @@ func (a *App) renderInitVaultModal() {
 						})
 					})
 				})
-				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
-					mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
-						a.initResult.Set(nil)
-						a.initQRBitmap.Set(nil)
-						a.modalInitOpen.Set(false)
+				mui.Column().Style(s.NoShrink(true), s.Width(s.Fill), s.Gap(8)).Children(func() {
+					uiCheckboxRow(a.initResultAck, a.tr("modal.init.ack_saved"))
+					mui.Row().Style(s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+						mui.Button(a.tr("modal.init.save_kit")).OnClick(func() {
+							user := ""
+							if res.Snapshot != nil {
+								user = res.Snapshot.State.Username
+							}
+							a.saveRecoveryKitFile("mygo-gpg-recovery-kit.txt", "Vault Init Recovery Kit", user, res.TOTPSecret, res.TOTPProvisionURL, res.OfflineRecoveryKey, res.RecoveryCodes)
+						})
+						mui.PrimaryButton(a.tr("common.done")).
+							Disabled(func() bool { return !a.initResultAck.Get() }).
+							OnClick(func() {
+								a.initResult.Set(nil)
+								a.initQRBitmap.Set(nil)
+								a.initResultAck.Set(false)
+								a.modalInitOpen.Set(false)
+							})
 					})
 				})
 				return
@@ -194,6 +208,7 @@ func (a *App) renderInitVaultModal() {
 						post(func() {
 							pass1.Set("")
 							pass2.Set("")
+							a.initResultAck.Set(false)
 							a.initQRBitmap.Set(bmp)
 							a.initResult.Set(res)
 							// Re-open if user accidentally dismissed via Escape during Argon2id/keygen.
@@ -1062,17 +1077,13 @@ func (a *App) saveGitHubEnvFile(raw []byte, fallback string) {
 		if len(data) == 0 {
 			return
 		}
-		if a.busy.Peek() {
-			crypto.ZeroBytes(data)
-			return
-		}
 		handedOff := false
 		defer func() {
 			if !handedOff {
 				crypto.ZeroBytes(data)
 			}
 		}()
-		a.runAsync("modal.export_github.save_env", func(_ context.Context, _ func(func())) error {
+		handedOff = a.runAsync("modal.export_github.save_env", func(_ context.Context, _ func(func())) error {
 			defer crypto.ZeroBytes(data)
 			_, err := fsutil.WriteFileAtomic(dest, data, 0o600)
 			return err
@@ -1083,7 +1094,77 @@ func (a *App) saveGitHubEnvFile(raw []byte, fallback string) {
 			}
 			a.toastInfo(a.tf("modal.export_github.env_saved", dest))
 		})
-		handedOff = true
+		if !handedOff {
+			a.toastInfo(a.t("toolbar.busy"))
+		}
+	})
+}
+
+func formatRecoveryKitBytes(title, username, totpSecret, totpURL, offlineKey string, codes []string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("=== mygo-gpg Recovery Kit ===\n")
+	if title != "" {
+		buf.WriteString("Type: " + title + "\n")
+	}
+	if username != "" {
+		buf.WriteString("Username: " + username + "\n")
+	}
+	buf.WriteString("Generated: " + time.Now().UTC().Format(time.RFC3339) + "\n")
+	buf.WriteString("Store this file offline in a secure location.\n\n")
+	if totpSecret != "" {
+		buf.WriteString("TOTP Base32 Secret:\n" + totpSecret + "\n\n")
+	}
+	if totpURL != "" {
+		buf.WriteString("TOTP Provisioning URL:\n" + totpURL + "\n\n")
+	}
+	if offlineKey != "" {
+		buf.WriteString("Offline Recovery Key:\n" + offlineKey + "\n\n")
+	}
+	if len(codes) > 0 {
+		buf.WriteString("One-Time Recovery Codes:\n")
+		for _, c := range codes {
+			buf.WriteString(c + "\n")
+		}
+	}
+	out := append([]byte(nil), buf.Bytes()...)
+	crypto.ZeroBytes(buf.Bytes())
+	return out
+}
+
+func (a *App) saveRecoveryKitFile(defaultName, title, username, totpSecret, totpURL, offlineKey string, codes []string) {
+	if a.hooks.SaveDialog == nil {
+		a.toastInfo(a.t("common.no_dialog_support"))
+		return
+	}
+	a.saveFileDialog(mygo.SaveDialogOptions{
+		Title:       a.t("modal.init.save_kit"),
+		DefaultPath: defaultName,
+		Filters:     []mygo.FileFilter{{Name: "Text File", Extensions: []string{"txt"}}},
+	}, func(dest string) {
+		data := formatRecoveryKitBytes(title, username, totpSecret, totpURL, offlineKey, codes)
+		if len(data) == 0 {
+			return
+		}
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				crypto.ZeroBytes(data)
+			}
+		}()
+		handedOff = a.runAsync("modal.init.save_kit", func(_ context.Context, _ func(func())) error {
+			defer crypto.ZeroBytes(data)
+			_, err := fsutil.WriteFileAtomic(dest, data, 0o600)
+			return err
+		}, func(err error) {
+			if err != nil {
+				a.toastError(err)
+				return
+			}
+			a.toastInfo(a.tf("modal.init.kit_saved", dest))
+		})
+		if !handedOff {
+			a.toastInfo(a.t("toolbar.busy"))
+		}
 	})
 }
 
@@ -1362,7 +1443,10 @@ func (a *App) renderRotateTOTPModal() {
 		panel.Label(a.tr("modal.totp.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
 
 		verifyCode := mui.NewSignal("")
-		mui.OnCleanup(func() { verifyCode.Set("") })
+		mui.OnCleanup(func() {
+			verifyCode.Set("")
+			a.clearPendingTOTP()
+		})
 
 		mui.Text(a.tr("modal.totp.title")).Style(stTitleLG)
 		mui.Text(a.tr("modal.totp.step1_desc")).Style(stMuted)
@@ -1393,8 +1477,7 @@ func (a *App) renderRotateTOTPModal() {
 
 		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
 			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() {
-				a.pendingTOTP.Set(nil)
-				a.pendingTOTPBitmap.Set(nil)
+				a.clearPendingTOTP()
 				a.modalRotateTOTPOpen.Set(false)
 			})
 			mui.PrimaryButton(a.tr("modal.totp.commit")).Disabled(a.busy).OnClick(func() {
@@ -1409,8 +1492,7 @@ func (a *App) renderRotateTOTPModal() {
 					}
 					post(func() {
 						verifyCode.Set("")
-						a.pendingTOTP.Set(nil)
-						a.pendingTOTPBitmap.Set(nil)
+						a.clearPendingTOTP()
 						a.modalRotateTOTPOpen.Set(false)
 						a.toastInfo(a.t("common.done"))
 					})
@@ -1825,9 +1907,11 @@ func (a *App) renderMigrateGPGToolsModal() {
 			res := a.migrateResult.Get()
 			if res != nil {
 				mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG, s.NoShrink(true))
-				mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+				mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(340), s.Width(s.Fill)).Children(func() {
 					mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
-						mui.Text(fmt.Sprintf("Imported %d keys (%d secret) for %s", res.ImportedKeys, res.SecretKeys, res.Username)).Style(stTitleMD)
+						mui.Text(func() string {
+							return i18n.Tf(a.lang.Get(), "modal.migrate.result_summary", res.ImportedKeys, res.SecretKeys, res.Username)
+						}).Style(stTitleMD)
 						if len(res.DroppedUnsafeFiles) > 0 {
 							mui.Row().Style(stBannerWarning).Children(func() {
 								mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
@@ -1866,11 +1950,20 @@ func (a *App) renderMigrateGPGToolsModal() {
 						})
 					})
 				})
-				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
-					mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
-						a.migrateResult.Set(nil)
-						a.migrateQRBitmap.Set(nil)
-						a.modalMigrateOpen.Set(false)
+				mui.Column().Style(s.NoShrink(true), s.Width(s.Fill), s.Gap(8)).Children(func() {
+					uiCheckboxRow(a.migrateResultAck, a.tr("modal.init.ack_saved"))
+					mui.Row().Style(s.Gap(8), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+						mui.Button(a.tr("modal.init.save_kit")).OnClick(func() {
+							a.saveRecoveryKitFile("mygo-gpg-migrated-recovery-kit.txt", "Migrated Vault Recovery Kit", res.Username, res.NewTOTPSecret, res.NewTOTPURL, res.NewOfflineKey, res.NewRecoveryCodes)
+						})
+						mui.PrimaryButton(a.tr("common.done")).
+							Disabled(func() bool { return !a.migrateResultAck.Get() }).
+							OnClick(func() {
+								a.migrateResult.Set(nil)
+								a.migrateQRBitmap.Set(nil)
+								a.migrateResultAck.Set(false)
+								a.modalMigrateOpen.Set(false)
+							})
 					})
 				})
 				return
@@ -1918,6 +2011,7 @@ func (a *App) renderMigrateGPGToolsModal() {
 							oldPass.Set("")
 							newPass.Set("")
 							a.scrubSensitiveUIState(true)
+							a.migrateResultAck.Set(false)
 							a.migrateQRBitmap.Set(qrBmp)
 							a.migrateResult.Set(res)
 							a.modalMigrateOpen.Set(true)

@@ -137,7 +137,9 @@ func DeriveKey(secret string, salt []byte, params KDFParams) ([]byte, error) {
 	if len(salt) < MinSaltLength || len(salt) > MaxSaltLength {
 		return nil, fmt.Errorf("invalid KDF salt length %d", len(salt))
 	}
-	return argon2.IDKey([]byte(secret), salt, params.Time, params.Memory, params.Threads, params.KeyLen), nil
+	secBytes := []byte(secret)
+	defer ZeroBytes(secBytes)
+	return argon2.IDKey(secBytes, salt, params.Time, params.Memory, params.Threads, params.KeyLen), nil
 }
 
 func DeriveHKDF(secret, salt, info []byte, length int) ([]byte, error) {

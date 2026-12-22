@@ -44,7 +44,8 @@ type VerifySignatureResult struct {
 
 type VerifyCleartextResult struct {
 	VerifySignatureResult
-	Plaintext string `json:"plaintext,omitempty"`
+	Plaintext           string `json:"plaintext,omitempty"`
+	UnverifiedPlaintext string `json:"unverified_plaintext,omitempty"`
 }
 
 func signingPacketConfig(signerPub *packet.PublicKey, now time.Time) *packet.Config {
@@ -250,10 +251,15 @@ func VerifyCleartext(signed []byte, keyring openpgp.EntityList) (*VerifyCleartex
 	}
 	sig, signer, err := openpgp.VerifyDetachedSignature(keyring, bytes.NewReader(block.Bytes), block.ArmoredSignature.Body, &packet.Config{})
 	vr := classifySigVerify(sig, signer, err, nil)
-	return &VerifyCleartextResult{
+	res := &VerifyCleartextResult{
 		VerifySignatureResult: *vr,
-		Plaintext:             string(block.Plaintext),
-	}, nil
+	}
+	if vr.Valid {
+		res.Plaintext = string(block.Plaintext)
+	} else {
+		res.UnverifiedPlaintext = string(block.Plaintext)
+	}
+	return res, nil
 }
 
 func classifySigVerify(sig *packet.Signature, signer *openpgp.Entity, err error, rawSig []byte) *VerifySignatureResult {

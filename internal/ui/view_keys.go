@@ -433,12 +433,16 @@ func (a *App) exportPublicKeyFlow(fpr string, armored bool) {
 		}
 		return
 	}
+	titleKey := "keys.btn.export_pub_asc"
+	if !armored {
+		titleKey = "keys.btn.export_pub_gpg"
+	}
 	a.saveFileDialog(mygo.SaveDialogOptions{
-		Title:       a.t("keys.btn.export_pub_asc"),
+		Title:       a.t(titleKey),
 		DefaultPath: defaultName,
 		Filters:     []mygo.FileFilter{{Name: "OpenPGP Public Key", Extensions: []string{ext}}},
 	}, func(savePath string) {
-		a.runAsync("keys.btn.export_pub_asc", func(ctx context.Context, _ func(func())) error {
+		a.runAsync(titleKey, func(ctx context.Context, _ func(func())) error {
 			data, _, err := a.svc.ExportPublicKey(ctx, fpr, armored)
 			if err != nil {
 				return err

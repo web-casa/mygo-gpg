@@ -132,6 +132,9 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 	}
 	useSEIPDv2 := len(opts.Recipients) > 0 && allSEIPDv2
 
+	if opts.SignerSubkey != nil && opts.Signer == nil {
+		return 0, errors.New("signer entity is required when SignerSubkey is specified")
+	}
 	signer := opts.Signer
 	if len(opts.Recipients) > 0 && opts.Signer != nil && opts.SignerSubkey != nil {
 		var err error
@@ -511,6 +514,9 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 	md, err := openpgp.ReadMessage(boundary, keyring, promptFn, decryptConfig())
 	if err != nil {
 		return nil, fmt.Errorf("decrypt OpenPGP message: %w", err)
+	}
+	if !md.IsEncrypted {
+		return nil, errors.New("refusing to decrypt unencrypted OpenPGP message")
 	}
 	// Consume entire UnverifiedBody to trigger MDC/AEAD verification and signature verification at EOF.
 	n, err := copyWithContext(ctx, dst, md.UnverifiedBody, opts.OnProgress)

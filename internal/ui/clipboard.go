@@ -206,14 +206,15 @@ func (sc *SecureClipboard) clearNowIfOwned(onUIThread bool) bool {
 // Must be called on the UI thread because the underlying timer cancel hook belongs to the UI loop.
 func (sc *SecureClipboard) Cancel() {
 	sc.mu.Lock()
-	if sc.cancel != nil {
-		cancel := sc.cancel
-		sc.cancel = nil
-		sc.mu.Unlock()
-		cancel()
-		return
-	}
+	cancel := sc.cancel
+	sc.cancel = nil
+	sc.disarmLocked(false)
+	sc.remainingVal = 0
 	sc.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	sc.remaining.Set(0)
 }
 
 func (sc *SecureClipboard) disarmLocked(cancelTimer bool) {

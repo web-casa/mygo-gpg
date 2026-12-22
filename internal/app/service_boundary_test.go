@@ -215,8 +215,7 @@ func TestHighSecurityPerOpFullEnforcementAndAntiLockout(t *testing.T) {
 
 	// 7. RestoreBackup (non-offline) on HighSecurityPerOp vault requires live HW confirmation!
 	if _, err := svc.ExportBackup(ctx, backup.ExportOptions{
-		Password:           "StrongMasterPass#2026!",
-		TOTPCode:           freshTOTP(),
+		AuthMode:           backup.ExportAuthOfflineKey,
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
 		OutputPath:         bakOut,
 		Overwrite:          true,
@@ -226,18 +225,18 @@ func TestHighSecurityPerOpFullEnforcementAndAntiLockout(t *testing.T) {
 	mockHW.NextErr = hwunlock.ErrUserCanceled
 	if _, err := svc.RestoreBackup(ctx, backup.RestoreOptions{
 		BackupPath:     bakOut,
-		Mode:           backup.ModeNormal,
+		Mode:           backup.ModeRecovery,
 		Password:       "StrongMasterPass#2026!",
-		SecondFactor:   freshTOTP(),
+		SecondFactor:   initRes.RecoveryCodes[0],
 		ForceOverwrite: true,
 	}); !errors.Is(err, hwunlock.ErrUserCanceled) {
 		t.Fatalf("expected RestoreBackup denied when HW cancels, got %v", err)
 	}
 	if _, err := svc.RestoreBackup(ctx, backup.RestoreOptions{
 		BackupPath:     bakOut,
-		Mode:           backup.ModeNormal,
+		Mode:           backup.ModeRecovery,
 		Password:       "StrongMasterPass#2026!",
-		SecondFactor:   freshTOTP(),
+		SecondFactor:   initRes.RecoveryCodes[0],
 		ForceOverwrite: true,
 	}); err != nil {
 		t.Fatalf("RestoreBackup with HW confirmation: %v", err)

@@ -703,6 +703,50 @@ func (s *Store) decryptPayloadFromBytes(snap *Snapshot, encBytes, rootKey []byte
 	return &payload, nil
 }
 
+// ReadSnapshotWithEncryptedVaultAndHighWater reads and verifies CURRENT + manifest + state + index +
+// vault.enc together with the raw highwater.json bytes under a single vault.lock acquisition so
+// concurrent commits cannot race between snapshot read and high-water verification.
+// If highwater.json does not exist, rawHW is nil (an existing 0-byte file returns a non-nil empty slice).
+func (s *Store) ReadSnapshotWithEncryptedVaultAndHighWater() (*Snapshot, crypto.SealedBox, []byte, error) {
+	var snap *Snapshot
+	var box crypto.SealedBox
+	var rawHW []byte
+	err := s.WithLock(func() error {
+		var encBytes []byte
+		var err error
+		snap, encBytes, err = s.readSnapshotAndEncBytesUnlocked()
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(encBytes, &box); err != nil {
+			return fmt.Errorf("parse vault.enc: %w", err)
+		}
+		hwBytes, hwErr := readRegularNoSymlink(s.highWaterPath(), maxStateFileBytes)
+		if hwErr != nil {
+			if errors.Is(hwErr, os.ErrNotExist) {
+				rawHW = nil
+				return nil
+			}
+			return fmt.Errorf("inspect vault high-water mark: %w", hwErr)
+		}
+		if hwBytes == nil {
+			hwBytes = []byte{}
+		}
+		rawHW = hwBytes
+		return nil
+	})
+	return snap, box, rawHW, err
+}
+
+// VerifyHighWaterBytes verifies raw highwater.json bytes (read atomically alongside snap)
+// against snap and rootKey. Set hwNotExist=true when highwater.json was absent on disk.
+func (s *Store) VerifyHighWaterBytes(snap *Snapshot, rootKey []byte, rawHW []byte, hwNotExist bool) error {
+	if snap == nil {
+		return errors.New("snapshot is required to verify high-water mark")
+	}
+	return s.verifyHighWaterBytes(snap, rootKey, rawHW, hwNotExist)
+}
+
 // VerifyHighWaterMark verifies the vault's on-disk highwater.json against snap and rootKey.
 func (s *Store) VerifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
 	if snap == nil {
@@ -715,12 +759,19 @@ func (s *Store) verifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
 	hwRaw, hwErr := readRegularNoSymlink(s.highWaterPath(), maxStateFileBytes)
 	if hwErr != nil {
 		if errors.Is(hwErr, os.ErrNotExist) {
-			if snap.State.HighWaterRequired {
-				return errors.New("vault high-water mark missing but required by authenticated state")
-			}
-			return nil
+			return s.verifyHighWaterBytes(snap, rootKey, nil, true)
 		}
 		return fmt.Errorf("inspect vault high-water mark: %w", hwErr)
+	}
+	return s.verifyHighWaterBytes(snap, rootKey, hwRaw, false)
+}
+
+func (s *Store) verifyHighWaterBytes(snap *Snapshot, rootKey []byte, hwRaw []byte, hwNotExist bool) error {
+	if hwNotExist {
+		if snap.State.HighWaterRequired {
+			return errors.New("vault high-water mark missing but required by authenticated state")
+		}
+		return nil
 	}
 	var hw highWaterMark
 	if err := json.Unmarshal(hwRaw, &hw); err != nil {
@@ -739,12 +790,12 @@ func (s *Store) verifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
 	gotBytes, err1 := base64.StdEncoding.DecodeString(hw.Tag)
 	expBytes, err2 := base64.StdEncoding.DecodeString(expectedTag)
 	if err1 != nil || err2 != nil || !hmac.Equal(gotBytes, expBytes) {
-		// Allow a stale lower-epoch high-water mark strictly during the genuine epoch-rotation
-		// crash window whose exact raw bytes were authenticated in state.json (PrevHighWaterSHA256).
-		if hw.KeyEpoch < snap.State.KeyEpoch &&
-			snap.State.EpochStartCommitSeq > 0 &&
-			snap.Pointer.CommitSeq == snap.State.EpochStartCommitSeq &&
-			snap.State.PrevHighWaterSHA256 != "" &&
+		// Allow a stale lower-epoch high-water mark during the genuine epoch-rotation
+		// crash window (including consecutive commits where highwater.json writes failed)
+		// whose exact raw bytes were authenticated in state.json (PrevHighWaterSHA256).
+		if snap.State.PrevHighWaterSHA256 != "" &&
+			snap.State.KeyEpoch > hw.KeyEpoch &&
+			snap.Pointer.CommitSeq >= snap.State.EpochStartCommitSeq &&
 			subtle.ConstantTimeCompare([]byte(crypto.SHA256Hex(hwRaw)), []byte(snap.State.PrevHighWaterSHA256)) == 1 {
 			return nil
 		}
@@ -1502,6 +1553,27 @@ func (s *Store) RecoverWithHardware(ctx context.Context, reg *hwunlock.Registry,
 	return res, nil
 }
 
+// VerifyOfflineRecoveryKey verifies that offlineKey unwraps the vault's current RecoverySlot.
+// The unwrapped root key is immediately zeroed in memory.
+func (s *Store) VerifyOfflineRecoveryKey(offlineKey string) error {
+	canonical := auth.CanonicalOfflineRecoveryKey(offlineKey)
+	if canonical == "" {
+		return ErrInvalidCredentials
+	}
+	return s.WithLock(func() error {
+		snap, err := s.readSnapshotUnlocked()
+		if err != nil {
+			return err
+		}
+		rootKey, err := crypto.UnwrapKeyWithAAD(canonical, snap.State.RecoverySlot, recoverySlotAAD(s.vaultID, snap.State.KeyEpoch))
+		if err != nil {
+			return ErrInvalidCredentials
+		}
+		crypto.ZeroBytes(rootKey)
+		return nil
+	})
+}
+
 // RecoverTOTPWithPassword verifies master password and an unused single-use recovery code,
 // consumes the recovery code, and issues a fresh TOTP secret + fresh recovery codes while keeping
 // rootKey, master password, offline recovery key, and hardware slots intact.
@@ -1510,8 +1582,17 @@ func (s *Store) RecoverTOTPWithPassword(username, password, recoveryCode string)
 }
 
 // RecoverTOTPWithPasswordContext behaves like RecoverTOTPWithPassword and honors ctx cancellation
-// before committing the rotated TOTP generation.
+// before committing the rotated TOTP generation. On HighSecurityPerOp vaults it fails closed with
+// hwunlock.ErrHighSecTierRequired; hardware-authorized callers must use RecoverTOTPWithPasswordAuthorized.
 func (s *Store) RecoverTOTPWithPasswordContext(ctx context.Context, username, password, recoveryCode string) (*OfflineRecoveryResult, error) {
+	return s.RecoverTOTPWithPasswordAuthorized(ctx, username, password, recoveryCode, false)
+}
+
+// RecoverTOTPWithPasswordAuthorized behaves like RecoverTOTPWithPasswordContext and enforces
+// HighSecurityPerOp inside the vault lock: when the vault has HighSecurityPerOp enabled and
+// hwAuthorized is false, it returns hwunlock.ErrHighSecTierRequired without verifying or consuming
+// the recovery code.
+func (s *Store) RecoverTOTPWithPasswordAuthorized(ctx context.Context, username, password, recoveryCode string, hwAuthorized bool) (*OfflineRecoveryResult, error) {
 	if strings.TrimSpace(recoveryCode) == "" {
 		return nil, ErrInvalidSecondFactor
 	}
@@ -1520,6 +1601,9 @@ func (s *Store) RecoverTOTPWithPasswordContext(ctx context.Context, username, pa
 		snap, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
 		if err != nil {
 			return err
+		}
+		if snap.State.Settings.HighSecurityPerOp && !hwAuthorized {
+			return hwunlock.ErrHighSecTierRequired
 		}
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
@@ -1908,8 +1992,13 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 				return nil, fmt.Errorf("read prior high-water mark before epoch rotation: %w", hwErr)
 			}
 		}
-	} else if commitSeq > state.EpochStartCommitSeq {
-		state.PrevHighWaterSHA256 = ""
+	} else if commitSeq > state.EpochStartCommitSeq && state.PrevHighWaterSHA256 != "" {
+		// Only clear the prior-epoch high-water anchor once disk highwater.json has actually
+		// moved off the old-epoch anchor (so consecutive high-water write failures never brick the vault).
+		curHWRaw, hwErr := platform.ReadRegularFileNoSymlink(s.highWaterPath(), maxStateFileBytes)
+		if hwErr == nil && crypto.SHA256Hex(curHWRaw) != state.PrevHighWaterSHA256 {
+			state.PrevHighWaterSHA256 = ""
+		}
 	}
 
 	// Build and marshal index.json BEFORE sealing vault.enc so IndexDigest is AEAD-authenticated.

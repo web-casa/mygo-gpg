@@ -157,17 +157,18 @@ func ReplaceLocked(auditPath string, newContent []byte) (syncWarn error, err err
 
 // PreserveAndReplace preserves any existing non-empty auditPath as "<base>.<backupPrefix>-<UTC-ts>"
 // and atomically replaces auditPath with newContent under a single advisory lock acquisition.
-func PreserveAndReplace(auditPath string, newContent []byte, backupPrefix string) (preservedName string, err error) {
+func PreserveAndReplace(auditPath string, newContent []byte, backupPrefix string) (preservedName string, syncWarn error, err error) {
 	err = withLock(auditPath, func() error {
 		var pErr error
 		preservedName, pErr = preserveExistingUnlocked(auditPath, backupPrefix, defaultMaxAuditBytes)
 		if pErr != nil {
 			return pErr
 		}
-		_, wErr := fsutil.WriteFileAtomic(auditPath, newContent, 0o600)
+		var wErr error
+		syncWarn, wErr = fsutil.WriteFileAtomic(auditPath, newContent, 0o600)
 		return wErr
 	})
-	return preservedName, err
+	return preservedName, syncWarn, err
 }
 
 // PreserveCommitAndReplace holds the shared audit advisory lock continuously across

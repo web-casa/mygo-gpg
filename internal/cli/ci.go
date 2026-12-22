@@ -370,7 +370,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				}
 				var signer *openpgp.Entity
 				var signerSubkey *packet.PrivateKey
-				if signOut || strings.TrimSpace(keyFile) != "" || strings.TrimSpace(passFile) != "" || strings.TrimSpace(subkeyID) != "" || strings.TrimSpace(os.Getenv(app.EnvCIKeyFile)) != "" {
+				if signOut || strings.TrimSpace(keyFile) != "" || strings.TrimSpace(passFile) != "" || strings.TrimSpace(subkeyID) != "" || strings.TrimSpace(os.Getenv(app.EnvCIKeyFile)) != "" || strings.TrimSpace(os.Getenv(app.EnvCIKeyB64)) != "" {
 					mat, err := app.LoadCISigningKey(keyFile, passFile, subkeyID)
 					if err != nil {
 						return rc.emitFail(nil, err, nil)

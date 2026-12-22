@@ -378,9 +378,12 @@ func TestPreserveReplaceAndAdvisoryLockCoordination(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte("old-2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	name2, err := PreserveAndReplace(logPath, []byte("new-3\n"), "pre-migrate")
+	name2, syncWarn2, err := PreserveAndReplace(logPath, []byte("new-3\n"), "pre-migrate")
 	if err != nil || !strings.HasPrefix(name2, "audit.log.pre-migrate-") || name2 == name1 {
 		t.Fatalf("expected distinct preserve name2, got name1=%q name2=%q err=%v", name1, name2, err)
+	}
+	if syncWarn2 != nil && (runtime.GOOS != "windows" || !errors.Is(syncWarn2, platform.ErrDirSyncUnsupported)) {
+		t.Fatalf("unexpected syncWarn2 from PreserveAndReplace: %v", syncWarn2)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, name1)); err != nil || string(got) != "old-1\n" {
 		t.Fatalf("expected old-1 preserved, got %q err=%v", string(got), err)

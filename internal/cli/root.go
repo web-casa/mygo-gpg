@@ -168,6 +168,7 @@ func NewRootCmd(out, errOut io.Writer, hwRegistry *hwunlock.Registry) *cobra.Com
 	root := &cobra.Command{
 		Use:           "mygo-gpg-cli",
 		Short:         "Pure Go OpenPGP Vault, RPM & DEB/APT Signing CLI",
+		Long:          "Pure Go OpenPGP Vault, RPM & DEB/APT Signing CLI.\n\nNon-interactive vault unlock environment variables:\n  MYGO_GPG_VAULT_PASSWORD_FILE  Path to a restricted (0600) file containing the vault master password\n  MYGO_GPG_VAULT_TOTP_FILE      Path to a restricted (0600) file containing the TOTP or recovery code\n  MYGO_GPG_NON_INTERACTIVE      Set to 1/true/yes to disable interactive prompts and hardware waits",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
@@ -313,7 +314,7 @@ func (rc *rootContext) openService() (*app.Service, error) {
 }
 
 // unlockForCommand unlocks a vault for a single CLI invocation using interactive prompts
-// (or optional restricted secret files via env MYGO_GPG_VAULT_PASSWORD_FILE / TOTP prompt).
+// (or optional restricted secret files via env MYGO_GPG_VAULT_PASSWORD_FILE / MYGO_GPG_VAULT_TOTP_FILE).
 func (rc *rootContext) unlockForCommand(ctx context.Context, svc *app.Service) error {
 	st, err := svc.Status()
 	if err != nil {
@@ -333,7 +334,7 @@ func (rc *rootContext) unlockForCommand(ctx context.Context, svc *app.Service) e
 	if err != nil {
 		return err
 	}
-	totpCode, err := prompt.ReadSecretContext(ctx, "TOTP or recovery code")
+	totpCode, err := readVaultTOTPInteractive(ctx)
 	if err != nil {
 		return err
 	}
@@ -351,6 +352,18 @@ func readVaultPasswordInteractive(ctx context.Context) (string, error) {
 		return strings.TrimRight(string(raw), "\r\n"), nil
 	}
 	return prompt.ReadSecretContext(ctx, "Vault master password")
+}
+
+func readVaultTOTPInteractive(ctx context.Context) (string, error) {
+	if totpFile := strings.TrimSpace(os.Getenv("MYGO_GPG_VAULT_TOTP_FILE")); totpFile != "" {
+		raw, err := app.ReadRestrictedSecretFile(totpFile, 4096)
+		if err != nil {
+			return "", err
+		}
+		defer crypto.ZeroBytes(raw)
+		return strings.TrimRight(string(raw), "\r\n"), nil
+	}
+	return prompt.ReadSecretContext(ctx, "TOTP or recovery code")
 }
 
 // ---- version ----

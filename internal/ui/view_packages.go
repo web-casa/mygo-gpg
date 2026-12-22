@@ -182,7 +182,7 @@ func (a *App) renderRPMTab() {
 				OnClick(func() {
 					p := strings.TrimSpace(a.repomdPath.Peek())
 					if p == "" {
-						a.toastError(errors.New("repomd.xml path is required"))
+						a.toastError(errors.New(a.t("pkg.rpm.err_repomd_required")))
 						return
 					}
 					signer := a.resolveSignerSelection(a.rpmSigner.Peek())
@@ -192,7 +192,10 @@ func (a *App) renderRPMTab() {
 						if err != nil {
 							return err
 						}
-						post(func() { a.repomdResult.Set("Signed -> " + out) })
+						post(func() {
+							a.rpmKeyPass.Set("")
+							a.repomdResult.Set(a.tf("pkg.rpm.repomd_signed", out))
+						})
 						return nil
 					}, nil)
 				})
@@ -201,7 +204,7 @@ func (a *App) renderRPMTab() {
 				OnClick(func() {
 					p := strings.TrimSpace(a.repomdPath.Peek())
 					if p == "" {
-						a.toastError(errors.New("repomd.xml path is required"))
+						a.toastError(errors.New(a.t("pkg.rpm.err_repomd_required")))
 						return
 					}
 					a.runAsync("pkg.rpm.verify_repomd", func(ctx context.Context, post func(func())) error {
@@ -210,7 +213,7 @@ func (a *App) renderRPMTab() {
 							return err
 						}
 						post(func() {
-							a.repomdResult.Set(fmt.Sprintf("repomd.xml.asc valid=%t | status=%s | signer=%s", vr.Valid, vr.Status, vr.SignerFingerprint))
+							a.repomdResult.Set(a.tf("pkg.rpm.repomd_verified", vr.Valid, vr.Status, vr.SignerFingerprint))
 						})
 						return nil
 					}, nil)
@@ -254,7 +257,12 @@ func (a *App) doBatchRPM(sign bool) {
 				results = append(results, formatRPMVerifyLine(filepath.Base(f), vr))
 			}
 		}
-		post(func() { a.rpmResults.Set(results) })
+		post(func() {
+			if sign {
+				a.rpmKeyPass.Set("")
+			}
+			a.rpmResults.Set(results)
+		})
 		return nil
 	}, nil)
 }
@@ -286,7 +294,7 @@ func (a *App) renderAPTTab() {
 					OnClick(func() {
 						p := strings.TrimSpace(a.debInspectPath.Peek())
 						if p == "" {
-							a.toastError(errors.New(".deb file path is required"))
+							a.toastError(errors.New(a.t("pkg.deb.err_path_required")))
 							return
 						}
 						a.runAsync("pkg.deb.inspect_btn", func(_ context.Context, post func(func())) error {
@@ -305,8 +313,7 @@ func (a *App) renderAPTTab() {
 			if deb == nil {
 				return
 			}
-			summary := fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: %s\nSize: %d bytes\nSHA256: %s",
-				deb.Package, deb.Version, deb.Architecture, deb.Size, deb.SHA256)
+			summary := a.tf("pkg.deb.summary", deb.Package, deb.Version, deb.Architecture, deb.Size, deb.SHA256)
 			mui.Text(summary).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
 		})
 	})
@@ -454,7 +461,7 @@ func (a *App) renderAPTTab() {
 				suite := strings.TrimSpace(a.aptVerifySuite.Peek())
 				checkDebs := a.aptVerifyDebs.Peek()
 				if dir == "" {
-					a.toastError(errors.New("repository directory is required"))
+					a.toastError(errors.New(a.t("pkg.apt.err_verify_dir_required")))
 					return
 				}
 				a.runAsync("pkg.apt.verify_btn", func(ctx context.Context, post func(func())) error {
@@ -463,7 +470,7 @@ func (a *App) renderAPTTab() {
 						return err
 					}
 					post(func() {
-						a.aptVerifyResult.Set(fmt.Sprintf("APT Verify: valid=%t status=%s layout=%s validUntilOK=%t indexChecks=%d",
+						a.aptVerifyResult.Set(a.tf("pkg.apt.verify_result",
 							vr.Valid, vr.Status, vr.Layout, vr.ValidUntilOK, len(vr.IndexChecks)))
 					})
 					return nil
@@ -479,7 +486,7 @@ func (a *App) doBuildAPTRepo() {
 	outDir := strings.TrimSpace(a.aptOutDir.Peek())
 	debs := append([]string(nil), a.aptDebFiles.Peek()...)
 	if outDir == "" || len(debs) == 0 {
-		a.toastError(errors.New("output repository directory and at least one .deb file are required"))
+		a.toastError(errors.New(a.t("pkg.apt.err_build_required")))
 		return
 	}
 	days, err := a.parseIntInRange(a.aptValidDays.Peek(), "pkg.apt.valid_days", 0, 3650)
@@ -514,9 +521,10 @@ func (a *App) doBuildAPTRepo() {
 			return err
 		}
 		post(func() {
+			a.aptKeyPass.Set("")
 			a.aptVerifyDir.Set(res.RepoRoot)
 			a.aptVerifySuite.Set(res.Suite)
-			a.aptBuildResult.Set(fmt.Sprintf("APT Repo Built: layout=%s packages=%d\nInRelease: %s\nRelease.gpg: %s",
+			a.aptBuildResult.Set(a.tf("pkg.apt.build_result",
 				res.Layout, res.PackageCount, res.InReleasePath, res.ReleaseGPG))
 		})
 		return nil

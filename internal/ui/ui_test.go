@@ -172,6 +172,10 @@ func TestFullInteractiveDesktopFlowHeadless(t *testing.T) {
 		t.Fatal("expected decoded TOTP QR bitmap in init wizard")
 	}
 
+	if err := tt.Click(i18n.T(i18n.LangEN, "modal.init.ack_saved")); err != nil {
+		t.Fatalf("click ack checkbox: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("Done"); err != nil {
 		t.Fatalf("click Done: %v", err)
 	}

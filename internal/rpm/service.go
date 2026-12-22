@@ -265,8 +265,9 @@ func SignFileWithOptions(ctx context.Context, inputPath, outputPath string, sign
 			break
 		}
 	}
-	if isV6OrPQ && !hasStrongPayloadDigest {
-		return nil, errors.New("experimental OpenPGP v6/PQC RPM signing requires a strong (SHA-256, SHA-512, or SHA3-256) PAYLOADDIGEST in the main header")
+	isRPMv6 := lead[4] == 4
+	if (isRPMv6 || isV6OrPQ) && !hasStrongPayloadDigest {
+		return nil, errors.New("RPM header-only signing (RPM v6 or OpenPGP v6/PQC) requires a strong (SHA-256, SHA-512, or SHA3-256) PAYLOADDIGEST in the main header")
 	}
 	payloadPass1Hash := sha256.New()
 	writers := []io.Writer{combHash, md5Hash, payloadPass1Hash}
@@ -285,7 +286,6 @@ func SignFileWithOptions(ctx context.Context, inputPath, outputPath string, sign
 		}
 	}
 
-	isRPMv6 := lead[4] == 4
 	useOpenPGPTag := isRPMv6 || isV6OrPQ
 	now := time.Now().UTC().Truncate(time.Second)
 	hdrSigBytes, err := createRPMPGPSignatureForData(mainHdr.Raw, signerKey, now)
@@ -719,7 +719,17 @@ func VerifyFile(ctx context.Context, path string, keyring openpgp.EntityList) (*
 		var lastVerifyErr error
 		for i := range candidates {
 			c := &candidates[i]
-			if err := c.pubKey.VerifySignature(ps.hasher, ps.pkt); err == nil {
+			cloner, ok := ps.hasher.(hash.Cloner)
+			if !ok {
+				lastVerifyErr = fmt.Errorf("hash %s does not support state cloning", ps.pkt.Hash)
+				break
+			}
+			candHasher, cloneErr := cloner.Clone()
+			if cloneErr != nil {
+				lastVerifyErr = cloneErr
+				break
+			}
+			if err := c.pubKey.VerifySignature(candHasher, ps.pkt); err == nil {
 				matchedCand = c
 				break
 			} else {
@@ -902,12 +912,21 @@ func readParsedHeader(r io.Reader, pad8 bool) (*parsedHeader, error) {
 		return nil, err
 	}
 
+	type dataSpan struct {
+		tag   int32
+		start int
+		end   int
+	}
+	spans := make([]dataSpan, 0, intro.Entries)
 	entries := make(map[int]headerEntry, intro.Entries)
 	idxReader := bytes.NewReader(indexBytes)
 	for i := range int(intro.Entries) {
 		var item headerIndexEntry
 		if err := binary.Read(idxReader, binary.BigEndian, &item); err != nil {
 			return nil, err
+		}
+		if item.DataType < rpmTypeNull || item.DataType > rpmTypeI18NString {
+			return nil, fmt.Errorf("RPM header tag %d has unknown data type %d", item.Tag, item.DataType)
 		}
 		if item.Offset < 0 || int(item.Offset) > dataSize || item.Count < 0 {
 			return nil, fmt.Errorf("RPM header tag %d has invalid offset/count", item.Tag)
@@ -940,11 +959,27 @@ func readParsedHeader(r io.Reader, pad8 bool) (*parsedHeader, error) {
 		if _, dup := entries[int(item.Tag)]; dup {
 			return nil, fmt.Errorf("duplicate RPM header tag %d", item.Tag)
 		}
+		if end > int(item.Offset) {
+			spans = append(spans, dataSpan{tag: item.Tag, start: int(item.Offset), end: end})
+		}
 		// Slice into immutable data buffer directly (avoid 3x memory amplification on large RPM headers).
 		entries[int(item.Tag)] = headerEntry{
 			DataType: item.DataType,
 			Count:    item.Count,
 			Contents: data[item.Offset:end:end],
+		}
+	}
+	if len(spans) > 1 {
+		sort.Slice(spans, func(i, j int) bool {
+			if spans[i].start != spans[j].start {
+				return spans[i].start < spans[j].start
+			}
+			return spans[i].end < spans[j].end
+		})
+		for i := 1; i < len(spans); i++ {
+			if spans[i].start < spans[i-1].end {
+				return nil, fmt.Errorf("RPM header tags %d and %d have overlapping data spans", spans[i-1].tag, spans[i].tag)
+			}
 		}
 	}
 
@@ -1119,6 +1154,9 @@ type verifyCandidate struct {
 }
 
 func hasCriticalNotation(sig *packet.Signature) bool {
+	if sig == nil {
+		return false
+	}
 	for _, n := range sig.Notations {
 		if n.IsCritical {
 			return true
@@ -1167,6 +1205,9 @@ func validateSignerSemantics(entity *openpgp.Entity, pubKey *packet.PublicKey, s
 	if !pgp.IsStrongSignatureHash(selfSig.Hash) {
 		return "FAILED", fmt.Sprintf("signing primary key self-signature uses weak or disallowed hash: %s", selfSig.Hash)
 	}
+	if hasCriticalNotation(selfSig) {
+		return "FAILED", "signing primary key self-signature contains unsupported critical notation"
+	}
 	if selfSig.SigExpired(now) {
 		return "EXPIRED", "primary key self-signature has expired"
 	}
@@ -1187,6 +1228,9 @@ func validateSignerSemantics(entity *openpgp.Entity, pubKey *packet.PublicKey, s
 		if !pgp.IsStrongSignatureHash(subkey.Sig.Hash) {
 			return "FAILED", fmt.Sprintf("signing subkey binding signature uses weak or disallowed hash: %s", subkey.Sig.Hash)
 		}
+		if hasCriticalNotation(subkey.Sig) {
+			return "FAILED", "signing subkey binding signature contains unsupported critical notation"
+		}
 		if subkey.Sig.SigExpired(now) {
 			return "EXPIRED", "signing subkey binding signature has expired"
 		}
@@ -1195,6 +1239,9 @@ func validateSignerSemantics(entity *openpgp.Entity, pubKey *packet.PublicKey, s
 		}
 		if subkey.Sig.EmbeddedSignature == nil {
 			return "FAILED", "signing subkey lacks required primary-key binding back-signature (0x19)"
+		}
+		if hasCriticalNotation(subkey.Sig.EmbeddedSignature) {
+			return "FAILED", "signing subkey back-signature (0x19) contains unsupported critical notation"
 		}
 		if subkey.Sig.EmbeddedSignature.SigExpired(now) {
 			return "EXPIRED", "signing subkey back-signature (0x19) has expired"

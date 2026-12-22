@@ -1093,3 +1093,79 @@ func TestFIDO2MultiDeviceUnlockFallback(t *testing.T) {
 		t.Fatalf("CODEX-B-08 expected errCTAP2NoCredentials when no key matches, got %v", err)
 	}
 }
+
+type pinBlockedCTAP2Device struct {
+	fakeCTAP2Device
+	closed bool
+}
+
+func (d *pinBlockedCTAP2Device) WritePacket(_ context.Context, pkt []byte) error {
+	cid := binary.BigEndian.Uint32(pkt[0:4])
+	if pkt[4] == ctaphidCmdInit {
+		nonce := pkt[7:15]
+		var resp [17]byte
+		copy(resp[:8], nonce)
+		binary.BigEndian.PutUint32(resp[8:12], d.allocatedCID)
+		d.enqueueResponse(cid, ctaphidCmdInit, resp[:], false)
+		return nil
+	}
+	d.enqueueResponse(cid, ctaphidCmdCBOR, []byte{ctap2StatusPINBlocked}, false)
+	return nil
+}
+
+func (d *pinBlockedCTAP2Device) Close() error {
+	d.closed = true
+	return nil
+}
+
+func TestS1P210FIDO2MultiDeviceCapabilityFallbackAndPINBlockedAbort(t *testing.T) {
+	ctx := context.Background()
+	rootKey, err := crypto.RandomBytes(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noHMACInfo, _ := cborEncode(map[any]any{
+		int64(1): []any{"FIDO_2_0"},
+		int64(2): []any{"credProtect"},
+		int64(4): map[any]any{"uv": true},
+	})
+	noHMACPayload := append([]byte{ctap2StatusOK}, noHMACInfo...)
+
+	// 1. Multi-device Enroll skips device 1 (missing hmac-secret) and succeeds on device 2!
+	validEnrollDev := newFakeCTAP2Device(t, 2)
+	enrollOpener := &multiFakeOpener{devs: []HIDDevice{
+		&noHMACDevice{infoPayload: noHMACPayload},
+		validEnrollDev,
+	}}
+	slot, err := NewFIDO2Provider(enrollOpener).Enroll(ctx, "v-cap", 1, "Fallback Key", rootKey)
+	if err != nil {
+		t.Fatalf("expected multi-device Enroll fallback to succeed on dev2, got %v", err)
+	}
+	if !enrollOpener.opened[0] || !enrollOpener.opened[1] {
+		t.Fatalf("expected both devices tried during Enroll fallback, got opened=%v", enrollOpener.opened)
+	}
+
+	// 2. Multi-device Unlock skips device 1 (missing hmac-secret) and succeeds on device 2!
+	unlockOpener := &multiFakeOpener{devs: []HIDDevice{
+		&noHMACDevice{infoPayload: noHMACPayload},
+		validEnrollDev,
+	}}
+	got, err := NewFIDO2Provider(unlockOpener).Unlock(ctx, "v-cap", 1, *slot, "Unlock")
+	if err != nil || !bytes.Equal(got, rootKey) {
+		t.Fatalf("expected multi-device Unlock fallback to succeed on dev2, got err=%v", err)
+	}
+	if !unlockOpener.opened[0] || !unlockOpener.opened[1] {
+		t.Fatalf("expected both devices tried during Unlock fallback, got opened=%v", unlockOpener.opened)
+	}
+
+	// 3. PIN-blocked error on device 1 MUST abort immediately without opening device 2!
+	blockedDev := &pinBlockedCTAP2Device{fakeCTAP2Device: *newFakeCTAP2Device(t, 2)}
+	blockedOpener := &multiFakeOpener{devs: []HIDDevice{blockedDev, validEnrollDev}}
+	if _, err := NewFIDO2Provider(blockedOpener).Unlock(ctx, "v-cap", 1, *slot, "Unlock"); !errors.Is(err, errCTAP2PINBlocked) {
+		t.Fatalf("expected immediate errCTAP2PINBlocked abort, got %v", err)
+	}
+	if blockedOpener.opened[1] {
+		t.Fatal("must NOT continue to device 2 after errCTAP2PINBlocked")
+	}
+}

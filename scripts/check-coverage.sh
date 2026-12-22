@@ -174,7 +174,30 @@ AWK_RESULT="$(
 echo "$AWK_RESULT"
 
 GO_TOOL_TOTAL="$(printf '%s\n' "$FUNC_OUT" | awk '/^total:/ {print $NF}')"
+AWK_TOTAL="$(printf '%s\n' "$AWK_RESULT" | awk '/^TOTAL \(\.\/internal\/\.\.\.\)/ {print $3}')"
 echo "go tool cover -func total: ${GO_TOOL_TOTAL:-N/A}"
+
+# Cross-check awk total percentage against 'go tool cover -func' total (must match within 0.2%).
+if [[ -z "$GO_TOOL_TOTAL" || -z "$AWK_TOTAL" ]]; then
+  echo "ERROR: unable to parse coverage totals for cross-check (awk=${AWK_TOTAL:-N/A}, go_tool=${GO_TOOL_TOTAL:-N/A})." >&2
+  exit 1
+fi
+CROSS_CHECK="$(awk -v a="${AWK_TOTAL%\%}" -v b="${GO_TOOL_TOTAL%\%}" 'BEGIN {
+  if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/) {
+    print "INVALID"
+    exit 1
+  }
+  diff = a - b
+  if (diff < 0) diff = -diff
+  if (diff > 0.2 + 1e-9) {
+    printf "MISMATCH:%.1f\n", diff
+    exit 1
+  }
+  printf "OK:%.1f\n", diff
+}')" || {
+  echo "ERROR: coverage total cross-check failed (awk=${AWK_TOTAL}, go_tool=${GO_TOOL_TOTAL}, result=${CROSS_CHECK})." >&2
+  exit 1
+}
 
 if [[ "$STATUS" -ne 0 ]]; then
   if [[ "$WARN_ONLY" -eq 1 ]]; then

@@ -411,7 +411,7 @@ func RotateSigningSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time.Du
 		lifetime = DefaultSubkeyLifetime
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	cfg, err := keyConfigForPreset(preset, lifetime, now)
+	cfg, err := keyConfigForRotation(entity.PrimaryKey, preset, lifetime, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -447,7 +447,7 @@ func RotateEncryptionSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time
 		lifetime = DefaultSubkeyLifetime
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	cfg, err := keyConfigForPreset(preset, lifetime, now)
+	cfg, err := keyConfigForRotation(entity.PrimaryKey, preset, lifetime, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -455,6 +455,28 @@ func RotateEncryptionSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time
 		return nil, nil, fmt.Errorf("add rotated encryption subkey: %w", err)
 	}
 	return reserializeUpdatedSecret(entity, rec, cfg, passphrase, now)
+}
+
+func keyConfigForRotation(primary *packet.PublicKey, preset KeyPreset, lifetime time.Duration, now time.Time) (*packet.Config, error) {
+	if primary != nil && primary.Version == 6 && !IsPostQuantumAlgorithm(primary.PubKeyAlgo) {
+		switch primary.PubKeyAlgo {
+		case packet.PubKeyAlgoEd25519, packet.PubKeyAlgoEd448:
+			cfg := &packet.Config{
+				DefaultHash:   PreferredSignatureHash(primary),
+				DefaultCipher: packet.CipherAES256,
+				V6Keys:        true,
+				Algorithm:     primary.PubKeyAlgo,
+				Time:          func() time.Time { return now },
+				AEADConfig:    &packet.AEADConfig{DefaultMode: packet.AEADModeOCB},
+				S2KConfig:     argon2S2KConfig(),
+			}
+			if lifetime > 0 {
+				cfg.KeyLifetimeSecs = uint32(lifetime / time.Second)
+			}
+			return cfg, nil
+		}
+	}
+	return keyConfigForPreset(preset, lifetime, now)
 }
 
 func validateSameVersionRotation(primary *packet.PublicKey, preset KeyPreset) error {
@@ -734,6 +756,14 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 	if primaryExpired(entity, now) {
 		return nil, nil, StoredKeyRecord{}, fmt.Errorf("primary key %s is expired", rec.Fingerprint)
 	}
+	primaryID := entity.PrimaryIdentity()
+	if primaryID != nil && primaryID.Revoked(now) {
+		return nil, nil, StoredKeyRecord{}, fmt.Errorf("primary identity of key %s is revoked", rec.Fingerprint)
+	}
+	selfSig, _ := entity.PrimarySelfSignature()
+	if selfSig != nil && !IsStrongSignatureHash(selfSig.Hash) {
+		return nil, nil, StoredKeyRecord{}, fmt.Errorf("primary key %s self-signature uses weak or disallowed hash: %s", rec.Fingerprint, selfSig.Hash)
+	}
 	if err := ValidatePublicKeyPolicy(entity.PrimaryKey); err != nil {
 		return nil, nil, StoredKeyRecord{}, fmt.Errorf("primary key %s rejected by algorithm policy: %w", rec.Fingerprint, err)
 	}
@@ -754,6 +784,9 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 		if sk.Sig == nil || !sk.Sig.FlagSign {
 			return nil, nil, StoredKeyRecord{}, fmt.Errorf("subkey %s does not have signing capability", FingerprintHex(sk.PublicKey))
 		}
+		if !IsStrongSignatureHash(sk.Sig.Hash) {
+			return nil, nil, StoredKeyRecord{}, fmt.Errorf("subkey %s binding signature uses weak or disallowed hash: %s", FingerprintHex(sk.PublicKey), sk.Sig.Hash)
+		}
 		selectedPriv = sk.PrivateKey
 	} else {
 		// Prefer newest active signing subkey; on same-second ties prefer the later-added subkey.
@@ -766,7 +799,7 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 			if sk.PrivateKey == nil || sk.PrivateKey.Dummy() || sk.Revoked(now) || subkeyExpired(sk, now) {
 				continue
 			}
-			if sk.Sig != nil && sk.Sig.FlagSign {
+			if sk.Sig != nil && sk.Sig.FlagSign && IsStrongSignatureHash(sk.Sig.Hash) {
 				candidates = append(candidates, indexedSubkey{sk: sk, idx: i})
 			}
 		}
@@ -782,7 +815,6 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 			selectedPriv = candidates[0].sk.PrivateKey
 		} else if entity.PrivateKey != nil && !entity.PrivateKey.Dummy() {
 			// Fallback to primary key only if it itself has signing capability.
-			selfSig, _ := entity.PrimarySelfSignature()
 			if selfSig != nil && selfSig.FlagSign {
 				selectedPriv = entity.PrivateKey
 			}
@@ -1022,7 +1054,7 @@ func AlgoName(algo packet.PublicKeyAlgorithm) string {
 }
 
 // SanitizeUIDDisplay strips ANSI CSI/OSC escape sequences, C0/C1 control characters,
-// and Unicode format/BiDi/zero-width characters (unicode.Cf) from untrusted display strings.
+// and Unicode format/BiDi/zero-width/line-and-paragraph separator characters (Cf, Zl, Zp) from untrusted display strings.
 func SanitizeUIDDisplay(s string) string {
 	var b strings.Builder
 	runes := []rune(s)
@@ -1058,7 +1090,7 @@ func SanitizeUIDDisplay(s string) string {
 			}
 			continue
 		}
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			continue
 		}
 		b.WriteRune(r)
@@ -1079,12 +1111,25 @@ func inferPreset(pk *packet.PublicKey) KeyPreset {
 		return PresetPQCHybrid
 	case packet.PubKeyAlgoMldsa87Ed448:
 		return PresetPQCHigh
+	case packet.PubKeyAlgoEd25519:
+		if pk.Version == 6 {
+			return PresetPQCHybrid
+		}
+		return PresetEd25519
+	case packet.PubKeyAlgoEd448:
+		if pk.Version == 6 {
+			return PresetPQCHigh
+		}
+		return PresetEd25519
 	case packet.PubKeyAlgoRSA:
 		if bits, err := pk.BitLength(); err == nil && bits >= 4096 {
 			return PresetRSA4096
 		}
 		return PresetRSA3072
 	default:
+		if pk.Version == 6 {
+			return PresetPQCHybrid
+		}
 		return PresetEd25519
 	}
 }

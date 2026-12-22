@@ -1,8 +1,12 @@
 package apt
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/web-casa/mygo-gpg/internal/pgp"
 )
 
 func TestPiP203Deb822ControlCharAndInjectionDefense(t *testing.T) {
@@ -74,5 +78,96 @@ func TestPiP203Deb822ControlCharAndInjectionDefense(t *testing.T) {
 		if strings.HasPrefix(line, "Injected:") || strings.HasPrefix(line, "Evil:") {
 			t.Fatalf("PI-P2-03: RenderPackagesStanza allowed unindented header injection at line %d: %q\nfull:\n%s", i, line, rendered)
 		}
+	}
+}
+
+func TestS1P24APTReleaseHeaderValidationAndTrailingWhitespace(t *testing.T) {
+	rec, _, err := pgp.GenerateKey(pgp.GenerateOptions{Name: "APTTest", Email: "apt@example.com", Preset: pgp.PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, _, err := pgp.SelectSigningKey([]pgp.StoredKeyRecord{*rec}, rec.Fingerprint, "", "", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr, err := pgp.BuildPublicKeyRing([]pgp.StoredKeyRecord{*rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	debDir := t.TempDir()
+	debPath := buildTestDeb(t, debDir, "hdr-demo", "1.0.0-1", "amd64", "gzip")
+
+	// Control characters (ESC, DEL, C1) in Release headers MUST be rejected.
+	for _, tc := range []struct {
+		name string
+		opts BuildRepoOptions
+	}{
+		{"origin_esc", BuildRepoOptions{Origin: "bad\x1b[31m"}},
+		{"label_del", BuildRepoOptions{Label: "bad\x7f"}},
+		{"desc_c1", BuildRepoOptions{Description: "bad\u0085"}},
+		{"codename_esc", BuildRepoOptions{Codename: "bad\x1b"}},
+		{"arch_esc", BuildRepoOptions{Architectures: []string{"amd64\x1b"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := tc.opts
+			o.RepoRoot = t.TempDir()
+			o.DebSources = []string{debPath}
+			o.Layout = LayoutStandard
+			o.Suite = "stable"
+			o.Component = "main"
+			o.CopyDebsToPool = true
+			if _, err := BuildAndSignRepo(o, priv); err == nil {
+				t.Fatalf("expected BuildAndSignRepo to reject %s", tc.name)
+			}
+		})
+	}
+
+	// Trailing spaces/tabs on header values are trimmed and VerifyRepo succeeds even if Release has trailing spaces.
+	repoDir := t.TempDir()
+	res, err := BuildAndSignRepo(BuildRepoOptions{
+		RepoRoot:       repoDir,
+		DebSources:     []string{debPath},
+		Layout:         LayoutStandard,
+		Suite:          "stable",
+		Component:      "main",
+		Origin:         "MyOrigin   \t",
+		Label:          "MyLabel  ",
+		Description:    "MyDesc\t ",
+		CopyDebsToPool: true,
+	}, priv)
+	if err != nil {
+		t.Fatalf("BuildAndSignRepo failed: %v", err)
+	}
+	relBytes, err := os.ReadFile(res.ReleasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(relBytes), "\n") {
+		if strings.HasSuffix(line, " ") || strings.HasSuffix(line, "\t") {
+			t.Fatalf("expected trimmed Release header line, got %q", line)
+		}
+	}
+	vr, err := VerifyRepo(repoDir, "stable", kr, true)
+	if err != nil || !vr.Valid {
+		t.Fatalf("expected VerifyRepo to pass, got %+v err=%v", vr, err)
+	}
+
+	// Simulate an external tool's Release file with trailing whitespace matching canonicalized InRelease.
+	relWithTrailing := strings.Replace(string(relBytes), "Origin: MyOrigin\n", "Origin: MyOrigin   \n", 1)
+	if err := os.WriteFile(res.ReleasePath, []byte(relWithTrailing), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Re-sign Release.gpg to match relWithTrailing, keeping original InRelease (which had stripped trailing spaces).
+	detSig, err := pgp.SignDetached(strings.NewReader(relWithTrailing), priv, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(res.ReleaseGPG, detSig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vr2, err := VerifyRepo(repoDir, "stable", kr, false)
+	if err != nil || !vr2.Valid {
+		t.Fatalf("expected VerifyRepo to normalize trailing whitespace consistently, got %+v err=%v", vr2, err)
 	}
 }

@@ -131,11 +131,11 @@ func TestHighSecurityPerOpNeverCachesRootKeyInRAM(t *testing.T) {
 
 	// Regression BUG-009: ExportBackup in HighSecurityPerOp mode MUST trigger hardware confirmation!
 	callsBeforeExp := mockHW.UnlockCalls
-	bakCode, _ := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
 	outBak := filepath.Join(t.TempDir(), "hs.mygogpg")
 	if _, err := svc.ExportBackup(context.Background(), backup.ExportOptions{
+		AuthMode:           backup.ExportAuthPassword,
 		Password:           "StrongMasterPass#2026!",
-		TOTPCode:           bakCode,
+		SecondFactor:       initRes.RecoveryCodes[0],
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey,
 		OutputPath:         outBak,
 		Overwrite:          false,

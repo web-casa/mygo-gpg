@@ -428,32 +428,39 @@ func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 			tombstoneCreated = true
 		}
 		if sErr := syncDirFn(filepath.Dir(tombstonePath)); sErr != nil && !errors.Is(sErr, platform.ErrDirSyncUnsupported) {
+			var rmErr error
 			if tombstoneCreated {
-				_ = os.Remove(tombstonePath)
+				if err := os.Remove(tombstonePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rmErr = err
+				}
 			}
-			if rbErr := ps.saveUnlocked(&prevIdx); rbErr != nil {
-				return fmt.Errorf("sync vault deletion tombstone directory: %w (rollback profiles.json failed: %v)", sErr, rbErr)
+			rbErr := ps.saveUnlocked(&prevIdx)
+			if rmErr != nil || rbErr != nil {
+				return fmt.Errorf("sync vault deletion tombstone directory: %w (rollback remove tombstone failed: %v; rollback profiles.json failed: %v)", sErr, rmErr, rbErr)
 			}
 			return fmt.Errorf("sync vault deletion tombstone directory: %w", sErr)
 		}
 
 		// 3. Move vault directory into .trash/ while STILL holding locks/<id>.lock (lock is outside vdir!).
+		// If moving fails (e.g., locked directory on Windows), do NOT fall back to unlocked os.RemoveAll(vdir);
+		// keep the tombstone in place and report the cleanup failure clearly.
 		trashRoot := filepath.Join(ps.dataDir, ".trash")
-		if mkErr := os.MkdirAll(trashRoot, 0o700); mkErr == nil {
-			candidate := filepath.Join(trashRoot, fmt.Sprintf("%s-%d", target.ID, time.Now().UTC().UnixNano()))
-			if renErr := os.Rename(vdir, candidate); renErr == nil {
-				trashDir = candidate
-			} else if !errors.Is(renErr, os.ErrNotExist) {
-				trashDir = vdir
-			}
-		} else {
-			trashDir = vdir
+		if mkErr := os.MkdirAll(trashRoot, 0o700); mkErr != nil {
+			removed = &target
+			return fmt.Errorf("profile deleted and tombstoned, but failed to prepare trash directory for %q: %w", vdir, mkErr)
+		}
+		candidate := filepath.Join(trashRoot, fmt.Sprintf("%s-%d", target.ID, time.Now().UTC().UnixNano()))
+		if renErr := os.Rename(vdir, candidate); renErr == nil {
+			trashDir = candidate
+		} else if !errors.Is(renErr, os.ErrNotExist) {
+			removed = &target
+			return fmt.Errorf("profile deleted and tombstoned, but failed to move vault directory %q to trash: %w", vdir, renErr)
 		}
 		removed = &target
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return removed, err
 	}
 	if trashDir != "" {
 		_ = os.RemoveAll(trashDir)

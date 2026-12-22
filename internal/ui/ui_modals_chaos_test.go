@@ -571,6 +571,10 @@ func TestAll16ModalsValidationCleanupAndHappyPaths(t *testing.T) {
 	if !tt.HasText("Imported 2 keys (1 secret) for legacy") {
 		t.Fatalf("expected migrate result summary, texts=%v", tt.Texts())
 	}
+	if err := tt.Click(i18n.T(i18n.LangEN, "modal.init.ack_saved")); err != nil {
+		t.Fatalf("click ack on migrate result: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("Done"); err != nil {
 		t.Fatalf("click Done on migrate result: %v", err)
 	}
@@ -1524,6 +1528,10 @@ func TestTOTPEnrollmentDisplayAndScrubRegressions(t *testing.T) {
 		if !tt.HasText("TOTP Base32 Secret") || !tt.HasText(res.NewTOTPSecret) {
 			t.Fatalf("CODEX-A-06: MigrateGPGToolsModal must render NewTOTPSecret %q, texts=%v", res.NewTOTPSecret, tt.Texts())
 		}
+		if err := tt.Click(i18n.T(i18n.LangEN, "modal.init.ack_saved")); err != nil {
+			t.Fatalf("click ack on MigrateGPGToolsModal: %v", err)
+		}
+		tt.Frame()
 		if err := tt.Click("Done"); err != nil {
 			t.Fatalf("click Done on MigrateGPGToolsModal: %v", err)
 		}

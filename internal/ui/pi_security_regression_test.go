@@ -113,7 +113,8 @@ func TestPIP109WallClockAutoLockAndLockNowSafePendingScrub(t *testing.T) {
 	a.unlockPass.Set("SENSITIVE-PASS")
 	a.autoLockSeconds.Set(600)
 	svc.Lock() // Backend reports Unlocked=false just like after real wall-clock expiry in Status().
-	tt.Advance(1 * time.Second)
+	// [S4-P2-2] Auto-lock tick avoids 1Hz disk reads and syncs backend Status() every 30s (or at rem<=1 / wall-clock jump).
+	tt.Advance(30 * time.Second)
 	tt.Frame()
 
 	if a.textOutput.Peek() != "" || a.unlockPass.Peek() != "" {

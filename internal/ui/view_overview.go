@@ -100,6 +100,7 @@ func (a *App) renderUnlockGate() {
 	}
 
 	mui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(18, 0)).Children(func() {
+		a.renderCredentialsLostBanner()
 		uiCard(func() {
 			mui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
 				mui.Box().Style(s.Padding(10), s.Radius(12), s.Background(colorWarningBg), s.TextColor(colorWarningFg)).Children(func() {
@@ -230,7 +231,21 @@ func (a *App) renderUnlockGate() {
 	})
 }
 
+func (a *App) renderCredentialsLostBanner() {
+	mui.Show(a.pendingCredentialsLostWarn, func() {
+		mui.Row().Style(stBannerDanger, s.Width(s.Fill)).Children(func() {
+			mui.Icon(lucide.ShieldAlert()).Style(stIcon18)
+			mui.Text(a.tr("overview.dash.creds_lost_warn")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.Grow(1))
+			mui.Button(a.tr("overview.dash.dismiss")).Style(s.Padding(4, 10), s.FontSize(12)).OnClick(func() {
+				a.pendingCredentialsLostWarn.Set(false)
+			})
+		})
+	})
+}
+
 func (a *App) renderUnlockedDashboard() {
+	a.renderCredentialsLostBanner()
+
 	// Pending One-Time Recovery Credentials Reminder Banner (in case user dismissed modal via Escape).
 	mui.Show(func() bool {
 		return a.initResult.Get() != nil || a.migrateResult.Get() != nil

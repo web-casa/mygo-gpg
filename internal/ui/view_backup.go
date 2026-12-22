@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/Cyenoch/mygoicons/lucide"
@@ -11,6 +10,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
 	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/i18n"
 )
 
@@ -177,7 +177,7 @@ func (a *App) renderBackupView() {
 						OnClick(func() {
 							outPath := strings.TrimSpace(a.backupExportPath.Peek())
 							if outPath == "" {
-								a.toastError(errors.New("backup output path is required"))
+								a.toastError(errors.New(a.t("backup.export.err_path_required")))
 								return
 							}
 							mode := backup.ExportAuthMode(authMode)
@@ -378,7 +378,7 @@ func (a *App) renderBackupView() {
 						OnClick(func() {
 							inPath := strings.TrimSpace(a.backupRestorePath.Peek())
 							if inPath == "" {
-								a.toastError(errors.New("backup archive path is required"))
+								a.toastError(errors.New(a.t("backup.restore.err_path_required")))
 								return
 							}
 							mode := backup.RestoreMode(curMode)
@@ -448,7 +448,7 @@ func (a *App) renderBackupView() {
 									hasNewSecrets := len(res.NewRecoveryCodes) > 0 || res.NewOfflineKey != "" || res.NewTOTPSecret != "" || res.NewTOTPURL != ""
 									// RestoreBackup locks the vault on backend; scrub all old UI drafts & clipboard!
 									a.scrubSensitiveUIState(false)
-									a.backupStatusMsg.Set(fmt.Sprintf("Restored vault %s (%d keys, mode=%s)", res.Username, res.KeyCount, res.Mode))
+									a.backupStatusMsg.Set(a.tf("backup.restore.success", res.Username, res.KeyCount, res.Mode))
 									a.backupRestoreWarnings.Set(res.Warnings)
 									if hasNewSecrets {
 										a.recoveryOutTOTPSecret.Set(res.NewTOTPSecret)
@@ -548,7 +548,7 @@ func (a *App) inspectBackupPath(rawPath string) {
 	a.backupInspectPath.Set("")
 	a.backupRestoreHWSlotID.Set("")
 	if p == "" {
-		a.backupInspectErr.Set("backup archive path is required")
+		a.backupInspectErr.Set(a.t("backup.restore.err_path_required"))
 		return
 	}
 	a.runAsync("backup.restore.inspect_btn", func(_ context.Context, post func(func())) error {
@@ -582,6 +582,12 @@ func (a *App) beginTOTPRotationFlow() {
 			bmp, _ = mui.DecodeBitmap(pending.QRPNG)
 		}
 		post(func() {
+			if prev := a.pendingTOTP.Peek(); prev != nil && prev != pending {
+				crypto.ZeroBytes(prev.QRPNG)
+				prev.QRPNG = nil
+				prev.Secret = ""
+				prev.ProvisionURL = ""
+			}
 			a.pendingTOTP.Set(pending)
 			a.pendingTOTPBitmap.Set(bmp)
 			a.modalRotateTOTPOpen.Set(true)

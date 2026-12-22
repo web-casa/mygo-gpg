@@ -298,10 +298,8 @@ func TestPIP210PIP212HardwareCleanupAndHighSecChangePassword(t *testing.T) {
 
 	// PI-P2-10c: RestoreBackup cleans up enrolled slot3 via provider.Remove.
 	bakPath := filepath.Join(t.TempDir(), "vault.mygogpg")
-	code, _ := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
 	if _, err := svc.ExportBackup(ctx, backup.ExportOptions{
-		Password:           "FourthMasterPass#2026!",
-		TOTPCode:           code,
+		AuthMode:           backup.ExportAuthOfflineKey,
 		OfflineRecoveryKey: recRes.NewRecoveryKey,
 		OutputPath:         bakPath,
 		Overwrite:          false,

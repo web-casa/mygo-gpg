@@ -2,10 +2,15 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +19,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/apt"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 	"github.com/web-casa/mygo-gpg/internal/rpm"
 	"github.com/web-casa/mygo-gpg/internal/vault"
 )
@@ -455,15 +461,19 @@ func (s *Service) EncryptFile(ctx context.Context, inputPath, outputPath string,
 	}
 	baseName := filepath.Base(inputPath)
 	intent := formatOpIntent("Encrypt file", baseName, "", keyHint)
-	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
 		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
 			s.auditSnapshotErrorWithStore(store, "pgp.encrypt_file", intent, err)
-			return "", nil, err
+			return preparedHighSec{}, err
 		}
 		srcPath = snapPath
 		inputSHA = fullSHA
-		return formatOpIntent("Encrypt file", baseName, fullSHA, keyHint), cleanup, nil
+		return preparedHighSec{
+			promptReason: formatOpIntent("Encrypt file", baseName, fullSHA, keyHint),
+			verify:       []snapshotExpectation{{path: snapPath, sha256: fullSHA}},
+			cleanup:      cleanup,
+		}, nil
 	}
 	var n int64
 	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
@@ -494,15 +504,19 @@ func (s *Service) DecryptFileWithOptions(ctx context.Context, inputPath, outputP
 	inputSHA := ""
 	baseName := filepath.Base(inputPath)
 	intent := formatOpIntent("Decrypt file", baseName, "", "")
-	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
 		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
 			s.auditSnapshotErrorWithStore(store, "pgp.decrypt_file", intent, err)
-			return "", nil, err
+			return preparedHighSec{}, err
 		}
 		srcPath = snapPath
 		inputSHA = fullSHA
-		return formatOpIntent("Decrypt file", baseName, fullSHA, ""), cleanup, nil
+		return preparedHighSec{
+			promptReason: formatOpIntent("Decrypt file", baseName, fullSHA, ""),
+			verify:       []snapshotExpectation{{path: snapPath, sha256: fullSHA}},
+			cleanup:      cleanup,
+		}, nil
 	}
 	var res *pgp.DecryptResult
 	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
@@ -527,21 +541,48 @@ func (s *Service) EncryptDirectory(ctx context.Context, srcDir, outputPath strin
 	if strings.TrimSpace(req.SignerKey) != "" {
 		keyHint = s.effectiveKeyHint(req.SignerKey)
 	}
-	intent := formatOpIntent("Encrypt directory", filepath.Base(srcDir), "", keyHint)
+	baseName := filepath.Base(srcDir)
+	intent := formatOpIntent("Encrypt directory", baseName, "", keyHint)
+	snapArchivePath := ""
+	inputSHA := ""
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
+		snapPath, _, fullSHA, cleanup, err := s.snapshotDirForIntent(ctx, srcDir, maxIntentSnapshotBytes)
+		if err != nil {
+			s.auditSnapshotErrorWithStore(store, "pgp.encrypt_dir", intent, err)
+			return preparedHighSec{}, err
+		}
+		snapArchivePath = snapPath
+		inputSHA = fullSHA
+		return preparedHighSec{
+			promptReason: formatOpIntent("Encrypt directory", baseName, fullSHA, keyHint),
+			verify:       []snapshotExpectation{{path: snapPath, sha256: fullSHA}},
+			cleanup:      cleanup,
+		}, nil
+	}
 	var n int64
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		opts, err := buildEncryptOpts(payload, req)
 		if err != nil {
 			return err
 		}
 		opts.OnProgress = onProgress
-		written, err := pgp.EncryptDirectory(ctx, srcDir, outputPath, opts)
+		var written int64
+		if snapArchivePath != "" {
+			// Match pgp.EncryptDirectory metadata & compression settings exactly.
+			if opts.FileName == "" {
+				opts.FileName = baseName + ".tar.gz"
+			}
+			opts.Compress = false
+			written, err = pgp.EncryptFile(ctx, snapArchivePath, outputPath, opts)
+		} else {
+			written, err = pgp.EncryptDirectory(ctx, srcDir, outputPath, opts)
+		}
 		if err != nil {
-			s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, ""))
+			s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, inputSHA))
 			return err
 		}
 		n = written
-		s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "ok", auditWithIntent(map[string]string{"bytes": fmt.Sprintf("%d", written)}, meta, ""))
+		s.auditLog(store, snap.State.Username, "pgp.encrypt_dir", "ok", auditWithIntent(map[string]string{"bytes": fmt.Sprintf("%d", written)}, meta, inputSHA))
 		return nil
 	})
 	return n, err
@@ -552,15 +593,19 @@ func (s *Service) DecryptDirectory(ctx context.Context, inputPath, targetDir, ke
 	inputSHA := ""
 	baseName := filepath.Base(inputPath)
 	intent := formatOpIntent("Decrypt directory", baseName, "", "")
-	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
 		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
 			s.auditSnapshotErrorWithStore(store, "pgp.decrypt_dir", intent, err)
-			return "", nil, err
+			return preparedHighSec{}, err
 		}
 		srcPath = snapPath
 		inputSHA = fullSHA
-		return formatOpIntent("Decrypt directory", baseName, fullSHA, ""), cleanup, nil
+		return preparedHighSec{
+			promptReason: formatOpIntent("Decrypt directory", baseName, fullSHA, ""),
+			verify:       []snapshotExpectation{{path: snapPath, sha256: fullSHA}},
+			cleanup:      cleanup,
+		}, nil
 	}
 	var res *pgp.DecryptResult
 	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
@@ -637,15 +682,19 @@ func (s *Service) SignFileDetached(ctx context.Context, inputPath, sigOutputPath
 	keyHint := s.effectiveKeyHint(keyQuery)
 	baseName := filepath.Base(inputPath)
 	intent := formatOpIntent("Sign file", baseName, "", keyHint)
-	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
 		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
 			s.auditSnapshotErrorWithStore(store, "pgp.sign_detached", intent, err)
-			return "", nil, err
+			return preparedHighSec{}, err
 		}
 		srcPath = snapPath
 		inputSHA = fullSHA
-		return formatOpIntent("Sign file", baseName, fullSHA, keyHint), cleanup, nil
+		return preparedHighSec{
+			promptReason: formatOpIntent("Sign file", baseName, fullSHA, keyHint),
+			verify:       []snapshotExpectation{{path: snapPath, sha256: fullSHA}},
+			cleanup:      cleanup,
+		}, nil
 	}
 	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		_, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
@@ -715,16 +764,20 @@ func (s *Service) SignRPMWithOptions(ctx context.Context, inputPath, outputPath,
 	keyHint := s.effectiveKeyHint(keyQuery)
 	baseName := filepath.Base(inputPath)
 	intent := formatOpIntent("Sign RPM", baseName, "", keyHint)
-	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
 		snapPath, origMode, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, inputPath, maxIntentSnapshotBytes)
 		if err != nil {
 			s.auditSnapshotErrorWithStore(store, "rpm.sign", intent, err)
-			return "", nil, err
+			return preparedHighSec{}, err
 		}
 		srcPath = snapPath
 		snapMode = origMode
 		inputSHA = fullSHA
-		return formatOpIntent("Sign RPM", baseName, fullSHA, keyHint), cleanup, nil
+		return preparedHighSec{
+			promptReason: formatOpIntent("Sign RPM", baseName, fullSHA, keyHint),
+			verify:       []snapshotExpectation{{path: snapPath, sha256: fullSHA}},
+			cleanup:      cleanup,
+		}, nil
 	}
 	var res *rpm.SignResult
 	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
@@ -796,15 +849,19 @@ func (s *Service) SignRepomdWithOptions(ctx context.Context, repomdPath, outPath
 	keyHint := s.effectiveKeyHint(keyQuery)
 	baseName := filepath.Base(repomdPath)
 	intent := formatOpIntent("Sign repomd", baseName, "", keyHint)
-	prepareHighSec := func(store *vault.Store) (string, func(), error) {
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
 		snapPath, _, _, fullSHA, cleanup, err := s.snapshotForIntent(ctx, repomdPath, maxIntentSnapshotBytes)
 		if err != nil {
 			s.auditSnapshotErrorWithStore(store, "rpm.sign_repomd", intent, err)
-			return "", nil, err
+			return preparedHighSec{}, err
 		}
 		srcPath = snapPath
 		inputSHA = fullSHA
-		return formatOpIntent("Sign repomd", baseName, fullSHA, keyHint), cleanup, nil
+		return preparedHighSec{
+			promptReason: formatOpIntent("Sign repomd", baseName, fullSHA, keyHint),
+			verify:       []snapshotExpectation{{path: snapPath, sha256: fullSHA}},
+			cleanup:      cleanup,
+		}, nil
 	}
 	var sigPath string
 	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
@@ -860,6 +917,137 @@ func (s *Service) InspectDeb(path string) (*apt.DebPackage, error) {
 	return apt.InspectDeb(path)
 }
 
+type stagedInRepoDeb struct {
+	rel        string
+	stagedPath string
+	sha256     string
+	mode       os.FileMode
+}
+
+func discoverDebInputsForIntent(sources []string, repoRoot string) ([]string, error) {
+	if len(sources) == 0 {
+		sources = []string{repoRoot}
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, src := range sources {
+		info, err := os.Lstat(src)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing symlink APT input %q", src)
+		}
+		if !info.IsDir() {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("refusing non-regular APT input %q", src)
+			}
+			if !strings.HasSuffix(strings.ToLower(src), ".deb") {
+				return nil, fmt.Errorf("%s is not a .deb file", src)
+			}
+			abs, err := filepath.Abs(src)
+			if err != nil {
+				return nil, err
+			}
+			if !seen[abs] {
+				seen[abs] = true
+				out = append(out, abs)
+			}
+			continue
+		}
+		err = filepath.WalkDir(src, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".deb") {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing symlink .deb file %q", p)
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return fmt.Errorf("refusing non-regular .deb file %q", p)
+			}
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				return err
+			}
+			if !seen[abs] {
+				seen[abs] = true
+				out = append(out, abs)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func copyFileAtomicWithMode(src, dst string, mode os.FileMode) error {
+	if mode == 0 {
+		mode = 0o644
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".apt-commit-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := platform.ReplaceFileAtomic(tmpName, dst); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func rewriteAPTRepoPath(path, stageRoot, realRoot string) string {
+	if path == "" {
+		return ""
+	}
+	if path == stageRoot {
+		return realRoot
+	}
+	rel, err := filepath.Rel(stageRoot, path)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return path
+	}
+	return filepath.Join(realRoot, rel)
+}
+
 func (s *Service) BuildAndSignAPTRepo(ctx context.Context, opts apt.BuildRepoOptions, keyQuery, subkeyQuery, keyPassphrase string) (*apt.BuildRepoResult, error) {
 	dist := strings.TrimSpace(opts.Suite)
 	if dist == "" {
@@ -869,30 +1057,225 @@ func (s *Service) BuildAndSignAPTRepo(ctx context.Context, opts apt.BuildRepoOpt
 	if dist != "" {
 		target = target + " (" + dist + ")"
 	}
-	intent := formatOpIntent("Build & sign APT repo", target, "", s.effectiveKeyHint(keyQuery))
+	keyHint := s.effectiveKeyHint(keyQuery)
+	intent := formatOpIntent("Build & sign APT repo", target, "", keyHint)
+
+	var absRepoRoot string
+	var stageRepoRoot string
+	var stageDebPaths []string
+	var inRepoDebs []stagedInRepoDeb
+	var manifestSHA string
+
+	prepareHighSec := func(store *vault.Store) (preparedHighSec, error) {
+		if strings.TrimSpace(opts.RepoRoot) == "" {
+			err := errors.New("repository root directory is required")
+			s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+			return preparedHighSec{}, err
+		}
+		absRoot, err := filepath.Abs(opts.RepoRoot)
+		if err != nil {
+			s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+			return preparedHighSec{}, err
+		}
+		layout := opts.Layout
+		if layout == "" {
+			layout = apt.LayoutStandard
+		}
+		component := strings.TrimSpace(opts.Component)
+		if layout == apt.LayoutStandard && component == "" {
+			component = "main"
+		}
+		debPaths, err := discoverDebInputsForIntent(opts.DebSources, absRoot)
+		if err != nil {
+			s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+			return preparedHighSec{}, err
+		}
+		if len(debPaths) == 0 {
+			err := errors.New("no .deb packages found to index")
+			s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+			return preparedHighSec{}, err
+		}
+
+		stageDir, cleanup, err := s.mkIntentTempDir(ctx, "apt")
+		if err != nil {
+			s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+			return preparedHighSec{}, err
+		}
+		tmpRepoRoot := filepath.Join(stageDir, "repo")
+		if err := os.MkdirAll(tmpRepoRoot, 0o700); err != nil {
+			cleanup()
+			s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+			return preparedHighSec{}, err
+		}
+
+		type manifestEntry struct {
+			label  string
+			sha256 string
+		}
+		entries := make([]manifestEntry, 0, len(debPaths))
+		verifications := make([]snapshotExpectation, 0, len(debPaths))
+		debSourcesStaged := make([]string, 0, len(debPaths))
+		inRepo := make([]stagedInRepoDeb, 0, len(debPaths))
+
+		for idx, srcPath := range debPaths {
+			tmpSnap, origMode, _, fullSHA, tmpClean, err := snapshotRegularFileForIntent(ctx, stageDir, srcPath, maxIntentSnapshotBytes)
+			if err != nil {
+				cleanup()
+				s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+				return preparedHighSec{}, err
+			}
+			var stagedPath string
+			var label string
+			if fsutil.IsWithinDir(srcPath, absRoot) {
+				rel, rErr := filepath.Rel(absRoot, srcPath)
+				if rErr != nil {
+					tmpClean()
+					cleanup()
+					s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, rErr)
+					return preparedHighSec{}, rErr
+				}
+				stagedPath = filepath.Join(tmpRepoRoot, rel)
+				label = filepath.ToSlash(rel)
+				inRepo = append(inRepo, stagedInRepoDeb{
+					rel:        rel,
+					stagedPath: stagedPath,
+					sha256:     fullSHA,
+					mode:       origMode,
+				})
+			} else {
+				if !opts.CopyDebsToPool {
+					tmpClean()
+					cleanup()
+					err := fmt.Errorf("deb package %q is outside repo root %q (enable CopyDebsToPool or place packages inside repo root)", srcPath, absRoot)
+					s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+					return preparedHighSec{}, err
+				}
+				base := filepath.Base(srcPath)
+				destDir := absRoot
+				if layout == apt.LayoutStandard {
+					destDir = filepath.Join(absRoot, "pool", component)
+				}
+				destPath := filepath.Join(destDir, base)
+				if existingHash, _, statErr := fsutil.HashFileSHA256(destPath); statErr == nil && existingHash != fullSHA {
+					tmpClean()
+					cleanup()
+					err := fmt.Errorf("refusing to overwrite existing conflicting .deb at %s", destPath)
+					s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+					return preparedHighSec{}, err
+				}
+				stagedPath = filepath.Join(stageDir, "ext", strconv.Itoa(idx), base)
+				label = "ext/" + base
+			}
+			if err := os.MkdirAll(filepath.Dir(stagedPath), 0o700); err != nil {
+				tmpClean()
+				cleanup()
+				s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+				return preparedHighSec{}, err
+			}
+			if err := os.Rename(tmpSnap, stagedPath); err != nil {
+				tmpClean()
+				cleanup()
+				s.auditSnapshotErrorWithStore(store, "apt.build_repo", intent, err)
+				return preparedHighSec{}, err
+			}
+			debSourcesStaged = append(debSourcesStaged, stagedPath)
+			entries = append(entries, manifestEntry{label: label, sha256: fullSHA})
+			verifications = append(verifications, snapshotExpectation{path: stagedPath, sha256: fullSHA})
+		}
+
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].label != entries[j].label {
+				return entries[i].label < entries[j].label
+			}
+			return entries[i].sha256 < entries[j].sha256
+		})
+		mh := sha256.New()
+		for _, e := range entries {
+			_, _ = fmt.Fprintf(mh, "%s\x00%s\n", e.label, e.sha256)
+		}
+		fullManifestSHA := hex.EncodeToString(mh.Sum(nil))
+
+		absRepoRoot = absRoot
+		stageRepoRoot = tmpRepoRoot
+		stageDebPaths = debSourcesStaged
+		inRepoDebs = inRepo
+		manifestSHA = fullManifestSHA
+
+		return preparedHighSec{
+			promptReason: formatOpIntent("Build & sign APT repo", target, fullManifestSHA, keyHint),
+			verify:       verifications,
+			cleanup:      cleanup,
+		}, nil
+	}
+
 	var res *apt.BuildRepoResult
-	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+	err := s.withSensitiveSessionPrepared(ctx, intent, prepareHighSec, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
 		ent, priv, rec, err := pgp.SelectSigningKey(payload.Keys, resolveTargetSigningKey(payload, keyQuery), subkeyQuery, keyPassphrase, time.Now().UTC())
 		if err != nil {
 			return err
 		}
 		if !opts.AllowV6Experimental && ((ent != nil && pgp.IsV6OrPostQuantumKey(ent.PrimaryKey)) || pgp.IsV6OrPostQuantumKey(&priv.PublicKey)) {
 			err := pgp.ErrV6PackageSigningUnsupported
-			s.auditLog(store, snap.State.Username, "apt.build_repo", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, ""))
+			s.auditLog(store, snap.State.Username, "apt.build_repo", "error", auditWithIntent(map[string]string{"error": err.Error()}, meta, manifestSHA))
 			return err
 		}
-		if opts.PubKeyArmorName != "" || opts.PubKeyBinName != "" {
+		buildOpts := opts
+		if buildOpts.PubKeyArmorName != "" || buildOpts.PubKeyBinName != "" {
 			cp := rec
-			opts.ExportPubKey = &cp
+			buildOpts.ExportPubKey = &cp
 		}
-		r, err := apt.BuildAndSignRepo(opts, priv)
+		if stageRepoRoot != "" {
+			buildOpts.RepoRoot = stageRepoRoot
+			buildOpts.DebSources = stageDebPaths
+		}
+		r, err := apt.BuildAndSignRepo(buildOpts, priv)
 		if err != nil {
 			details := map[string]string{"error": err.Error()}
 			if opts.AllowV6Experimental {
 				details["experimental_v6"] = "true"
 			}
-			s.auditLog(store, snap.State.Username, "apt.build_repo", "error", auditWithIntent(details, meta, ""))
+			s.auditLog(store, snap.State.Username, "apt.build_repo", "error", auditWithIntent(details, meta, manifestSHA))
 			return err
+		}
+		if stageRepoRoot != "" {
+			if err := os.MkdirAll(absRepoRoot, 0o755); err != nil {
+				return err
+			}
+			// Commit pool/root .deb copies (external .debs copied into stageRepoRoot).
+			for _, pkg := range r.Packages {
+				rel := filepath.FromSlash(pkg.Filename)
+				srcDeb := filepath.Join(stageRepoRoot, rel)
+				dstDeb := filepath.Join(absRepoRoot, rel)
+				if existingHash, _, statErr := fsutil.HashFileSHA256(dstDeb); statErr == nil && existingHash == pkg.SHA256 {
+					continue
+				}
+				mode := os.FileMode(0o644)
+				for _, d := range inRepoDebs {
+					if d.rel == rel {
+						mode = d.mode
+						break
+					}
+				}
+				if err := copyFileAtomicWithMode(srcDeb, dstDeb, mode); err != nil {
+					return err
+				}
+			}
+			// Commit generated metadata, signatures, and optional exported pubkeys atomically.
+			rewrittenGen := make([]string, 0, len(r.Generated))
+			for _, gen := range r.Generated {
+				dst := rewriteAPTRepoPath(gen, stageRepoRoot, absRepoRoot)
+				if err := copyFileAtomicWithMode(gen, dst, 0o644); err != nil {
+					return err
+				}
+				rewrittenGen = append(rewrittenGen, dst)
+			}
+			r.RepoRoot = absRepoRoot
+			r.ReleasePath = rewriteAPTRepoPath(r.ReleasePath, stageRepoRoot, absRepoRoot)
+			r.InReleasePath = rewriteAPTRepoPath(r.InReleasePath, stageRepoRoot, absRepoRoot)
+			r.ReleaseGPG = rewriteAPTRepoPath(r.ReleaseGPG, stageRepoRoot, absRepoRoot)
+			r.PubKeyAscPath = rewriteAPTRepoPath(r.PubKeyAscPath, stageRepoRoot, absRepoRoot)
+			r.PubKeyGPGPath = rewriteAPTRepoPath(r.PubKeyGPGPath, stageRepoRoot, absRepoRoot)
+			r.Generated = rewrittenGen
 		}
 		res = r
 		details := map[string]string{
@@ -903,7 +1286,7 @@ func (s *Service) BuildAndSignAPTRepo(ctx context.Context, opts apt.BuildRepoOpt
 		if opts.AllowV6Experimental {
 			details["experimental_v6"] = "true"
 		}
-		s.auditLog(store, snap.State.Username, "apt.build_repo", "ok", auditWithIntent(details, meta, ""))
+		s.auditLog(store, snap.State.Username, "apt.build_repo", "ok", auditWithIntent(details, meta, manifestSHA))
 		return nil
 	})
 	return res, err

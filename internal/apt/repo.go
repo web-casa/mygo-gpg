@@ -27,6 +27,7 @@ import (
 	"github.com/ulikunitz/xz"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 type RepoLayout string
@@ -146,19 +147,27 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 	if codename == "" {
 		codename = suite
 	}
+	origin := strings.TrimRight(opts.Origin, " \t")
+	label := strings.TrimRight(opts.Label, " \t")
+	description := strings.TrimRight(opts.Description, " \t")
 	for _, hf := range []struct {
 		name  string
 		value string
 	}{
 		{"suite", suite},
 		{"component", component},
-		{"origin", opts.Origin},
-		{"label", opts.Label},
+		{"origin", origin},
+		{"label", label},
 		{"codename", codename},
-		{"description", opts.Description},
+		{"description", description},
 	} {
-		if strings.ContainsAny(hf.value, "\r\n\x00") {
-			return nil, fmt.Errorf("APT Release %s contains disallowed newline or NUL characters", hf.name)
+		if err := validateDebControlText(hf.value, "Release "+hf.name); err != nil {
+			return nil, fmt.Errorf("APT Release %s invalid: %w", hf.name, err)
+		}
+	}
+	for _, a := range opts.Architectures {
+		if err := validateDebControlText(strings.TrimSpace(a), "Release architectures"); err != nil {
+			return nil, fmt.Errorf("APT Release architecture invalid: %w", err)
 		}
 	}
 
@@ -367,11 +376,11 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 
 	now := time.Now().UTC()
 	var relBuf bytes.Buffer
-	if opts.Origin != "" {
-		fmt.Fprintf(&relBuf, "Origin: %s\n", opts.Origin)
+	if origin != "" {
+		fmt.Fprintf(&relBuf, "Origin: %s\n", origin)
 	}
-	if opts.Label != "" {
-		fmt.Fprintf(&relBuf, "Label: %s\n", opts.Label)
+	if label != "" {
+		fmt.Fprintf(&relBuf, "Label: %s\n", label)
 	}
 	if suite != "" {
 		fmt.Fprintf(&relBuf, "Suite: %s\n", suite)
@@ -387,8 +396,8 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 		fmt.Fprintf(&relBuf, "Architectures: %s\n", strings.Join(arches, " "))
 		fmt.Fprintf(&relBuf, "Components: %s\n", component)
 	}
-	if opts.Description != "" {
-		fmt.Fprintf(&relBuf, "Description: %s\n", opts.Description)
+	if description != "" {
+		fmt.Fprintf(&relBuf, "Description: %s\n", description)
 	}
 	relBuf.WriteString("MD5Sum:\n")
 	for _, f := range indexFiles {
@@ -569,9 +578,9 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 				}
 			}
 		} else if clearRes.Valid {
-			normClear := strings.ReplaceAll(clearRes.Plaintext, "\r\n", "\n")
-			normRel := strings.ReplaceAll(string(releaseBytes), "\r\n", "\n")
-			if strings.TrimRight(normClear, "\n") != strings.TrimRight(normRel, "\n") {
+			normClear := normalizeReleaseForCompare(clearRes.Plaintext)
+			normRel := normalizeReleaseForCompare(string(releaseBytes))
+			if normClear != normRel {
 				res.InReleaseSig.Valid = false
 				res.InReleaseSig.Status = "FAILED"
 				res.InReleaseSig.Error = "InRelease plaintext does not match Release file"
@@ -1033,6 +1042,15 @@ func collectDebPaths(sources []string, defaultDir string) ([]string, error) {
 	return out, nil
 }
 
+func normalizeReleaseForCompare(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	return strings.TrimRight(strings.Join(lines, "\n"), "\n")
+}
+
 func validateRepoToken(v, field string) error {
 	if v == "" || strings.ContainsAny(v, "/\\ \t\r\n\x00") || v == "." || v == ".." {
 		return fmt.Errorf("invalid APT %s %q", field, v)
@@ -1073,7 +1091,7 @@ func copyFileAtomic(src, dst string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, dst); err != nil {
+	if err := platform.ReplaceFileAtomic(tmpName, dst); err != nil {
 		return err
 	}
 	committed = true

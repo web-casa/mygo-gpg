@@ -49,18 +49,22 @@ func BuildTrayIconPNG() []byte {
 
 // TrayController wraps a native mygo.Tray with mutex-guarded lifecycle, localized menu, and countdown tooltip.
 type TrayController struct {
-	mu   sync.Mutex
-	tray *mygo.Tray
-	app  *App
-	win  *mygo.Window
+	mu               sync.Mutex
+	tray             *mygo.Tray
+	app              *App
+	win              *mygo.Window
+	hasMenuState     bool
+	lastMenuLang     i18n.Lang
+	lastMenuUnlocked bool
 }
 
 // NewTrayController creates the system tray icon and wires menu + click handlers.
 func NewTrayController(app *App, win *mygo.Window) (*TrayController, error) {
+	lang, _, _ := app.traySnapshot()
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		Icon:           BuildTrayIconPNG(),
 		IconIsTemplate: runtime.GOOS == "darwin",
-		ToolTip:        i18n.T(app.lang.Peek(), "tray.tooltip.locked"),
+		ToolTip:        i18n.T(lang, "tray.tooltip.locked"),
 	})
 	if err != nil {
 		return nil, err
@@ -68,10 +72,10 @@ func NewTrayController(app *App, win *mygo.Window) (*TrayController, error) {
 	tc := &TrayController{tray: tray, app: app, win: win}
 	tc.Refresh()
 
-	if runtime.GOOS == "linux" {
-		tray.OnClick(tc.showMain)
-	} else {
-		tray.OnClick(tc.showMain)
+	tray.OnClick(func() {
+		tc.app.postUI(tc.showMain)
+	})
+	if runtime.GOOS != "linux" {
 		tray.OnRightClick(func() {
 			tc.mu.Lock()
 			t := tc.tray
@@ -79,7 +83,8 @@ func NewTrayController(app *App, win *mygo.Window) (*TrayController, error) {
 			if t == nil {
 				return
 			}
-			t.SetMenu(tc.buildMenu())
+			l, unlocked, _ := tc.app.traySnapshot()
+			t.SetMenu(tc.buildMenu(l, unlocked))
 			defer t.SetMenu(nil)
 			t.PopUpMenu()
 		})
@@ -105,24 +110,19 @@ func (tc *TrayController) showMain() {
 	tc.win.Focus()
 }
 
-func (tc *TrayController) buildMenu() *mygo.Menu {
-	lang := tc.app.lang.Peek()
-	unlocked := false
-	if st := tc.app.status.Peek(); st != nil {
-		unlocked = st.Unlocked
-	}
+func (tc *TrayController) buildMenu(lang i18n.Lang, unlocked bool) *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{
 			Label: i18n.T(lang, "tray.show"),
-			Click: func(*mygo.MenuItem, *mygo.Window) { tc.showMain() },
+			Click: func(*mygo.MenuItem, *mygo.Window) { tc.app.postUI(tc.showMain) },
 		},
 		{
 			Label: i18n.T(lang, "tray.quick_crypto"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				tc.app.postUI(func() {
 					tc.app.route.Set("crypto")
+					tc.showMain()
 				})
-				tc.showMain()
 			},
 		},
 		{
@@ -143,30 +143,37 @@ func (tc *TrayController) buildMenu() *mygo.Menu {
 	})
 }
 
-// Refresh updates the tray tooltip and (on Linux) its persistent menu.
+// Refresh updates the tray tooltip and (on Linux) its persistent menu only when language or lock state changes.
 func (tc *TrayController) Refresh() {
 	if tc == nil {
 		return
 	}
+	lang, unlocked, rem := tc.app.traySnapshot()
+
 	tc.mu.Lock()
 	t := tc.tray
+	needMenu := runtime.GOOS == "linux" && (!tc.hasMenuState || tc.lastMenuLang != lang || tc.lastMenuUnlocked != unlocked)
+	if needMenu {
+		tc.hasMenuState = true
+		tc.lastMenuLang = lang
+		tc.lastMenuUnlocked = unlocked
+	}
 	tc.mu.Unlock()
 	if t == nil {
 		return
 	}
-	lang := tc.app.lang.Peek()
-	st := tc.app.status.Peek()
+
 	var tip string
-	if st == nil || !st.Unlocked {
+	if !unlocked {
 		tip = i18n.T(lang, "tray.tooltip.locked")
-	} else if rem := tc.app.autoLockSeconds.Peek(); rem > 0 {
+	} else if rem > 0 {
 		tip = i18n.Tf(lang, "tray.tooltip.countdown", formatMMSS(rem))
 	} else {
 		tip = i18n.T(lang, "tray.tooltip.unlocked")
 	}
 	t.SetToolTip(tip)
-	if runtime.GOOS == "linux" {
-		t.SetMenu(tc.buildMenu())
+	if needMenu {
+		t.SetMenu(tc.buildMenu(lang, unlocked))
 	}
 }
 

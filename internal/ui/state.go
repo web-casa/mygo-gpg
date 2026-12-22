@@ -19,6 +19,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/audit"
 	"github.com/web-casa/mygo-gpg/internal/backup"
 	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/i18n"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
@@ -62,11 +63,21 @@ type App struct {
 	hooks PlatformHooks
 	clip  *SecureClipboard
 
-	ctxMu        sync.Mutex
-	uiCtx        *mui.Context
-	lockCancel   func()
-	lockTickGen  uint64
-	pendingScrub atomic.Bool
+	ctxMu         sync.Mutex
+	uiCtx         *mui.Context
+	lockCancel    func()
+	lockTickGen   uint64
+	lockTickSync  int
+	lockLastWall  time.Time
+	pendingScrub  atomic.Bool
+
+	trayMu       sync.RWMutex
+	trayLang     i18n.Lang
+	trayUnlocked bool
+	trayRemSec   int
+
+	localeBound      bool
+	userLangOverride bool
 
 	opMu     sync.Mutex
 	opGen    uint64 // Monotonic generation incremented on LockNow() / SwitchProfile() to reject stale async results
@@ -196,9 +207,11 @@ type App struct {
 	settingsErr        *mui.Signal[string]
 
 	// Modals & Wizards
-	modalInitOpen        *mui.Signal[bool]
-	initResult           *mui.Signal[*vault.InitResult]
-	initQRBitmap         *mui.Signal[*mui.Bitmap]
+	modalInitOpen              *mui.Signal[bool]
+	initResult                 *mui.Signal[*vault.InitResult]
+	initQRBitmap               *mui.Signal[*mui.Bitmap]
+	initResultAck              *mui.Signal[bool]
+	pendingCredentialsLostWarn *mui.Signal[bool]
 	modalGenKeyOpen      *mui.Signal[bool]
 	modalImportKeyOpen   *mui.Signal[bool]
 	modalWKDOpen         *mui.Signal[bool]
@@ -250,6 +263,7 @@ type App struct {
 	modalMigrateOpen     *mui.Signal[bool]
 	migrateResult        *mui.Signal[*backup.MigrateGPGToolsResult]
 	migrateQRBitmap      *mui.Signal[*mui.Bitmap]
+	migrateResultAck     *mui.Signal[bool]
 	modalProfileMode     *mui.Signal[string] // "", "create", "rename"
 	modalProfileTargetID *mui.Signal[string]
 	alertDeleteKeyOpen   *mui.Signal[bool]
@@ -381,9 +395,11 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		setAllowHWRecovery: mui.NewSignal(true),
 		settingsErr:        mui.NewSignal(""),
 
-		modalInitOpen:        mui.NewSignal(false),
-		initResult:           mui.NewSignal[*vault.InitResult](nil),
-		initQRBitmap:         mui.NewSignal[*mui.Bitmap](nil),
+		modalInitOpen:              mui.NewSignal(false),
+		initResult:                 mui.NewSignal[*vault.InitResult](nil),
+		initQRBitmap:               mui.NewSignal[*mui.Bitmap](nil),
+		initResultAck:              mui.NewSignal(false),
+		pendingCredentialsLostWarn: mui.NewSignal(false),
 		modalGenKeyOpen:      mui.NewSignal(false),
 		modalImportKeyOpen:   mui.NewSignal(false),
 		modalWKDOpen:         mui.NewSignal(false),
@@ -435,6 +451,7 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		modalMigrateOpen:     mui.NewSignal(false),
 		migrateResult:        mui.NewSignal[*backup.MigrateGPGToolsResult](nil),
 		migrateQRBitmap:      mui.NewSignal[*mui.Bitmap](nil),
+		migrateResultAck:     mui.NewSignal(false),
 		modalProfileMode:     mui.NewSignal(""),
 		modalProfileTargetID: mui.NewSignal(""),
 		alertDeleteKeyOpen:   mui.NewSignal(false),
@@ -480,6 +497,8 @@ func (a *App) SecureClipboard() *SecureClipboard {
 
 // SetLanguage changes the runtime UI language immediately and updates Command Palette strings.
 func (a *App) SetLanguage(l i18n.Lang) {
+	a.userLangOverride = true
+	a.localeBound = true
 	a.lang.Set(l)
 	a.syncPaletteLocale(l)
 	a.notifyTray()
@@ -520,11 +539,13 @@ func (a *App) bindContext(c *mui.Context) {
 	a.uiCtx = c
 	a.ctxMu.Unlock()
 
-	if a.hooks.InitialLocale == "" {
+	if !a.localeBound && a.hooks.InitialLocale == "" && !a.userLangOverride {
 		if loc := c.Locale(); loc != "" {
+			a.localeBound = true
 			l := i18n.DetectOSLocale(loc)
 			a.lang.Set(l)
 			a.syncPaletteLocale(l)
+			a.notifyTray()
 		}
 	}
 	a.clip.BindScheduler(c.After)
@@ -563,7 +584,34 @@ func (a *App) toastError(err error) {
 	}
 }
 
+func (a *App) syncTraySnapshot() {
+	lang := a.lang.Peek()
+	unlocked := false
+	if st := a.status.Peek(); st != nil {
+		unlocked = st.Unlocked
+	}
+	rem := a.autoLockSeconds.Peek()
+	a.trayMu.Lock()
+	a.trayLang = lang
+	a.trayUnlocked = unlocked
+	a.trayRemSec = rem
+	a.trayMu.Unlock()
+}
+
+func (a *App) traySnapshot() (lang i18n.Lang, unlocked bool, rem int) {
+	a.trayMu.RLock()
+	lang = a.trayLang
+	unlocked = a.trayUnlocked
+	rem = a.trayRemSec
+	a.trayMu.RUnlock()
+	if lang == "" {
+		lang = i18n.LangEN
+	}
+	return lang, unlocked, rem
+}
+
 func (a *App) notifyTray() {
+	a.syncTraySnapshot()
 	if a.hooks.OnTrayRefresh != nil {
 		a.hooks.OnTrayRefresh()
 	}
@@ -641,6 +689,15 @@ func (a *App) applySettingsSignals(cfg vault.VaultSettings) {
 	a.setCloseToTray.Set(cfg.CloseToTray)
 	a.setHighSecPerOp.Set(cfg.HighSecurityPerOp)
 	a.setAllowHWRecovery.Set(!cfg.DisableHardwareRecovery)
+	if cfg.Language != "" && !a.userLangOverride {
+		l := i18n.Normalize(cfg.Language)
+		a.localeBound = true
+		if a.lang.Peek() != l {
+			a.lang.Set(l)
+			a.syncPaletteLocale(l)
+			a.notifyTray()
+		}
+	}
 }
 
 func (a *App) syncAutoLockTimer() {
@@ -650,6 +707,8 @@ func (a *App) syncAutoLockTimer() {
 		a.lockCancel = nil
 	}
 	a.lockTickGen++
+	a.lockTickSync = 0
+	a.lockLastWall = time.Now()
 	gen := a.lockTickGen
 	c := a.uiCtx
 	a.ctxMu.Unlock()
@@ -671,22 +730,32 @@ func (a *App) scheduleAutoLockTick(gen uint64) {
 	a.ctxMu.Unlock()
 
 	cancel := c.After(time.Second, func() {
+		now := time.Now()
 		a.ctxMu.Lock()
 		if a.lockTickGen != gen {
 			a.ctxMu.Unlock()
 			return
 		}
 		a.lockCancel = nil
+		a.lockTickSync++
+		wallJump := !a.lockLastWall.IsZero() && now.Sub(a.lockLastWall) >= 5*time.Second
+		a.lockLastWall = now
+		needSync := wallJump || a.lockTickSync >= 30
+		if needSync {
+			a.lockTickSync = 0
+		}
 		a.ctxMu.Unlock()
 
-		st, err := a.svc.Status()
-		if err == nil && (st == nil || !st.Unlocked || (st.Index != nil && st.Index.Settings.AutoLockMinutes > 0 && st.AutoLockRemaining <= 0)) {
-			a.LockNow()
-			return
-		}
 		rem := a.autoLockSeconds.Peek() - 1
-		if err == nil && st != nil && st.AutoLockRemaining > 0 && st.AutoLockRemaining < rem {
-			rem = st.AutoLockRemaining
+		if needSync || rem <= 1 {
+			st, err := a.svc.Status()
+			if err == nil && (st == nil || !st.Unlocked || (st.Index != nil && st.Index.Settings.AutoLockMinutes > 0 && st.AutoLockRemaining <= 0)) {
+				a.LockNow()
+				return
+			}
+			if err == nil && st != nil && st.AutoLockRemaining > 0 && st.AutoLockRemaining < rem {
+				rem = st.AutoLockRemaining
+			}
 		}
 		if rem <= 0 {
 			a.LockNow()
@@ -739,7 +808,8 @@ func (a *App) resolveFIDO2PIN(pin string, err error) {
 	}
 }
 
-// submitFIDO2PIN submits the current masked PIN input, scrubs it, and closes the modal.
+// submitFIDO2PIN submits the current masked PIN input, scrubs it, resolves the waiting prompt,
+// and closes the modal so synchronous dialog OnCleanup cannot race ahead with ErrUserCanceled.
 // Must run on the UI main thread.
 func (a *App) submitFIDO2PIN() {
 	pin := a.fido2PINInput.Peek()
@@ -747,8 +817,8 @@ func (a *App) submitFIDO2PIN() {
 		return
 	}
 	a.fido2PINInput.Set("")
-	a.modalFIDO2PINOpen.Set(false)
 	a.resolveFIDO2PIN(pin, nil)
+	a.modalFIDO2PINOpen.Set(false)
 }
 
 // cancelFIDO2PIN cancels any pending FIDO2 PIN prompt, scrubs input, and closes the modal.
@@ -817,8 +887,8 @@ func (a *App) isOpCurrent(gen uint64) bool {
 
 // scrubSensitiveUIState clears all in-memory UI plaintexts, passphrases, open modals, and owned clipboard.
 func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
-	a.clip.Cancel()
 	a.clip.ClearNowIfOwned()
+	a.clip.Cancel()
 	a.clip.SyncRemaining()
 
 	a.busy.Set(false)
@@ -884,20 +954,45 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 	a.backupStatusMsg.Set("")
 	a.clearRecoverDrafts()
 	a.wkdResult.Set(nil)
-	a.pendingTOTP.Set(nil)
-	a.pendingTOTPBitmap.Set(nil)
+	a.clearPendingTOTP()
 	a.autoLockSeconds.Set(0)
 
 	if !keepOneTimeRecovery {
 		a.modalInitOpen.Set(false)
 		a.initResult.Set(nil)
 		a.initQRBitmap.Set(nil)
+		a.initResultAck.Set(false)
 		a.modalMigrateOpen.Set(false)
 		a.migrateResult.Set(nil)
 		a.migrateQRBitmap.Set(nil)
+		a.migrateResultAck.Set(false)
 		a.modalRecoveryOutOpen.Set(false)
 		a.clearRecoveryOutputSecrets()
 	}
+}
+
+func (a *App) clearPendingTOTP() {
+	if prev := a.pendingTOTP.Peek(); prev != nil {
+		crypto.ZeroBytes(prev.QRPNG)
+		prev.QRPNG = nil
+		prev.Secret = ""
+		prev.ProvisionURL = ""
+	}
+	a.pendingTOTP.Set(nil)
+	a.pendingTOTPBitmap.Set(nil)
+}
+
+func (a *App) hasUnackedOneTimeCredentials() bool {
+	if a.initResult.Peek() != nil && !a.initResultAck.Peek() {
+		return true
+	}
+	if a.migrateResult.Peek() != nil && !a.migrateResultAck.Peek() {
+		return true
+	}
+	if a.modalRecoveryOutOpen.Peek() && (a.recoveryOutTOTPSecret.Peek() != "" || a.recoveryOutOffline.Peek() != "" || len(a.recoveryOutCodes.Peek()) > 0) {
+		return true
+	}
+	return false
 }
 
 // clearRecoveryOutputSecrets clears one-time recovery secrets and QR bitmap from UI signals.
@@ -1030,6 +1125,9 @@ func (a *App) FlushPendingScrub() {
 	if !a.pendingScrub.Swap(false) {
 		return
 	}
+	if a.hasUnackedOneTimeCredentials() {
+		a.pendingCredentialsLostWarn.Set(true)
+	}
 	a.scrubSensitiveUIState(false)
 	a.RefreshAll()
 	a.route.Set("overview")
@@ -1084,9 +1182,10 @@ func (a *App) CopyConcealed(text string) {
 
 // runAsync executes heavy crypto/IO work off the UI main thread, passing a generation-guarded
 // post helper so stale results arriving after LockNow() or SwitchProfile() can NEVER re-populate UI fields.
-func (a *App) runAsync(labelKey string, work func(ctx context.Context, post func(func())) error, onDone func(err error)) {
+// Returns true if the task was launched, or false if skipped because another operation is busy.
+func (a *App) runAsync(labelKey string, work func(ctx context.Context, post func(func())) error, onDone func(err error)) bool {
 	if a.busy.Peek() {
-		return
+		return false
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.opMu.Lock()
@@ -1145,13 +1244,14 @@ func (a *App) runAsync(labelKey string, work func(ctx context.Context, post func
 	if a.hooks.SyncAsyncForTest {
 		err := work(ctx, postIfCurrent)
 		finish(err)
-		return
+		return true
 	}
 
 	go func() {
 		err := work(ctx, postIfCurrent)
 		a.postUI(func() { finish(err) })
 	}()
+	return true
 }
 
 // openFileDialog invokes the platform open dialog off the UI thread and posts the selected paths back.

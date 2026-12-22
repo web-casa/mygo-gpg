@@ -397,6 +397,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 
 	var snap *vault.Snapshot
 	var vaultBox crypto.SealedBox
+	var rawHW []byte
 	var rootKey []byte
 	var plainVault []byte
 	var payload vault.VaultPayload
@@ -407,7 +408,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 		if opts.HardwareRegistry == nil {
 			return nil, errors.New("hardware unlock registry is required for hardware backup export")
 		}
-		initialSnap, _, rErr := opts.Store.ReadSnapshotWithEncryptedVault()
+		initialSnap, _, _, rErr := opts.Store.ReadSnapshotWithEncryptedVaultAndHighWater()
 		if rErr != nil {
 			return nil, rErr
 		}
@@ -428,8 +429,8 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 		}
 		defer crypto.ZeroBytes(rootKey)
 
-		// Re-read verified snapshot & vault.enc after interactive prompt and verify slot & epoch.
-		snap, vaultBox, err = opts.Store.ReadSnapshotWithEncryptedVault()
+		// Re-read verified snapshot, vault.enc, and highwater.json atomically after interactive prompt.
+		snap, vaultBox, rawHW, err = opts.Store.ReadSnapshotWithEncryptedVaultAndHighWater()
 		if err != nil {
 			return nil, err
 		}
@@ -455,7 +456,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 			return nil, vault.ErrInvalidCredentials
 		}
 		defer func() { crypto.ZeroBytes(plainVault) }()
-		if err := opts.Store.VerifyHighWaterMark(snap, rootKey); err != nil {
+		if err := opts.Store.VerifyHighWaterBytes(snap, rootKey, rawHW, rawHW == nil); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(plainVault, &payload); err != nil {
@@ -463,7 +464,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 		}
 
 	case ExportAuthPassword:
-		snap, vaultBox, err = opts.Store.ReadSnapshotWithEncryptedVault()
+		snap, vaultBox, rawHW, err = opts.Store.ReadSnapshotWithEncryptedVaultAndHighWater()
 		if err != nil {
 			return nil, err
 		}
@@ -478,7 +479,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 			return nil, vault.ErrInvalidCredentials
 		}
 		defer func() { crypto.ZeroBytes(plainVault) }()
-		if err := opts.Store.VerifyHighWaterMark(snap, rootKey); err != nil {
+		if err := opts.Store.VerifyHighWaterBytes(snap, rootKey, rawHW, rawHW == nil); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(plainVault, &payload); err != nil {
@@ -501,6 +502,10 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 			sf = opts.TOTPCode
 		}
 		if auth.ValidateTOTP(payload.TOTPSecret, sf) {
+			// Preflight destination writability & overwrite policy BEFORE consuming the TOTP replay slot.
+			if err := preflightExportDestination(opts.OutputPath, opts.Overwrite); err != nil {
+				return nil, err
+			}
 			if err := opts.Store.CheckAndMarkTOTP("backup.export", payload.TOTPSecret, sf); err != nil {
 				return nil, err
 			}
@@ -524,7 +529,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 				return nil, err
 			}
 			recoveryCodeConsumed = true
-			snap, vaultBox, err = opts.Store.ReadSnapshotWithEncryptedVault()
+			snap, vaultBox, rawHW, err = opts.Store.ReadSnapshotWithEncryptedVaultAndHighWater()
 			if err != nil {
 				return nil, err
 			}
@@ -533,7 +538,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 			if err != nil {
 				return nil, err
 			}
-			if err := opts.Store.VerifyHighWaterMark(snap, rootKey); err != nil {
+			if err := opts.Store.VerifyHighWaterBytes(snap, rootKey, rawHW, rawHW == nil); err != nil {
 				return nil, err
 			}
 			payload = vault.VaultPayload{}
@@ -547,7 +552,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 		if canonicalRec == "" {
 			return nil, errors.New("offline recovery key is required")
 		}
-		snap, vaultBox, err = opts.Store.ReadSnapshotWithEncryptedVault()
+		snap, vaultBox, rawHW, err = opts.Store.ReadSnapshotWithEncryptedVaultAndHighWater()
 		if err != nil {
 			return nil, err
 		}
@@ -562,7 +567,7 @@ func exportLocked(opts ExportOptions) (retRes *ExportResult, retErr error) {
 			return nil, vault.ErrInvalidCredentials
 		}
 		defer func() { crypto.ZeroBytes(plainVault) }()
-		if err := opts.Store.VerifyHighWaterMark(snap, rootKey); err != nil {
+		if err := opts.Store.VerifyHighWaterBytes(snap, rootKey, rawHW, rawHW == nil); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(plainVault, &payload); err != nil {
@@ -763,6 +768,14 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	if opts.TargetStore == nil {
 		return nil, errors.New("target vault store is required")
 	}
+	// Follow symlinks (read-only symlink backups remain valid) while rejecting directories, FIFOs, and device nodes.
+	backupInfo, err := os.Stat(opts.BackupPath)
+	if err != nil {
+		return nil, err
+	}
+	if !backupInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("backup path %q must be a regular file", opts.BackupPath)
+	}
 	raw, err := fsutil.ReadFileLimited(opts.BackupPath, maxEnvelopeBytes)
 	if err != nil {
 		return nil, err
@@ -951,6 +964,30 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		return nil, fmt.Errorf("parse restored vault payload: %w", unmarshalErr)
 	}
 
+	// Validate target vault state BEFORE consuming any TOTP replay slot or single-use recovery code
+	// so rejected restores (e.g. missing ForceOverwrite or DisableHardwareRecovery) never pollute
+	// totp_replay.json or waste recovery codes.
+	var existingEpoch, existingCommitSeq uint64
+	var existingSlots []hwunlock.HardwareSlot
+	var existingHighSec, existingDisableHWRecovery bool
+	targetAlreadyInit := false
+	if existingSnap, sErr := opts.TargetStore.ReadSnapshot(); sErr == nil {
+		existingEpoch = existingSnap.State.KeyEpoch
+		existingCommitSeq = existingSnap.Pointer.CommitSeq
+		existingSlots = append([]hwunlock.HardwareSlot(nil), existingSnap.State.HardwareSlots...)
+		existingHighSec = existingSnap.State.Settings.HighSecurityPerOp
+		existingDisableHWRecovery = existingSnap.State.Settings.DisableHardwareRecovery
+		targetAlreadyInit = true
+	} else if !errors.Is(sErr, vault.ErrVaultNotInitialized) {
+		return nil, fmt.Errorf("cannot safely inspect existing target vault before restore: %w", sErr)
+	}
+	if targetAlreadyInit && !opts.ForceOverwrite {
+		return nil, errors.New("target vault is already initialized; refusing to overwrite without ForceOverwrite")
+	}
+	if mode == ModeHardware && targetAlreadyInit && existingDisableHWRecovery {
+		return nil, vault.ErrHardwareRecoveryDisabled
+	}
+
 	var warnings []string
 	recoveryUsed := false
 	switch mode {
@@ -983,26 +1020,6 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	newState.HardwareSlots = nil
 	newState.Settings.HighSecurityPerOp = false
 
-	var existingEpoch, existingCommitSeq uint64
-	var existingSlots []hwunlock.HardwareSlot
-	var existingHighSec, existingDisableHWRecovery bool
-	targetAlreadyInit := false
-	if existingSnap, sErr := opts.TargetStore.ReadSnapshot(); sErr == nil {
-		existingEpoch = existingSnap.State.KeyEpoch
-		existingCommitSeq = existingSnap.Pointer.CommitSeq
-		existingSlots = append([]hwunlock.HardwareSlot(nil), existingSnap.State.HardwareSlots...)
-		existingHighSec = existingSnap.State.Settings.HighSecurityPerOp
-		existingDisableHWRecovery = existingSnap.State.Settings.DisableHardwareRecovery
-		targetAlreadyInit = true
-	} else if !errors.Is(sErr, vault.ErrVaultNotInitialized) {
-		return nil, fmt.Errorf("cannot safely inspect existing target vault before restore: %w", sErr)
-	}
-	if targetAlreadyInit && !opts.ForceOverwrite {
-		return nil, errors.New("target vault is already initialized; refusing to overwrite without ForceOverwrite")
-	}
-	if mode == ModeHardware && targetAlreadyInit && existingDisableHWRecovery {
-		return nil, vault.ErrHardwareRecoveryDisabled
-	}
 	if len(env.RootKeyByHardware) > 0 || len(existingSlots) > 0 || (targetAlreadyInit && existingHighSec) {
 		warnings = append(warnings, "device-bound hardware slots and high-security per-op mode are cleared after restore; re-enroll hardware devices and re-enable high-security mode if desired")
 	}
@@ -1142,6 +1159,9 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		if err = commitFn(); err != nil {
 			return nil, err
 		}
+	}
+	if snap != nil && snap.SyncWarning != "" {
+		warnings = append(warnings, snap.SyncWarning)
 	}
 
 	if opts.HardwareRegistry != nil && len(existingSlots) > 0 {
