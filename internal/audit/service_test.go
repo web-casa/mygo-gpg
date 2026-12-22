@@ -3,6 +3,7 @@ package audit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 func TestLoggerAppendAndListRoundTrip(t *testing.T) {
@@ -389,8 +392,8 @@ func TestPreserveReplaceAndAdvisoryLockCoordination(t *testing.T) {
 		t.Fatalf("expected replaced content new-3, got %q err=%v", string(got), err)
 	}
 
-	// ReplaceLocked writes atomically under lock.
-	if syncWarn, err := ReplaceLocked(logPath, []byte("replaced-4\n")); err != nil || syncWarn != nil {
+	// ReplaceLocked writes atomically under lock (Windows tolerates ErrDirSyncUnsupported non-fatal warning).
+	if syncWarn, err := ReplaceLocked(logPath, []byte("replaced-4\n")); err != nil || (syncWarn != nil && (runtime.GOOS != "windows" || !errors.Is(syncWarn, platform.ErrDirSyncUnsupported))) {
 		t.Fatalf("ReplaceLocked failed: syncWarn=%v err=%v", syncWarn, err)
 	}
 	if got, err := os.ReadFile(logPath); err != nil || string(got) != "replaced-4\n" {
