@@ -984,3 +984,112 @@ func TestCTAP2AdditionalProtocolAndCBORCoverage(t *testing.T) {
 		}
 	}
 }
+
+type noCredCTAP2Device struct {
+	fakeCTAP2Device
+	closed bool
+}
+
+func (f *noCredCTAP2Device) Close() error {
+	f.closed = true
+	return nil
+}
+
+func (f *noCredCTAP2Device) WritePacket(_ context.Context, pkt []byte) error {
+	if len(pkt) != ctaphidPacketSize {
+		return errors.New("bad packet len")
+	}
+	cid := binary.BigEndian.Uint32(pkt[0:4])
+	cmdOrSeq := pkt[4]
+	if cmdOrSeq&0x80 != 0 {
+		f.rxCID = cid
+		f.rxCmd = cmdOrSeq
+		f.rxExpectedLen = int(binary.BigEndian.Uint16(pkt[5:7]))
+		f.rxNextSeq = 0
+		take := min(f.rxExpectedLen, len(pkt)-7)
+		f.rxBuf = append([]byte(nil), pkt[7:7+take]...)
+	} else {
+		f.rxNextSeq++
+		rem := f.rxExpectedLen - len(f.rxBuf)
+		take := min(rem, len(pkt)-5)
+		f.rxBuf = append(f.rxBuf, pkt[5:5+take]...)
+	}
+	if len(f.rxBuf) == f.rxExpectedLen {
+		if f.rxCmd == ctaphidCmdCBOR && len(f.rxBuf) > 0 && f.rxBuf[0] == ctap2CmdGetAssertion {
+			f.enqueueResponse(f.rxCID, ctaphidCmdCBOR, []byte{ctap2StatusNoCredentials}, false)
+			return nil
+		}
+		f.handleMessage(f.rxCID, f.rxCmd, f.rxBuf)
+	}
+	return nil
+}
+
+type multiFakeOpener struct {
+	devs   []HIDDevice
+	opened []bool
+}
+
+func (m *multiFakeOpener) Probe() (bool, string)               { return true, "multi fake" }
+func (m *multiFakeOpener) Open(context.Context) (HIDDevice, error) { return m.devs[0], nil }
+func (m *multiFakeOpener) Enumerate(context.Context) ([]func(context.Context) (HIDDevice, error), error) {
+	m.opened = make([]bool, len(m.devs))
+	fns := make([]func(context.Context) (HIDDevice, error), len(m.devs))
+	for i := range m.devs {
+		idx := i
+		fns[i] = func(context.Context) (HIDDevice, error) {
+			m.opened[idx] = true
+			return m.devs[idx], nil
+		}
+	}
+	return fns, nil
+}
+
+func TestFIDO2MultiDeviceUnlockFallback(t *testing.T) {
+	ctx := context.Background()
+	rootKey, err := crypto.RandomBytes(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enroll on device 2.
+	dev2 := newFakeCTAP2Device(t, 2)
+	slot, err := NewFIDO2Provider(fakeOpener{dev: dev2}).Enroll(ctx, "v-multi", 1, "Backup Key", rootKey)
+	if err != nil {
+		t.Fatalf("Enroll on dev2 failed: %v", err)
+	}
+
+	// Device 1 returns CTAP2_ERR_NO_CREDENTIALS -> Unlock must close device 1 and succeed on device 2!
+	base1 := newFakeCTAP2Device(t, 2)
+	dev1 := &noCredCTAP2Device{fakeCTAP2Device: *base1}
+	opener := &multiFakeOpener{devs: []HIDDevice{dev1, dev2}}
+	prov := NewFIDO2Provider(opener)
+	got, err := prov.Unlock(ctx, "v-multi", 1, *slot, "Unlock")
+	if err != nil || !bytes.Equal(got, rootKey) {
+		t.Fatalf("CODEX-B-08 expected multi-device unlock to succeed on dev2, got err=%v", err)
+	}
+	if !dev1.closed || !opener.opened[0] || !opener.opened[1] {
+		t.Fatalf("CODEX-B-08 expected dev1 opened+closed and dev2 opened, got closed=%v opened=%v", dev1.closed, opener.opened)
+	}
+
+	// User cancellation on device 1 MUST abort immediately without opening device 2!
+	cancelDev1 := newFakeCTAP2Device(t, 2)
+	cancelDev1.denyNext = true
+	cancelOpener := &multiFakeOpener{devs: []HIDDevice{cancelDev1, dev2}}
+	if _, err := NewFIDO2Provider(cancelOpener).Unlock(ctx, "v-multi", 1, *slot, "Unlock"); !errors.Is(err, ErrUserCanceled) {
+		t.Fatalf("CODEX-B-08 expected immediate ErrUserCanceled, got %v", err)
+	}
+	if cancelOpener.opened[1] {
+		t.Fatal("CODEX-B-08 must NOT continue to device 2 after ErrUserCanceled")
+	}
+
+	// Both devices returning CTAP2_ERR_NO_CREDENTIALS surfaces errCTAP2NoCredentials.
+	baseA := newFakeCTAP2Device(t, 2)
+	baseB := newFakeCTAP2Device(t, 2)
+	noneOpener := &multiFakeOpener{devs: []HIDDevice{
+		&noCredCTAP2Device{fakeCTAP2Device: *baseA},
+		&noCredCTAP2Device{fakeCTAP2Device: *baseB},
+	}}
+	if _, err := NewFIDO2Provider(noneOpener).Unlock(ctx, "v-multi", 1, *slot, "Unlock"); !errors.Is(err, errCTAP2NoCredentials) {
+		t.Fatalf("CODEX-B-08 expected errCTAP2NoCredentials when no key matches, got %v", err)
+	}
+}

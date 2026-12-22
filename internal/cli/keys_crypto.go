@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -224,7 +225,20 @@ func (rc *rootContext) newKeyCmd() *cobra.Command {
 						writef(w, "Exported public key %s to %s\n", fpr, exportOut)
 					})
 				}
-				return rc.emitOK(map[string]any{"fingerprint": fpr, "armored": string(data)}, func(w io.Writer) {
+				if exportBinary {
+					return rc.emitOK(map[string]any{
+						"fingerprint": fpr,
+						"format":      "binary",
+						"base64":      base64.StdEncoding.EncodeToString(data),
+					}, func(w io.Writer) {
+						_, _ = w.Write(data)
+					})
+				}
+				return rc.emitOK(map[string]any{
+					"fingerprint": fpr,
+					"format":      "armored",
+					"armored":     string(data),
+				}, func(w io.Writer) {
 					_, _ = w.Write(data)
 				})
 			},
@@ -996,6 +1010,12 @@ func (rc *rootContext) newMigrateCmd() *cobra.Command {
 			return rc.emitOK(res, func(w io.Writer) {
 				writef(w, "Migrated %d key(s) (%d secret) into vault %s\n", res.ImportedKeys, res.SecretKeys, res.VaultID)
 				writef(w, "New Offline Recovery Key: %s\n", res.NewOfflineKey)
+				if res.NewTOTPSecret != "" {
+					writef(w, "New TOTP Secret: %s\n", res.NewTOTPSecret)
+					if res.NewTOTPURL != "" {
+						writef(w, "New TOTP URL: %s\n", res.NewTOTPURL)
+					}
+				}
 				if len(res.DroppedUnsafeFiles) > 0 {
 					writef(w, "Dropped %d non-whitelisted legacy file(s) for security.\n", len(res.DroppedUnsafeFiles))
 				}

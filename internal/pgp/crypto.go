@@ -27,8 +27,9 @@ const (
 type ProgressFunc func(processedBytes int64)
 
 type EncryptOptions struct {
-	Recipients []*openpgp.Entity
-	Signer     *openpgp.Entity
+	Recipients   []*openpgp.Entity
+	Signer       *openpgp.Entity
+	SignerSubkey *packet.PrivateKey
 	// SymmetricPassphrase enables password-based symmetric encryption when set (and Recipients is empty).
 	SymmetricPassphrase string
 	Armor               bool
@@ -83,6 +84,14 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 	if len(opts.Recipients) == 0 && opts.SymmetricPassphrase == "" {
 		return 0, errors.New("at least one recipient key or a symmetric passphrase is required")
 	}
+	signer := opts.Signer
+	if len(opts.Recipients) > 0 && opts.Signer != nil && opts.SignerSubkey != nil {
+		var err error
+		signer, err = scopeSignerEntity(opts.Signer, opts.SignerSubkey)
+		if err != nil {
+			return 0, err
+		}
+	}
 	out := dst
 	var armorWriter io.WriteCloser
 	if opts.Armor {
@@ -104,7 +113,7 @@ func EncryptStream(ctx context.Context, dst io.Writer, src io.Reader, opts Encry
 	var plainWriter io.WriteCloser
 	var err error
 	if len(opts.Recipients) > 0 {
-		plainWriter, err = openpgp.Encrypt(out, opts.Recipients, opts.Signer, hints, cfg)
+		plainWriter, err = openpgp.Encrypt(out, opts.Recipients, signer, hints, cfg)
 	} else {
 		plainWriter, err = openpgp.SymmetricallyEncrypt(out, []byte(opts.SymmetricPassphrase), hints, cfg)
 	}
@@ -159,7 +168,11 @@ func EncryptFile(ctx context.Context, inputPath, outputPath string, opts Encrypt
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = in.Close() }()
+	defer func() {
+		if in != nil {
+			_ = in.Close()
+		}
+	}()
 
 	if opts.FileName == "" {
 		opts.FileName = filepath.Base(inputPath)
@@ -195,7 +208,9 @@ func EncryptFile(ctx context.Context, inputPath, outputPath string, opts Encrypt
 	if err := tmp.Close(); err != nil {
 		return n, err
 	}
-	if err := os.Rename(tmpName, outputPath); err != nil {
+	_ = in.Close()
+	in = nil
+	if err := platform.ReplaceFileAtomic(tmpName, outputPath); err != nil {
 		return n, err
 	}
 	committed = true
@@ -211,7 +226,11 @@ func DecryptFileSafe(ctx context.Context, inputPath, outputPath string, opts Dec
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = in.Close() }()
+	defer func() {
+		if in != nil {
+			_ = in.Close()
+		}
+	}()
 
 	dir := filepath.Dir(outputPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -237,13 +256,6 @@ func DecryptFileSafe(ctx context.Context, inputPath, outputPath string, opts Dec
 		_ = tmp.Close()
 		return nil, err
 	}
-	if opts.RequireValidSignature && (!res.IsSigned || !res.SignatureValid) {
-		_ = tmp.Close()
-		if !res.IsSigned {
-			return nil, errors.New("decrypted file is unsigned, but valid signature is required")
-		}
-		return nil, fmt.Errorf("decrypted file signature is invalid (%s), aborting before commit", res.SignatureError)
-	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return nil, err
@@ -251,7 +263,9 @@ func DecryptFileSafe(ctx context.Context, inputPath, outputPath string, opts Dec
 	if err := tmp.Close(); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(tmpName, outputPath); err != nil {
+	_ = in.Close()
+	in = nil
+	if err := platform.ReplaceFileAtomic(tmpName, outputPath); err != nil {
 		return nil, err
 	}
 	committed = true
@@ -400,7 +414,14 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 	}
 
 	keyring := opts.KeyRing
+	var trustedPrimary map[string]bool
 	if len(opts.VerifyKeyRing) > 0 {
+		trustedPrimary = make(map[string]bool, len(opts.VerifyKeyRing))
+		for _, ent := range opts.VerifyKeyRing {
+			if ent != nil && ent.PrimaryKey != nil {
+				trustedPrimary[FingerprintHex(ent.PrimaryKey)] = true
+			}
+		}
 		merged := make(openpgp.EntityList, 0, len(opts.KeyRing)+len(opts.VerifyKeyRing))
 		merged = append(merged, opts.KeyRing...)
 		merged = append(merged, opts.VerifyKeyRing...)
@@ -447,20 +468,51 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 			res.SignatureValid = false
 			res.SignatureError = fmt.Sprintf("weak or disallowed signature hash algorithm: %s", md.Signature.Hash)
 		} else if md.SignedBy != nil && md.SignedBy.Entity != nil {
+			res.SignerFpr = FingerprintHex(md.SignedBy.PublicKey)
+			if id := md.SignedBy.Entity.PrimaryIdentity(); id != nil {
+				res.SignerUID = SanitizeUIDDisplay(id.Name)
+			}
 			now := time.Now().UTC()
-			if status, reason := validateSignatureSemantics(md.Signature, md.SignedBy.Entity, md.SignedBy.PublicKey, now); status != "OK" {
+			if trustedPrimary != nil && !trustedPrimary[FingerprintHex(md.SignedBy.Entity.PrimaryKey)] {
+				res.SignatureValid = false
+				res.SignatureError = "signer key is not in trusted verification keyring"
+			} else if status, reason := validateSignatureSemantics(md.Signature, md.SignedBy.Entity, md.SignedBy.PublicKey, now); status != "OK" {
 				res.SignatureValid = false
 				res.SignatureError = reason
 			} else {
 				res.SignatureValid = true
 			}
-			res.SignerFpr = FingerprintHex(md.SignedBy.PublicKey)
-			if id := md.SignedBy.Entity.PrimaryIdentity(); id != nil {
-				res.SignerUID = SanitizeUIDDisplay(id.Name)
-			}
 		}
 	}
+	if opts.RequireValidSignature && (!res.IsSigned || !res.SignatureValid) {
+		if !res.IsSigned {
+			return nil, errors.New("decrypted file is unsigned, but valid signature is required")
+		}
+		return nil, fmt.Errorf("decrypted file signature is invalid (%s), aborting before commit", res.SignatureError)
+	}
 	return res, nil
+}
+
+func scopeSignerEntity(signer *openpgp.Entity, selected *packet.PrivateKey) (*openpgp.Entity, error) {
+	wantFpr := FingerprintHex(&selected.PublicKey)
+	if wantFpr == "" {
+		return nil, errors.New("selected signing key has empty fingerprint")
+	}
+	scoped := *signer
+	if signer.PrimaryKey != nil && FingerprintHex(signer.PrimaryKey) == wantFpr {
+		scoped.PrivateKey = selected
+		scoped.Subkeys = nil
+		return &scoped, nil
+	}
+	for _, sk := range signer.Subkeys {
+		if sk.PublicKey != nil && FingerprintHex(sk.PublicKey) == wantFpr {
+			matched := sk
+			matched.PrivateKey = selected
+			scoped.Subkeys = []openpgp.Subkey{matched}
+			return &scoped, nil
+		}
+	}
+	return nil, fmt.Errorf("selected signing subkey %s not found on signer entity %s", wantFpr, FingerprintHex(signer.PrimaryKey))
 }
 
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, onProgress ProgressFunc) (int64, error) {

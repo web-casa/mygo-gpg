@@ -344,3 +344,65 @@ func TestFormatDetails(t *testing.T) {
 		t.Fatalf("unexpected formatted details: %q", got)
 	}
 }
+
+func TestPreserveReplaceAndAdvisoryLockCoordination(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.log")
+
+	// Missing file -> PreserveExisting is a no-op.
+	name, err := PreserveExisting(logPath, "pre-restore", 0)
+	if err != nil || name != "" {
+		t.Fatalf("expected no-op on missing audit log, got name=%q err=%v", name, err)
+	}
+
+	// Empty file -> PreserveExisting is a no-op.
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name, err = PreserveExisting(logPath, "pre-restore", 0)
+	if err != nil || name != "" {
+		t.Fatalf("expected no-op on empty audit log, got name=%q err=%v", name, err)
+	}
+
+	// Populate and preserve twice rapidly -> distinct sibling backup files without clobbering.
+	if err := os.WriteFile(logPath, []byte("old-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name1, err := PreserveExisting(logPath, "pre-migrate", 1024)
+	if err != nil || !strings.HasPrefix(name1, "audit.log.pre-migrate-") {
+		t.Fatalf("unexpected preserve name1=%q err=%v", name1, err)
+	}
+	if err := os.WriteFile(logPath, []byte("old-2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name2, err := PreserveAndReplace(logPath, []byte("new-3\n"), "pre-migrate")
+	if err != nil || !strings.HasPrefix(name2, "audit.log.pre-migrate-") || name2 == name1 {
+		t.Fatalf("expected distinct preserve name2, got name1=%q name2=%q err=%v", name1, name2, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, name1)); err != nil || string(got) != "old-1\n" {
+		t.Fatalf("expected old-1 preserved, got %q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, name2)); err != nil || string(got) != "old-2\n" {
+		t.Fatalf("expected old-2 preserved, got %q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(logPath); err != nil || string(got) != "new-3\n" {
+		t.Fatalf("expected replaced content new-3, got %q err=%v", string(got), err)
+	}
+
+	// ReplaceLocked writes atomically under lock.
+	if syncWarn, err := ReplaceLocked(logPath, []byte("replaced-4\n")); err != nil || syncWarn != nil {
+		t.Fatalf("ReplaceLocked failed: syncWarn=%v err=%v", syncWarn, err)
+	}
+	if got, err := os.ReadFile(logPath); err != nil || string(got) != "replaced-4\n" {
+		t.Fatalf("expected replaced-4, got %q err=%v", string(got), err)
+	}
+
+	// Directory at audit path fails closed.
+	dirLog := filepath.Join(dir, "audit-dir")
+	if err := os.Mkdir(dirLog, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PreserveExisting(dirLog, "pre-restore", 1024); err == nil {
+		t.Fatalf("expected PreserveExisting to fail on directory audit path")
+	}
+}

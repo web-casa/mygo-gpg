@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/web-casa/mygo-gpg/internal/audit"
 	"github.com/web-casa/mygo-gpg/internal/auth"
 	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
@@ -291,6 +292,8 @@ func exportLocked(opts ExportOptions) (*ExportResult, error) {
 	}, nil
 }
 
+var renameNoReplaceFn = platform.RenameNoReplace
+
 func writeFileAtomicNoReplace(path string, data []byte, mode os.FileMode) (error, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -322,14 +325,17 @@ func writeFileAtomicNoReplace(path string, data []byte, mode os.FileMode) (error
 	if err := tmp.Close(); err != nil {
 		return nil, err
 	}
-	if err := platform.RenameNoReplace(tmpName, path); err != nil {
+	if err := renameNoReplaceFn(tmpName, path); err != nil {
 		if errors.Is(err, platform.ErrAtomicNoReplaceUnsupported) {
-			if _, statErr := os.Lstat(path); statErr == nil {
-				return nil, fmt.Errorf("backup output path %q already exists (pass --overwrite to replace)", path)
+			if linkErr := os.Link(tmpName, path); linkErr != nil {
+				if errors.Is(linkErr, os.ErrExist) {
+					return nil, fmt.Errorf("backup output path %q already exists (pass --overwrite to replace)", path)
+				}
+				return nil, fmt.Errorf("persist %s without overwrite (atomic link fallback failed): %w", path, linkErr)
 			}
-			if renErr := os.Rename(tmpName, path); renErr != nil {
-				return nil, renErr
-			}
+			_ = os.Remove(tmpName)
+		} else if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("backup output path %q already exists (pass --overwrite to replace)", path)
 		} else {
 			return nil, fmt.Errorf("persist %s without overwrite: %w", path, err)
 		}
@@ -459,10 +465,11 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	newState.HardwareSlots = nil
 	newState.Settings.HighSecurityPerOp = false
 
-	var existingEpoch uint64
+	var existingEpoch, existingCommitSeq uint64
 	targetAlreadyInit := false
 	if existingSnap, sErr := opts.TargetStore.ReadSnapshot(); sErr == nil {
 		existingEpoch = existingSnap.State.KeyEpoch
+		existingCommitSeq = existingSnap.Pointer.CommitSeq
 		targetAlreadyInit = true
 	} else if !errors.Is(sErr, vault.ErrVaultNotInitialized) {
 		return nil, fmt.Errorf("cannot safely inspect existing target vault before restore: %w", sErr)
@@ -540,41 +547,51 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		defer crypto.ZeroBytes(targetRootKey)
 	}
 
-	snap, err := opts.TargetStore.ReplaceFromRestore(newState, payload, targetRootKey)
-	if err != nil {
-		return nil, err
-	}
-
-	// Restore audit log if present in backup (check DecodedLen BEFORE allocating, preserve prior log).
+	// Decode backup audit log (check DecodedLen BEFORE allocating) and preserve any existing
+	// target audit.log BEFORE committing the vault so any read/preserve failure aborts cleanly
+	// without discarding newly generated recovery/TOTP credentials.
+	var auditBytes []byte
+	auditPath := opts.TargetStore.AuditPath()
+	var preservedAuditName string
 	if inner.AuditLogBase64 != "" {
 		if int64(base64.StdEncoding.DecodedLen(len(inner.AuditLogBase64))) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("audit log in backup exceeds %d byte cap and was skipped", maxAuditBytes))
-		} else if auditBytes, decErr := base64.StdEncoding.DecodeString(inner.AuditLogBase64); decErr != nil {
+		} else if decoded, decErr := base64.StdEncoding.DecodeString(inner.AuditLogBase64); decErr != nil {
 			warnings = append(warnings, fmt.Sprintf("audit log in backup could not be decoded (%v) and was skipped", decErr))
-		} else if int64(len(auditBytes)) > maxAuditBytes {
+		} else if int64(len(decoded)) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("audit log in backup exceeds %d byte cap and was skipped", maxAuditBytes))
 		} else {
-			auditPath := opts.TargetStore.AuditPath()
-			if existingAudit, statErr := os.Stat(auditPath); statErr == nil && existingAudit.Size() > 0 {
-				stamp := time.Now().UTC().Format("20060102-150405")
-				backupAuditName := fmt.Sprintf("audit.log.pre-restore-%s", stamp)
-				backupAuditPath := filepath.Join(filepath.Dir(auditPath), backupAuditName)
-				if _, colErr := os.Stat(backupAuditPath); colErr == nil {
-					backupAuditName = fmt.Sprintf("audit.log.pre-restore-%s-%09d", stamp, time.Now().UTC().Nanosecond())
-					backupAuditPath = filepath.Join(filepath.Dir(auditPath), backupAuditName)
-				}
-				prevBytes, rErr := fsutil.ReadFileLimited(auditPath, maxAuditBytes)
-				if rErr != nil {
-					return nil, fmt.Errorf("read existing audit.log before restore: %w", rErr)
-				}
-				if _, pErr := fsutil.WriteFileAtomic(backupAuditPath, prevBytes, 0o600); pErr != nil {
-					return nil, fmt.Errorf("preserve existing audit.log at %s: %w", backupAuditName, pErr)
-				}
-				warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before restoring backup audit history", backupAuditName))
+			var pErr error
+			preservedAuditName, pErr = audit.PreserveExisting(auditPath, "pre-restore", maxAuditBytes)
+			if pErr != nil {
+				return nil, fmt.Errorf("preserve existing audit.log before restore: %w", pErr)
 			}
-			if _, wErr := fsutil.WriteFileAtomic(auditPath, auditBytes, 0o600); wErr != nil {
-				warnings = append(warnings, fmt.Sprintf("could not restore audit.log: %v", wErr))
-			}
+			auditBytes = decoded
+		}
+	}
+
+	snap, err := opts.TargetStore.ReplaceFromRestoreWithPolicy(newState, payload, targetRootKey, vault.RestoreCommitPolicy{
+		ForceOverwrite:    opts.ForceOverwrite,
+		CheckExpected:     true,
+		ExpectInitialized: targetAlreadyInit,
+		ExpectedKeyEpoch:  existingEpoch,
+		ExpectedCommitSeq: existingCommitSeq,
+	})
+	if err != nil {
+		if preservedAuditName != "" {
+			_ = os.Remove(filepath.Join(filepath.Dir(auditPath), preservedAuditName))
+		}
+		return nil, err
+	}
+
+	if preservedAuditName != "" {
+		warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before restoring backup audit history", preservedAuditName))
+	}
+	if auditBytes != nil {
+		if syncWarn, wErr := audit.ReplaceLocked(auditPath, auditBytes); wErr != nil {
+			warnings = append(warnings, fmt.Sprintf("could not restore audit.log: %v", wErr))
+		} else if syncWarn != nil {
+			warnings = append(warnings, fmt.Sprintf("sync audit.log directory after restore: %v", syncWarn))
 		}
 	}
 

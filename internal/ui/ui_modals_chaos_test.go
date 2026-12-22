@@ -1,7 +1,12 @@
 package ui
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,6 +22,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/app"
 	"github.com/web-casa/mygo-gpg/internal/apt"
 	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/i18n"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
@@ -1242,4 +1248,312 @@ func TestCryptoFileDirPackagesBackupSettingsAndDialogsFlows(t *testing.T) {
 	_ = svc
 
 	assertNoReactivityBugs(t, tt)
+}
+
+func buildLegacyGPGVaultWithoutTOTP(t *testing.T, username, password, offlineKey string) string {
+	t.Helper()
+	rec, _, err := pgp.GenerateKey(pgp.GenerateOptions{
+		Name:   "Legacy NoTOTP",
+		Email:  "legacy@example.com",
+		Preset: pgp.PresetEd25519,
+	})
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	rawSec, err := pgp.ExportPrivateKey(*rec, "", "", true)
+	if err != nil {
+		t.Fatalf("ExportPrivateKey: %v", err)
+	}
+	rawPub, err := pgp.ExportPublicKey(*rec, false)
+	if err != nil {
+		t.Fatalf("ExportPublicKey: %v", err)
+	}
+
+	var tarBuf bytes.Buffer
+	gw := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gw)
+	files := map[string][]byte{
+		"secring.gpg": rawSec,
+		"pubring.gpg": rawPub,
+		"gpg.conf":    []byte("personal-digest-preferences SHA256\n"),
+	}
+	for name, body := range files {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Size: int64(len(body)), Mode: 0o600}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rootKey, err := crypto.RandomBytes(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataKey, err := crypto.RandomBytes(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapLegacy := func(secret string, material []byte) crypto.WrappedKey {
+		salt, sErr := crypto.RandomBytes(16)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		params := crypto.KDFParams{Time: 1, Memory: 8 * 1024, Threads: 1, KeyLen: 32}
+		kek, kErr := crypto.DeriveKey(secret, salt, params)
+		if kErr != nil {
+			t.Fatal(kErr)
+		}
+		box, eErr := crypto.EncryptWithAAD(kek, material, nil)
+		if eErr != nil {
+			t.Fatal(eErr)
+		}
+		return crypto.WrappedKey{Salt: base64.StdEncoding.EncodeToString(salt), Params: params, Blob: box}
+	}
+
+	vaultAAD := []byte("gpgtools:vault:v2:" + username)
+	envAAD := []byte("gpgtools:backup:v2:" + username)
+	legVaultPlain, _ := json.Marshal(struct {
+		TOTPSecret string `json:"totp_secret"`
+	}{TOTPSecret: ""})
+	encVault, err := crypto.EncryptWithAAD(rootKey, legVaultPlain, vaultAAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legPayload := map[string]any{
+		"state": map[string]any{
+			"version":              2,
+			"username":             username,
+			"created_at":           time.Now().UTC(),
+			"root_key_by_password": wrapLegacy(password, rootKey),
+			"root_key_by_recovery": wrapLegacy(offlineKey, rootKey),
+		},
+		"encrypted_vault":  encVault,
+		"gpg_home_archive": base64.StdEncoding.EncodeToString(tarBuf.Bytes()),
+	}
+	payloadBytes, err := json.Marshal(legPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedPayload, err := crypto.EncryptWithAAD(dataKey, payloadBytes, envAAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]any{
+		"version":                  2,
+		"username":                 username,
+		"exported_at":              time.Now().UTC(),
+		"data_key_by_password":     wrapLegacy(password, dataKey),
+		"data_key_by_recovery_key": wrapLegacy(offlineKey, dataKey),
+		"payload":                  sealedPayload,
+	}
+	envBytes, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "legacy-no-totp.gpgvault")
+	if err := os.WriteFile(outPath, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return outPath
+}
+
+// TestTOTPEnrollmentDisplayAndScrubRegressions covers CODEX-C-01, CODEX-C-02, and CODEX-A-06 UI:
+//   - Offline vault recovery shows new TOTP secret + QR bitmap in RecoveryOutputModal and scrubs on Done/Lock
+//   - Offline backup restore shows new TOTP secret + QR bitmap in RecoveryOutputModal and scrubs on Lock
+//   - Legacy .gpgvault migration without TOTP shows new TOTP secret + QR bitmap and scrubs on Done/Lock
+func TestTOTPEnrollmentDisplayAndScrubRegressions(t *testing.T) {
+	// 1. Offline vault recovery (CODEX-C-01).
+	{
+		a, _, _, initRes, _ := initTestVaultWithKey(t, nil)
+		tt := mui.NewTester(a.Render, 1280, 820)
+		tt.Frame()
+
+		// Perform offline recovery #1 -> assert displayed -> Done clears all 3 TOTP signals.
+		a.modalOfflineRecOpen.Set(true)
+		tt.Frame()
+		_ = tt.Click("Offline Recovery Key")
+		tt.Type(initRes.OfflineRecoveryKey)
+		_ = tt.Click("New Master Password")
+		tt.Type("Recovered-Pass-One-2026!")
+		_ = tt.Click("Confirm New Master Password")
+		tt.Type("Recovered-Pass-One-2026!")
+		if err := tt.Click("Recover Vault"); err != nil {
+			t.Fatalf("submit OfflineRecovery #1: %v", err)
+		}
+		tt.Frame()
+
+		sec1 := a.recoveryOutTOTPSecret.Peek()
+		url1 := a.recoveryOutTOTPURL.Peek()
+		bmp1 := a.recoveryOutTOTPBitmap.Peek()
+		rotatedOffKey := a.recoveryOutOffline.Peek()
+		if !a.modalRecoveryOutOpen.Peek() || sec1 == "" || url1 == "" || bmp1 == nil {
+			t.Fatalf("CODEX-C-01: offline recovery must populate TOTP secret/url/QR; open=%t sec=%q url=%q bmpNil=%t",
+				a.modalRecoveryOutOpen.Peek(), sec1, url1, bmp1 == nil)
+		}
+		if !tt.HasText("TOTP Base32 Secret") || !tt.HasText(sec1) {
+			t.Fatalf("CODEX-C-01: RecoveryOutputModal must render new TOTP secret %q, texts=%v", sec1, tt.Texts())
+		}
+		if err := tt.Click("Done"); err != nil {
+			t.Fatalf("click Done after OfflineRecovery #1: %v", err)
+		}
+		tt.Frame()
+		if a.recoveryOutTOTPSecret.Peek() != "" || a.recoveryOutTOTPURL.Peek() != "" || a.recoveryOutTOTPBitmap.Peek() != nil {
+			t.Fatalf("Done must scrub recoveryOutTOTP* signals: sec=%q url=%q bmpNil=%t",
+				a.recoveryOutTOTPSecret.Peek(), a.recoveryOutTOTPURL.Peek(), a.recoveryOutTOTPBitmap.Peek() == nil)
+		}
+
+		// Perform offline recovery #2 with rotated offline key -> verify LockNow scrubs all 3.
+		a.modalOfflineRecOpen.Set(true)
+		tt.Frame()
+		_ = tt.Click("Offline Recovery Key")
+		tt.Type(rotatedOffKey)
+		_ = tt.Click("New Master Password")
+		tt.Type("Recovered-Pass-Two-2026!")
+		_ = tt.Click("Confirm New Master Password")
+		tt.Type("Recovered-Pass-Two-2026!")
+		if err := tt.Click("Recover Vault"); err != nil {
+			t.Fatalf("submit OfflineRecovery #2: %v", err)
+		}
+		tt.Frame()
+		if a.recoveryOutTOTPSecret.Peek() == "" || a.recoveryOutTOTPURL.Peek() == "" || a.recoveryOutTOTPBitmap.Peek() == nil {
+			t.Fatal("expected recoveryOutTOTP* populated before LockNow")
+		}
+		a.LockNow()
+		tt.Frame()
+		if a.modalRecoveryOutOpen.Peek() || a.recoveryOutTOTPSecret.Peek() != "" || a.recoveryOutTOTPURL.Peek() != "" || a.recoveryOutTOTPBitmap.Peek() != nil {
+			t.Fatal("LockNow must close RecoveryOutputModal and scrub all recoveryOutTOTP* signals")
+		}
+		assertNoReactivityBugs(t, tt)
+	}
+
+	// 2. Offline backup restore (CODEX-C-02).
+	{
+		a, svc, _, initRes, _ := initTestVaultWithKey(t, nil)
+		dir := t.TempDir()
+		backupPath := filepath.Join(dir, "offline-restore.mygogpg")
+		code, err := totp.GenerateCode(initRes.TOTPSecret, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("totp.GenerateCode: %v", err)
+		}
+		if _, err := svc.ExportBackup("Strong-Test-Password-2026!", code, initRes.OfflineRecoveryKey, backupPath, true); err != nil {
+			t.Fatalf("ExportBackup: %v", err)
+		}
+
+		tt := mui.NewTester(a.Render, 1280, 820)
+		a.route.Set("backup")
+		a.backupRestorePath.Set(backupPath)
+		a.backupRestoreMode.Set(string(backup.ModeOfflineRoot))
+		a.backupRestoreOffKey.Set(initRes.OfflineRecoveryKey)
+		a.backupRestoreNewPwd.Set("Restored-Pass-2026!")
+		a.restoreForceOverwrite.Set(true)
+		tt.Frame()
+
+		if err := tt.Click("Restore Backup"); err != nil {
+			t.Fatalf("click Restore Backup: %v", err)
+		}
+		tt.Frame()
+
+		sec := a.recoveryOutTOTPSecret.Peek()
+		url := a.recoveryOutTOTPURL.Peek()
+		bmp := a.recoveryOutTOTPBitmap.Peek()
+		if !a.modalRecoveryOutOpen.Peek() || sec == "" || url == "" || bmp == nil {
+			t.Fatalf("CODEX-C-02: offline backup restore must open RecoveryOutputModal with TOTP secret/url/QR; open=%t sec=%q url=%q bmpNil=%t",
+				a.modalRecoveryOutOpen.Peek(), sec, url, bmp == nil)
+		}
+		if !tt.HasText("TOTP Base32 Secret") || !tt.HasText(sec) {
+			t.Fatalf("CODEX-C-02: RecoveryOutputModal must display restored TOTP secret %q, texts=%v", sec, tt.Texts())
+		}
+
+		a.LockNow()
+		tt.Frame()
+		if a.modalRecoveryOutOpen.Peek() || a.recoveryOutTOTPSecret.Peek() != "" || a.recoveryOutTOTPURL.Peek() != "" || a.recoveryOutTOTPBitmap.Peek() != nil {
+			t.Fatal("LockNow must scrub all recoveryOutTOTP* signals after offline backup restore")
+		}
+		assertNoReactivityBugs(t, tt)
+	}
+
+	// 3. Legacy .gpgvault migration without TOTP (CODEX-A-06 UI).
+	{
+		legacyPath := buildLegacyGPGVaultWithoutTOTP(t, "legacyuser", "Old-Legacy-Pass-2026!", "OFFLINE-LEGACY-KEY-123456")
+		a, _, _ := newTestApp(t, nil, "en-US")
+		tt := mui.NewTester(a.Render, 1280, 820)
+		tt.Frame()
+
+		// First migration -> assert TOTP secret & QR bitmap displayed -> Done clears both.
+		a.modalMigrateOpen.Set(true)
+		tt.Frame()
+		if err := tt.Click("Legacy .gpgvault Path"); err != nil {
+			t.Fatalf("click legacy path: %v", err)
+		}
+		tt.Type(legacyPath)
+		if err := tt.Click("Legacy Vault Password"); err != nil {
+			t.Fatalf("click legacy pass: %v", err)
+		}
+		tt.Type("Old-Legacy-Pass-2026!")
+		if err := tt.Click("New Vault Master Password"); err != nil {
+			t.Fatalf("click new master pass: %v", err)
+		}
+		tt.Type("New-Migrated-Pass-2026!")
+		if err := tt.Click("Start Safe Migration"); err != nil {
+			t.Fatalf("click Start Safe Migration #1: %v", err)
+		}
+		tt.Frame()
+
+		res := a.migrateResult.Peek()
+		bmp := a.migrateQRBitmap.Peek()
+		if res == nil || res.NewTOTPSecret == "" || res.NewTOTPURL == "" || bmp == nil {
+			t.Fatalf("CODEX-A-06: migration without TOTP must populate NewTOTPSecret/NewTOTPURL/migrateQRBitmap; res=%+v bmpNil=%t",
+				res, bmp == nil)
+		}
+		if !tt.HasText("TOTP Base32 Secret") || !tt.HasText(res.NewTOTPSecret) {
+			t.Fatalf("CODEX-A-06: MigrateGPGToolsModal must render NewTOTPSecret %q, texts=%v", res.NewTOTPSecret, tt.Texts())
+		}
+		if err := tt.Click("Done"); err != nil {
+			t.Fatalf("click Done on MigrateGPGToolsModal: %v", err)
+		}
+		tt.Frame()
+		if a.migrateResult.Peek() != nil || a.migrateQRBitmap.Peek() != nil || a.modalMigrateOpen.Peek() {
+			t.Fatalf("Done must clear migrateResult and migrateQRBitmap: resNil=%t bmpNil=%t open=%t",
+				a.migrateResult.Peek() == nil, a.migrateQRBitmap.Peek() == nil, a.modalMigrateOpen.Peek())
+		}
+
+		// Second migration (force overwrite) -> verify LockNow scrubs migrateQRBitmap & migrateResult.
+		a.modalMigrateOpen.Set(true)
+		tt.Frame()
+		if err := tt.Click("Legacy .gpgvault Path"); err != nil {
+			t.Fatalf("click legacy path #2: %v", err)
+		}
+		tt.Type(legacyPath)
+		if err := tt.Click("Legacy Vault Password"); err != nil {
+			t.Fatalf("click legacy pass #2: %v", err)
+		}
+		tt.Type("Old-Legacy-Pass-2026!")
+		if err := tt.Click("New Vault Master Password"); err != nil {
+			t.Fatalf("click new master pass #2: %v", err)
+		}
+		tt.Type("New-Migrated-Pass-2026!")
+		if err := tt.Click("Overwrite existing initialized vault in active profile"); err != nil {
+			t.Fatalf("click force overwrite #2: %v", err)
+		}
+		if err := tt.Click("Start Safe Migration"); err != nil {
+			t.Fatalf("click Start Safe Migration #2: %v", err)
+		}
+		tt.Frame()
+		if a.migrateResult.Peek() == nil || a.migrateQRBitmap.Peek() == nil {
+			t.Fatal("expected migrateResult and migrateQRBitmap populated before LockNow")
+		}
+		a.LockNow()
+		tt.Frame()
+		if a.modalMigrateOpen.Peek() || a.migrateResult.Peek() != nil || a.migrateQRBitmap.Peek() != nil {
+			t.Fatal("LockNow must close MigrateGPGToolsModal and scrub migrateResult + migrateQRBitmap")
+		}
+		assertNoReactivityBugs(t, tt)
+	}
 }

@@ -58,7 +58,10 @@ const (
 	fido2RPName = "mygo-gpg"
 )
 
-var errCTAP2PINInvalid = errors.New("FIDO2 ClientPIN is incorrect")
+var (
+	errCTAP2PINInvalid    = errors.New("FIDO2 ClientPIN is incorrect")
+	errCTAP2NoCredentials = errors.New("FIDO2 credential not recognized by attached security key")
+)
 
 // HIDDevice represents an open raw 64-byte CTAPHID transport (real /dev/hidraw or test simulator).
 type HIDDevice interface {
@@ -71,6 +74,13 @@ type HIDDevice interface {
 type HIDOpener interface {
 	Probe() (available bool, reason string)
 	Open(ctx context.Context) (HIDDevice, error)
+}
+
+// MultiHIDOpener optionally enumerates all attached FIDO2 CTAP2 authenticators so Unlock
+// can skip keys that do not recognize the slot credential (CTAP2_ERR_NO_CREDENTIALS).
+type MultiHIDOpener interface {
+	HIDOpener
+	Enumerate(ctx context.Context) ([]func(context.Context) (HIDDevice, error), error)
 }
 
 // FIDO2PINProvider supplies a user PIN for PIN-only CTAP2 authenticators that lack built-in UV.
@@ -217,12 +227,59 @@ func (p *FIDO2Provider) Unlock(ctx context.Context, vaultID string, keyEpoch uin
 		return nil, errors.New("invalid 32-byte hmac-secret salt in slot")
 	}
 
+	if multi, ok := p.opener.(MultiHIDOpener); ok {
+		openFns, err := multi.Enumerate(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
+		}
+		if len(openFns) == 0 {
+			return nil, fmt.Errorf("%w: no FIDO2 device found", ErrProviderUnavailable)
+		}
+		var lastErr error
+		var openedAny bool
+		for _, openFn := range openFns {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			dev, err := openFn(ctx)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			openedAny = true
+			rootKey, err := p.unlockWithDevice(ctx, dev, vaultID, keyEpoch, slot, credID, salt)
+			_ = dev.Close()
+			if err == nil {
+				return rootKey, nil
+			}
+			if errors.Is(err, ErrUserCanceled) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			if errors.Is(err, errCTAP2NoCredentials) {
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+		if !openedAny && lastErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, lastErr)
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errCTAP2NoCredentials
+	}
+
 	dev, err := p.opener.Open(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
 	}
 	defer func() { _ = dev.Close() }()
 
+	return p.unlockWithDevice(ctx, dev, vaultID, keyEpoch, slot, credID, salt)
+}
+
+func (p *FIDO2Provider) unlockWithDevice(ctx context.Context, dev HIDDevice, vaultID string, keyEpoch uint64, slot HardwareSlot, credID, salt []byte) ([]byte, error) {
 	cid, err := ctaphidInit(ctx, dev)
 	if err != nil {
 		return nil, err
@@ -422,7 +479,7 @@ func mapCTAP2Status(status byte) error {
 	case ctap2StatusPINRequired:
 		return errors.New("FIDO2 authenticator requires a PIN or built-in user verification")
 	case ctap2StatusNoCredentials:
-		return errors.New("FIDO2 credential not recognized by attached security key")
+		return errCTAP2NoCredentials
 	case ctap2StatusUPRequired:
 		return errors.New("FIDO2 authenticator requires user presence touch")
 	case ctap2StatusUVBlocked:

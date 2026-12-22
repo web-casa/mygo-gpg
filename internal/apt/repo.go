@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
@@ -210,6 +211,9 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 			}
 			targetHashes[targetPath] = srcHash
 		} else {
+			if _, err := ensurePathWithinRootNoSymlink(repoRoot, absSrc); err != nil {
+				return nil, err
+			}
 			inHash, _, err := fsutil.HashFileSHA256(absSrc)
 			if err != nil {
 				return nil, err
@@ -483,8 +487,10 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 		layout = LayoutStandard
 		releaseDir = filepath.Join(absRoot, "dists", suite)
 	} else {
-		// Auto-detect: if Release does not exist at root, inspect dists/<single-suite>.
-		if _, err := os.Lstat(filepath.Join(absRoot, "Release")); errors.Is(err, os.ErrNotExist) {
+		// Auto-detect: if neither Release nor InRelease exists at root, inspect dists/<single-suite>.
+		_, relStatErr := os.Lstat(filepath.Join(absRoot, "Release"))
+		_, inRelStatErr := os.Lstat(filepath.Join(absRoot, "InRelease"))
+		if errors.Is(relStatErr, os.ErrNotExist) && errors.Is(inRelStatErr, os.ErrNotExist) {
 			distsEntries, readErr := os.ReadDir(filepath.Join(absRoot, "dists"))
 			if readErr == nil {
 				var suites []string
@@ -512,15 +518,20 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 		ValidUntilOK: true,
 	}
 
-	releaseBytes, err := readFileWithinRoot(absRoot, filepath.Join(releaseDir, "Release"), 16<<20)
-	if err != nil {
-		res.Status = "FAILED"
-		res.Error = fmt.Sprintf("read Release: %v", err)
-		return res, nil
-	}
-
+	releaseBytes, relErr := readFileWithinRoot(absRoot, filepath.Join(releaseDir, "Release"), 16<<20)
 	inReleaseBytes, inErr := readFileWithinRoot(absRoot, filepath.Join(releaseDir, "InRelease"), 16<<20)
 	releaseGPGBytes, gpgErr := readFileWithinRoot(absRoot, filepath.Join(releaseDir, "Release.gpg"), 1<<20)
+
+	inReleaseOnly := false
+	if relErr != nil {
+		if errors.Is(relErr, os.ErrNotExist) && inErr == nil {
+			inReleaseOnly = true
+		} else {
+			res.Status = "FAILED"
+			res.Error = fmt.Sprintf("read Release: %v", relErr)
+			return res, nil
+		}
+	}
 	if inErr != nil && gpgErr != nil {
 		res.Status = "FAILED"
 		res.Error = "neither InRelease nor Release.gpg is present"
@@ -534,7 +545,18 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 			return nil, err
 		}
 		res.InReleaseSig = &clearRes.VerifySignatureResult
-		if clearRes.Valid {
+		if inReleaseOnly {
+			if clearRes.Valid {
+				block, _ := clearsign.Decode(bytes.TrimLeft(inReleaseBytes, "\r\n"))
+				if block == nil {
+					res.InReleaseSig.Valid = false
+					res.InReleaseSig.Status = "FAILED"
+					res.InReleaseSig.Error = "failed to decode InRelease cleartext body"
+				} else {
+					releaseBytes = block.Plaintext
+				}
+			}
+		} else if clearRes.Valid {
 			normClear := strings.ReplaceAll(clearRes.Plaintext, "\r\n", "\n")
 			normRel := strings.ReplaceAll(string(releaseBytes), "\r\n", "\n")
 			if strings.TrimRight(normClear, "\n") != strings.TrimRight(normRel, "\n") {
@@ -545,7 +567,7 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 		}
 		sigStatuses = append(sigStatuses, res.InReleaseSig.Status)
 	}
-	if gpgErr == nil {
+	if gpgErr == nil && (!inReleaseOnly || (res.InReleaseSig != nil && res.InReleaseSig.Valid)) {
 		detRes, err := pgp.VerifyDetached(bytes.NewReader(releaseBytes), bytes.NewReader(releaseGPGBytes), keyring)
 		if err != nil {
 			return nil, err
@@ -675,7 +697,7 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 			dirKeys = append(dirKeys, k)
 		}
 		sort.Strings(dirKeys)
-		checkedDebs := make(map[string]bool)
+		checkedDebs := make(map[string]verifiedDebMeta)
 		for _, dk := range dirKeys {
 			chosen := pickPreferredIndex(byDir[dk])
 			count, err := verifyPackagesDebs(absRoot, chosen.path, chosen.format, checkedDebs)
@@ -691,6 +713,11 @@ func VerifyRepo(repoRoot, suite string, keyring openpgp.EntityList, verifyDebs b
 	res.Valid = true
 	res.Status = "OK"
 	return res, nil
+}
+
+type verifiedDebMeta struct {
+	size   int64
+	sha256 string
 }
 
 type pkgIndexSource struct {
@@ -709,7 +736,7 @@ func pickPreferredIndex(list []pkgIndexSource) pkgIndexSource {
 	return best
 }
 
-func verifyPackagesDebs(repoRoot, packagesPath, format string, seen map[string]bool) (int, error) {
+func verifyPackagesDebs(repoRoot, packagesPath, format string, seen map[string]verifiedDebMeta) (int, error) {
 	raw, err := readFileWithinRoot(repoRoot, packagesPath, 32<<20)
 	if err != nil {
 		return 0, err
@@ -771,9 +798,6 @@ func verifyPackagesDebs(repoRoot, packagesPath, format string, seen map[string]b
 		if rel == "" || expectedHash == "" || expectedSizeStr == "" {
 			return checked, fmt.Errorf("apt Packages stanza missing Filename/Size/SHA256 in %s", packagesPath)
 		}
-		if seen[rel] {
-			continue
-		}
 		cleanRel, skip, err := fsutil.ValidateArchiveEntryPath(rel, 16)
 		if err != nil || skip {
 			return checked, fmt.Errorf("unsafe deb Filename %q in Packages", rel)
@@ -782,6 +806,12 @@ func verifyPackagesDebs(repoRoot, packagesPath, format string, seen map[string]b
 		if err != nil {
 			return checked, fmt.Errorf("invalid Size %q for %s", expectedSizeStr, rel)
 		}
+		if meta, ok := seen[cleanRel]; ok {
+			if expectedSize != meta.size || !strings.EqualFold(expectedHash, meta.sha256) {
+				return checked, fmt.Errorf("conflicting metadata for duplicate package path %s", cleanRel)
+			}
+			continue
+		}
 		gotHash, gotSize, err := hashFileWithinRoot(repoRoot, filepath.Join(repoRoot, cleanRel))
 		if err != nil {
 			return checked, fmt.Errorf("verify deb %s: %w", rel, err)
@@ -789,7 +819,7 @@ func verifyPackagesDebs(repoRoot, packagesPath, format string, seen map[string]b
 		if gotSize != expectedSize || !strings.EqualFold(gotHash, expectedHash) {
 			return checked, fmt.Errorf("deb %s SHA-256/size mismatch", rel)
 		}
-		seen[rel] = true
+		seen[cleanRel] = verifiedDebMeta{size: expectedSize, sha256: strings.ToLower(expectedHash)}
 		checked++
 	}
 	return checked, nil

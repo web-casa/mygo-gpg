@@ -625,21 +625,30 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 		return entity, sk.PrivateKey, *rec, nil
 	}
 
-	// Prefer newest active signing subkey.
-	var candidates []openpgp.Subkey
-	for _, sk := range entity.Subkeys {
+	// Prefer newest active signing subkey; on same-second ties prefer the later-added subkey.
+	type indexedSubkey struct {
+		sk  openpgp.Subkey
+		idx int
+	}
+	var candidates []indexedSubkey
+	for i, sk := range entity.Subkeys {
 		if sk.PrivateKey == nil || sk.Revoked(now) || subkeyExpired(sk, now) {
 			continue
 		}
 		if sk.Sig != nil && sk.Sig.FlagSign {
-			candidates = append(candidates, sk)
+			candidates = append(candidates, indexedSubkey{sk: sk, idx: i})
 		}
 	}
 	if len(candidates) > 0 {
 		sort.SliceStable(candidates, func(i, j int) bool {
-			return candidates[i].PublicKey.CreationTime.After(candidates[j].PublicKey.CreationTime)
+			ti := candidates[i].sk.PublicKey.CreationTime
+			tj := candidates[j].sk.PublicKey.CreationTime
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			return candidates[i].idx > candidates[j].idx
 		})
-		return entity, candidates[0].PrivateKey, *rec, nil
+		return entity, candidates[0].sk.PrivateKey, *rec, nil
 	}
 
 	// Fallback to primary key only if it itself has signing capability.

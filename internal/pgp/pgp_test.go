@@ -1369,3 +1369,206 @@ func TestKeyHelpersAndCancellationEdgeCases(t *testing.T) {
 		t.Error("expected error for missing subkey")
 	}
 }
+
+func TestCodexDomainBRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Helper keys: Alice (recipient/untrusted signer), Bob (trusted verifier), Carol (other).
+	aliceRec, _, err := GenerateKey(GenerateOptions{Name: "Alice", Email: "alice@example.com", Preset: PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobRec, _, err := GenerateKey(GenerateOptions{Name: "Bob", Email: "bob@example.com", Preset: PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceEnt, err := DecodeRecord(*aliceRec, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobEnt, err := DecodeRecord(*bobRec, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobPub, err := DecodeRecordPublic(*bobRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// CODEX-B-01: DecryptText MUST enforce RequireValidSignature (unsigned and invalid signatures).
+	unsignedCT, err := EncryptText(ctx, "secret-unsigned", EncryptOptions{
+		Recipients: []*openpgp.Entity{aliceEnt},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := DecryptText(ctx, []byte(unsignedCT), DecryptOptions{
+		KeyRing:               openpgp.EntityList{aliceEnt},
+		RequireValidSignature: true,
+	}); err == nil || err.Error() != "decrypted file is unsigned, but valid signature is required" {
+		t.Fatalf("CODEX-B-01 unsigned DecryptText: expected exact unsigned error, got %v", err)
+	}
+
+	// CODEX-B-02: Decryption key in KeyRing MUST NOT impersonate a trusted key absent from VerifyKeyRing.
+	selfSignedCT, err := EncryptText(ctx, "self-signed-msg", EncryptOptions{
+		Recipients: []*openpgp.Entity{aliceEnt},
+		Signer:     aliceEnt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, res, err := DecryptText(ctx, []byte(selfSignedCT), DecryptOptions{
+		KeyRing:       openpgp.EntityList{aliceEnt},
+		VerifyKeyRing: openpgp.EntityList{bobPub},
+	})
+	if err != nil {
+		t.Fatalf("CODEX-B-02 non-required verify decrypt should succeed: %v", err)
+	}
+	if plain != "self-signed-msg" || !res.IsSigned || res.SignatureValid || res.SignatureError != "signer key is not in trusted verification keyring" {
+		t.Fatalf("CODEX-B-02 unexpected result: plain=%q res=%+v", plain, res)
+	}
+	if _, _, err := DecryptText(ctx, []byte(selfSignedCT), DecryptOptions{
+		KeyRing:               openpgp.EntityList{aliceEnt},
+		VerifyKeyRing:         openpgp.EntityList{bobPub},
+		RequireValidSignature: true,
+	}); err == nil || !strings.Contains(err.Error(), "signer key is not in trusted verification keyring") {
+		t.Fatalf("CODEX-B-01+02 expected untrusted signer rejection in DecryptText, got %v", err)
+	}
+	// Signer actually present in VerifyKeyRing MUST verify as valid.
+	bobSignedCT, err := EncryptText(ctx, "trusted-msg", EncryptOptions{
+		Recipients: []*openpgp.Entity{aliceEnt},
+		Signer:     bobEnt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, res, err = DecryptText(ctx, []byte(bobSignedCT), DecryptOptions{
+		KeyRing:               openpgp.EntityList{aliceEnt},
+		VerifyKeyRing:         openpgp.EntityList{bobPub},
+		RequireValidSignature: true,
+	})
+	if err != nil || plain != "trusted-msg" || !res.SignatureValid {
+		t.Fatalf("expected trusted signer to pass VerifyKeyRing check, got plain=%q res=%+v err=%v", plain, res, err)
+	}
+
+	// BONUS-WIN-01: EncryptFile & DecryptFileSafe overwrite existing destination (incl. inputPath == outputPath).
+	tmp := t.TempDir()
+	inPath := filepath.Join(tmp, "data.bin")
+	outPath := filepath.Join(tmp, "data.bin.pgp")
+	if err := os.WriteFile(inPath, []byte("original-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outPath, []byte("stale-ciphertext"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EncryptFile(ctx, inPath, outPath, EncryptOptions{Recipients: []*openpgp.Entity{aliceEnt}}); err != nil {
+		t.Fatalf("EncryptFile overwrite failed: %v", err)
+	}
+	if _, err := DecryptFileSafe(ctx, outPath, inPath, DecryptOptions{KeyRing: openpgp.EntityList{aliceEnt}}); err != nil {
+		t.Fatalf("DecryptFileSafe overwrite failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(inPath)
+	if err != nil || string(gotBytes) != "original-payload" {
+		t.Fatalf("DecryptFileSafe overwrite content mismatch: %q err=%v", string(gotBytes), err)
+	}
+	// In-place overwrite (inputPath == outputPath).
+	if _, err := EncryptFile(ctx, inPath, inPath, EncryptOptions{Recipients: []*openpgp.Entity{aliceEnt}}); err != nil {
+		t.Fatalf("EncryptFile in-place failed: %v", err)
+	}
+	if _, err := DecryptFileSafe(ctx, inPath, inPath, DecryptOptions{KeyRing: openpgp.EntityList{aliceEnt}}); err != nil {
+		t.Fatalf("DecryptFileSafe in-place failed: %v", err)
+	}
+	gotBytes, err = os.ReadFile(inPath)
+	if err != nil || string(gotBytes) != "original-payload" {
+		t.Fatalf("DecryptFileSafe in-place content mismatch: %q err=%v", string(gotBytes), err)
+	}
+
+	// CODEX-B-06 & CODEX-C-08: Same-second signing subkey rotation tie-breaker + EncryptOptions.SignerSubkey.
+	fixedTime := time.Now().UTC().Truncate(time.Second)
+	cfg, err := baseV4Config(PresetEd25519, DefaultSubkeyLifetime, fixedTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dualEnt, err := openpgp.NewEntity("DualSign", "", "dual@example.com", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dualEnt.AddSigningSubkey(cfg); err != nil {
+		t.Fatal(err)
+	}
+	firstSignSK := dualEnt.Subkeys[len(dualEnt.Subkeys)-1].PrivateKey
+	if err := dualEnt.AddSigningSubkey(cfg); err != nil {
+		t.Fatal(err)
+	}
+	secondSignSK := dualEnt.Subkeys[len(dualEnt.Subkeys)-1].PrivateKey
+	if !firstSignSK.CreationTime.Equal(secondSignSK.CreationTime) {
+		t.Fatalf("expected equal CreationTime in test setup: %v vs %v", firstSignSK.CreationTime, secondSignSK.CreationTime)
+	}
+	dualArmor, err := SerializeEntityArmored(dualEnt, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dualRec := StoredKeyRecord{
+		Fingerprint:     FingerprintHex(dualEnt.PrimaryKey),
+		HasSecret:       true,
+		Source:          SourceManaged,
+		Trusted:         true,
+		ArmoredMaterial: dualArmor,
+		AddedAt:         fixedTime,
+		UpdatedAt:       fixedTime,
+	}
+	_, selectedSK, _, err := SelectSigningKey([]StoredKeyRecord{dualRec}, dualRec.Fingerprint, "", "", fixedTime)
+	if err != nil {
+		t.Fatalf("SelectSigningKey failed: %v", err)
+	}
+	wantSecondFpr := FingerprintHex(&secondSignSK.PublicKey)
+	if FingerprintHex(&selectedSK.PublicKey) != wantSecondFpr {
+		t.Fatalf("CODEX-B-06: expected later-added same-second subkey %s, got %s", wantSecondFpr, FingerprintHex(&selectedSK.PublicKey))
+	}
+
+	// CODEX-C-08: Encrypting with SignerSubkey pointing to the FIRST (non-default) signing subkey MUST sign with it.
+	wantFirstFpr := FingerprintHex(&firstSignSK.PublicKey)
+	ctFirstSubkey, err := EncryptText(ctx, "signed-by-first-subkey", EncryptOptions{
+		Recipients:   []*openpgp.Entity{aliceEnt},
+		Signer:       dualEnt,
+		SignerSubkey: firstSignSK,
+	})
+	if err != nil {
+		t.Fatalf("EncryptText with SignerSubkey failed: %v", err)
+	}
+	plain, res, err = DecryptText(ctx, []byte(ctFirstSubkey), DecryptOptions{
+		KeyRing:       openpgp.EntityList{aliceEnt},
+		VerifyKeyRing: openpgp.EntityList{dualEnt},
+	})
+	if err != nil || plain != "signed-by-first-subkey" || !res.SignatureValid {
+		t.Fatalf("CODEX-C-08 decrypt failed: plain=%q res=%+v err=%v", plain, res, err)
+	}
+	if res.SignerFpr != wantFirstFpr {
+		t.Fatalf("CODEX-C-08: expected signature from subkey %s, got %s", wantFirstFpr, res.SignerFpr)
+	}
+	// Passing SignerSubkey for the primary key signs with the primary key.
+	wantPrimaryFpr := FingerprintHex(dualEnt.PrimaryKey)
+	ctPrimary, err := EncryptText(ctx, "signed-by-primary", EncryptOptions{
+		Recipients:   []*openpgp.Entity{aliceEnt},
+		Signer:       dualEnt,
+		SignerSubkey: dualEnt.PrivateKey,
+	})
+	if err != nil {
+		t.Fatalf("EncryptText with primary SignerSubkey failed: %v", err)
+	}
+	_, res, err = DecryptText(ctx, []byte(ctPrimary), DecryptOptions{
+		KeyRing:       openpgp.EntityList{aliceEnt},
+		VerifyKeyRing: openpgp.EntityList{dualEnt},
+	})
+	if err != nil || !res.SignatureValid || res.SignerFpr != wantPrimaryFpr {
+		t.Fatalf("CODEX-C-08 primary signer mismatch: want %s got res=%+v err=%v", wantPrimaryFpr, res, err)
+	}
+	// Passing a SignerSubkey not belonging to Signer MUST return an error.
+	if _, err := EncryptText(ctx, "bad-subkey", EncryptOptions{
+		Recipients:   []*openpgp.Entity{aliceEnt},
+		Signer:       dualEnt,
+		SignerSubkey: bobEnt.PrivateKey,
+	}); err == nil {
+		t.Fatal("CODEX-C-08 expected error when SignerSubkey is not on Signer")
+	}
+}

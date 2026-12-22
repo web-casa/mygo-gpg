@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/spf13/cobra"
 	"github.com/web-casa/mygo-gpg/internal/app"
 	"github.com/web-casa/mygo-gpg/internal/apt"
@@ -340,7 +342,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 	{
 		var pubKeyFiles []string
 		var keyFile, passFile, subkeyID, outPath string
-		var armorOut, compressOut bool
+		var signOut, armorOut, compressOut bool
 		encCmd := &cobra.Command{
 			Use:   "encrypt <file>",
 			Short: "Encrypt a file to recipient public key(s) in headless CI mode",
@@ -351,12 +353,14 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 					return rc.emitFail(nil, err, nil)
 				}
 				var signer *openpgp.Entity
-				if keyFile != "" {
+				var signerSubkey *packet.PrivateKey
+				if signOut || strings.TrimSpace(keyFile) != "" || strings.TrimSpace(passFile) != "" || strings.TrimSpace(subkeyID) != "" || strings.TrimSpace(os.Getenv(app.EnvCIKeyFile)) != "" {
 					mat, err := app.LoadCISigningKey(keyFile, passFile, subkeyID)
 					if err != nil {
 						return rc.emitFail(nil, err, nil)
 					}
 					signer = mat.Entity
+					signerSubkey = mat.PrivateKey
 				}
 				dst := outPath
 				if dst == "" {
@@ -367,10 +371,11 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 					}
 				}
 				n, err := pgp.EncryptFile(cmd.Context(), args[0], dst, pgp.EncryptOptions{
-					Recipients: recipients,
-					Signer:     signer,
-					Armor:      armorOut,
-					Compress:   compressOut,
+					Recipients:   recipients,
+					Signer:       signer,
+					SignerSubkey: signerSubkey,
+					Armor:        armorOut,
+					Compress:     compressOut,
 				})
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
@@ -381,7 +386,8 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 			},
 		}
 		encCmd.Flags().StringArrayVar(&pubKeyFiles, "pubkey", nil, "Recipient public key file (.asc or .gpg, repeatable)")
-		encCmd.Flags().StringVar(&keyFile, "key-file", "", "Optional 0600 signing key file")
+		encCmd.Flags().BoolVar(&signOut, "sign", false, "Sign encrypted payload using --key-file or MYGO_GPG_CI_KEY_FILE")
+		encCmd.Flags().StringVar(&keyFile, "key-file", "", "Optional 0600 signing key file (or MYGO_GPG_CI_KEY_FILE)")
 		encCmd.Flags().StringVar(&passFile, "passphrase-file", "", "Optional 0600 passphrase file")
 		encCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		encCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output encrypted file path")

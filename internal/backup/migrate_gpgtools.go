@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/web-casa/mygo-gpg/internal/audit"
 	"github.com/web-casa/mygo-gpg/internal/auth"
 	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
@@ -80,6 +81,8 @@ type MigrateGPGToolsResult struct {
 	DroppedUnsafeFiles []string `json:"dropped_unsafe_files,omitempty"`
 	NewRecoveryCodes   []string `json:"new_recovery_codes"`
 	NewOfflineKey      string   `json:"new_offline_recovery_key"`
+	NewTOTPSecret      string   `json:"new_totp_secret,omitempty"`
+	NewTOTPURL         string   `json:"new_totp_url,omitempty"`
 	PreservedTOTP      bool     `json:"preserved_totp"`
 	Warnings           []string `json:"warnings,omitempty"`
 }
@@ -94,10 +97,15 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 	}
 	// Check target store state BEFORE decrypting/extracting so we never silently overwrite an existing vault.
 	keyEpoch := uint64(1)
+	var existingEpoch, existingCommitSeq uint64
+	targetAlreadyInit := false
 	if existingSnap, sErr := opts.TargetStore.ReadSnapshot(); sErr == nil {
 		if !opts.ForceOverwrite {
 			return nil, errors.New("target vault is already initialized; pass --force (or select a new profile) to overwrite")
 		}
+		existingEpoch = existingSnap.State.KeyEpoch
+		existingCommitSeq = existingSnap.Pointer.CommitSeq
+		targetAlreadyInit = true
 		keyEpoch = existingSnap.State.KeyEpoch + 1
 	} else if !errors.Is(sErr, vault.ErrVaultNotInitialized) {
 		return nil, fmt.Errorf("cannot safely inspect target vault before migration: %w", sErr)
@@ -240,12 +248,15 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 
 	totpSecret := legData.TOTPSecret
 	preservedTOTP := totpSecret != ""
+	var newTOTPSecret, newTOTPURL string
 	if totpSecret == "" {
-		sec, _, err := auth.GenerateTOTPSecret("mygo-gpg", legPayload.State.Username)
+		sec, u, err := auth.GenerateTOTPSecret("mygo-gpg", legPayload.State.Username)
 		if err != nil {
 			return nil, err
 		}
 		totpSecret = sec
+		newTOTPSecret = sec
+		newTOTPURL = u
 		warnings = append(warnings, "legacy backup had no TOTP secret; generated a new TOTP secret")
 	}
 
@@ -280,22 +291,50 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 		DefaultSigningKey: defaultSignFpr,
 	}
 
-	snap, err := opts.TargetStore.ReplaceFromRestore(newState, newPayload, freshRootKey)
-	if err != nil {
-		return nil, err
-	}
-
+	// Decode legacy audit log and preserve any existing target audit.log BEFORE committing the
+	// vault so any read/preserve failure aborts cleanly without discarding newly issued credentials.
+	var auditBytes []byte
+	auditPath := opts.TargetStore.AuditPath()
+	var preservedAuditName string
 	if opts.MigrateAuditLog && legPayload.AuditLog != "" {
 		if int64(base64.StdEncoding.DecodedLen(len(legPayload.AuditLog))) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("legacy audit.log exceeds %d byte cap and was skipped", maxAuditBytes))
-		} else if auditBytes, decErr := base64.StdEncoding.DecodeString(legPayload.AuditLog); decErr != nil {
+		} else if decoded, decErr := base64.StdEncoding.DecodeString(legPayload.AuditLog); decErr != nil {
 			warnings = append(warnings, fmt.Sprintf("legacy audit.log could not be decoded (%v) and was skipped", decErr))
-		} else if int64(len(auditBytes)) > maxAuditBytes {
+		} else if int64(len(decoded)) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("legacy audit.log exceeds %d byte cap and was skipped", maxAuditBytes))
 		} else {
-			if _, wErr := fsutil.WriteFileAtomic(opts.TargetStore.AuditPath(), auditBytes, 0o600); wErr != nil {
-				warnings = append(warnings, fmt.Sprintf("could not migrate legacy audit.log: %v", wErr))
+			var pErr error
+			preservedAuditName, pErr = audit.PreserveExisting(auditPath, "pre-migrate", maxAuditBytes)
+			if pErr != nil {
+				return nil, fmt.Errorf("preserve existing audit.log before migration: %w", pErr)
 			}
+			auditBytes = decoded
+		}
+	}
+
+	snap, err := opts.TargetStore.ReplaceFromRestoreWithPolicy(newState, newPayload, freshRootKey, vault.RestoreCommitPolicy{
+		ForceOverwrite:    opts.ForceOverwrite,
+		CheckExpected:     true,
+		ExpectInitialized: targetAlreadyInit,
+		ExpectedKeyEpoch:  existingEpoch,
+		ExpectedCommitSeq: existingCommitSeq,
+	})
+	if err != nil {
+		if preservedAuditName != "" {
+			_ = os.Remove(filepath.Join(filepath.Dir(auditPath), preservedAuditName))
+		}
+		return nil, err
+	}
+
+	if preservedAuditName != "" {
+		warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before migrating legacy audit history", preservedAuditName))
+	}
+	if auditBytes != nil {
+		if syncWarn, wErr := audit.ReplaceLocked(auditPath, auditBytes); wErr != nil {
+			warnings = append(warnings, fmt.Sprintf("could not migrate legacy audit.log: %v", wErr))
+		} else if syncWarn != nil {
+			warnings = append(warnings, fmt.Sprintf("sync audit.log directory after migration: %v", syncWarn))
 		}
 	}
 
@@ -307,6 +346,8 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 		DroppedUnsafeFiles: dropped,
 		NewRecoveryCodes:   newCodes,
 		NewOfflineKey:      newOfflineKey,
+		NewTOTPSecret:      newTOTPSecret,
+		NewTOTPURL:         newTOTPURL,
 		PreservedTOTP:      preservedTOTP,
 		Warnings:           warnings,
 	}, nil

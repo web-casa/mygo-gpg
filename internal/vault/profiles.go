@@ -383,6 +383,11 @@ func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 		}
 		defer func() { _ = unlockVault() }()
 
+		// Snapshot prior index with an independent slice backing array so we can roll back
+		// profiles.json if creating or syncing the deletion tombstone fails.
+		prevIdx := *idx
+		prevIdx.Profiles = append([]VaultProfile(nil), idx.Profiles...)
+
 		// 1. Remove from profiles.json first so a crash never leaves a tombstone blocking an indexed profile.
 		idx.Profiles = append(idx.Profiles[:targetIdx], idx.Profiles[targetIdx+1:]...)
 		if idx.DefaultVaultID == target.ID {
@@ -397,10 +402,22 @@ func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 		}
 
 		// 2. Persist tombstone beside the external lock file so any waiting Store immediately observes ErrVaultDeleted.
-		if tErr := fsutil.WriteSyncedNewFile(tombstonePath, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600); tErr != nil && !errors.Is(tErr, os.ErrExist) {
+		tombstoneCreated := false
+		if tErr := writeTombstoneFn(tombstonePath, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600); tErr != nil && !errors.Is(tErr, os.ErrExist) {
+			if rbErr := ps.saveUnlocked(&prevIdx); rbErr != nil {
+				return fmt.Errorf("write vault deletion tombstone: %w (rollback profiles.json failed: %v)", tErr, rbErr)
+			}
 			return fmt.Errorf("write vault deletion tombstone: %w", tErr)
+		} else if tErr == nil {
+			tombstoneCreated = true
 		}
-		if sErr := platform.SyncDir(filepath.Dir(tombstonePath)); sErr != nil && !errors.Is(sErr, platform.ErrDirSyncUnsupported) {
+		if sErr := syncDirFn(filepath.Dir(tombstonePath)); sErr != nil && !errors.Is(sErr, platform.ErrDirSyncUnsupported) {
+			if tombstoneCreated {
+				_ = os.Remove(tombstonePath)
+			}
+			if rbErr := ps.saveUnlocked(&prevIdx); rbErr != nil {
+				return fmt.Errorf("sync vault deletion tombstone directory: %w (rollback profiles.json failed: %v)", sErr, rbErr)
+			}
 			return fmt.Errorf("sync vault deletion tombstone directory: %w", sErr)
 		}
 

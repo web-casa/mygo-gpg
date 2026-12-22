@@ -198,9 +198,12 @@ type App struct {
 	modalRotateTOTPOpen  *mui.Signal[bool]
 	pendingTOTP          *mui.Signal[*app.PendingTOTPRotation]
 	pendingTOTPBitmap    *mui.Signal[*mui.Bitmap]
-	modalRecoveryOutOpen *mui.Signal[bool]
-	recoveryOutCodes     *mui.Signal[[]string]
-	recoveryOutOffline   *mui.Signal[string]
+	modalRecoveryOutOpen  *mui.Signal[bool]
+	recoveryOutTOTPSecret *mui.Signal[string]
+	recoveryOutTOTPURL    *mui.Signal[string]
+	recoveryOutTOTPBitmap *mui.Signal[*mui.Bitmap]
+	recoveryOutCodes      *mui.Signal[[]string]
+	recoveryOutOffline    *mui.Signal[string]
 	modalOfflineRecOpen  *mui.Signal[bool]
 	modalMigrateOpen     *mui.Signal[bool]
 	migrateResult        *mui.Signal[*backup.MigrateGPGToolsResult]
@@ -337,9 +340,12 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		modalRotateTOTPOpen:  mui.NewSignal(false),
 		pendingTOTP:          mui.NewSignal[*app.PendingTOTPRotation](nil),
 		pendingTOTPBitmap:    mui.NewSignal[*mui.Bitmap](nil),
-		modalRecoveryOutOpen: mui.NewSignal(false),
-		recoveryOutCodes:     mui.NewSignalFunc[[]string](nil, slices.Equal),
-		recoveryOutOffline:   mui.NewSignal(""),
+		modalRecoveryOutOpen:  mui.NewSignal(false),
+		recoveryOutTOTPSecret: mui.NewSignal(""),
+		recoveryOutTOTPURL:    mui.NewSignal(""),
+		recoveryOutTOTPBitmap: mui.NewSignal[*mui.Bitmap](nil),
+		recoveryOutCodes:      mui.NewSignalFunc[[]string](nil, slices.Equal),
+		recoveryOutOffline:    mui.NewSignal(""),
 		modalOfflineRecOpen:  mui.NewSignal(false),
 		modalMigrateOpen:     mui.NewSignal(false),
 		migrateResult:        mui.NewSignal[*backup.MigrateGPGToolsResult](nil),
@@ -770,6 +776,9 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 		a.migrateResult.Set(nil)
 		a.migrateQRBitmap.Set(nil)
 		a.modalRecoveryOutOpen.Set(false)
+		a.recoveryOutTOTPSecret.Set("")
+		a.recoveryOutTOTPURL.Set("")
+		a.recoveryOutTOTPBitmap.Set(nil)
 		a.recoveryOutCodes.Set(nil)
 		a.recoveryOutOffline.Set("")
 	}

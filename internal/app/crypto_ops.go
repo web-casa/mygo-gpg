@@ -347,12 +347,10 @@ func (s *Service) DecryptText(ctx context.Context, ciphertext []byte, keyPassphr
 	var plain string
 	var res *pgp.DecryptResult
 	err := s.withSensitiveSession(ctx, "Decrypt text message", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
-		opts, err := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
-		if err != nil {
-			return err
-		}
+		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		p, r, err := pgp.DecryptText(ctx, ciphertext, opts)
 		if err != nil {
+			err = wrapDecryptError(err, protectedKeyErr)
 			s.auditLog(store, snap.State.Username, "pgp.decrypt_text", "error", map[string]string{"error": err.Error()})
 			return err
 		}
@@ -391,14 +389,12 @@ func (s *Service) DecryptFile(ctx context.Context, inputPath, outputPath, keyPas
 func (s *Service) DecryptFileWithOptions(ctx context.Context, inputPath, outputPath, keyPassphrase, symmetricPassphrase string, requireValidSig bool, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
 	var res *pgp.DecryptResult
 	err := s.withSensitiveSession(ctx, "Decrypt file", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
-		opts, err := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
-		if err != nil {
-			return err
-		}
+		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
 		r, err := pgp.DecryptFileSafe(ctx, inputPath, outputPath, opts)
 		if err != nil {
+			err = wrapDecryptError(err, protectedKeyErr)
 			s.auditLog(store, snap.State.Username, "pgp.decrypt_file", "error", map[string]string{"error": err.Error()})
 			return err
 		}
@@ -432,14 +428,12 @@ func (s *Service) EncryptDirectory(ctx context.Context, srcDir, outputPath strin
 func (s *Service) DecryptDirectory(ctx context.Context, inputPath, targetDir, keyPassphrase, symmetricPassphrase string, requireValidSig bool, onProgress pgp.ProgressFunc) (*pgp.DecryptResult, error) {
 	var res *pgp.DecryptResult
 	err := s.withSensitiveSession(ctx, "Decrypt and extract directory archive", func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload) error {
-		opts, err := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
-		if err != nil {
-			return err
-		}
+		opts, protectedKeyErr := buildDecryptOpts(payload, keyPassphrase, symmetricPassphrase)
 		opts.RequireValidSignature = requireValidSig
 		opts.OnProgress = onProgress
 		r, err := pgp.DecryptDirectorySafe(ctx, inputPath, targetDir, opts, requireValidSig)
 		if err != nil {
+			err = wrapDecryptError(err, protectedKeyErr)
 			s.auditLog(store, snap.State.Username, "pgp.decrypt_dir", "error", map[string]string{"error": err.Error()})
 			return err
 		}
@@ -719,11 +713,12 @@ func buildEncryptOpts(payload *vault.VaultPayload, req EncryptRequest) (pgp.Encr
 		opts.Recipients = recipients
 	}
 	if strings.TrimSpace(req.SignerKey) != "" {
-		ent, _, _, err := pgp.SelectSigningKey(payload.Keys, req.SignerKey, "", req.SignerPassphrase, time.Now().UTC())
+		ent, priv, _, err := pgp.SelectSigningKey(payload.Keys, req.SignerKey, "", req.SignerPassphrase, time.Now().UTC())
 		if err != nil {
 			return opts, err
 		}
 		opts.Signer = ent
+		opts.SignerSubkey = priv
 	}
 	if len(opts.Recipients) == 0 && opts.SymmetricPassphrase == "" {
 		return opts, errors.New("specify at least one recipient key or a symmetric passphrase")
@@ -731,13 +726,40 @@ func buildEncryptOpts(payload *vault.VaultPayload, req EncryptRequest) (pgp.Encr
 	return opts, nil
 }
 
-func buildDecryptOpts(payload *vault.VaultPayload, keyPassphrase, symmetricPassphrase string) (pgp.DecryptOptions, error) {
+func isKeyPassphraseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "requires its independent passphrase") ||
+		strings.Contains(msg, "invalid passphrase for key") ||
+		strings.Contains(msg, "unlock private key") ||
+		strings.Contains(msg, "private key is encrypted")
+}
+
+func wrapDecryptError(err, protectedKeyErr error) error {
+	if err == nil || protectedKeyErr == nil {
+		return err
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "matching decryption key or passphrase is unavailable") ||
+		strings.Contains(msg, "no valid decryption key") {
+		return fmt.Errorf("%w: %w", protectedKeyErr, err)
+	}
+	return err
+}
+
+func buildDecryptOpts(payload *vault.VaultPayload, keyPassphrase, symmetricPassphrase string) (opts pgp.DecryptOptions, protectedKeyErr error) {
 	keyring := make(openpgp.EntityList, 0, len(payload.Keys))
 	for _, rec := range payload.Keys {
 		if rec.HasSecret {
-			if ent, err := pgp.DecodeRecord(rec, keyPassphrase); err == nil {
+			ent, err := pgp.DecodeRecord(rec, keyPassphrase)
+			if err == nil {
 				keyring = append(keyring, ent)
 				continue
+			}
+			if isKeyPassphraseError(err) && protectedKeyErr == nil {
+				protectedKeyErr = err
 			}
 		}
 		if rec.Trusted {
@@ -749,5 +771,5 @@ func buildDecryptOpts(payload *vault.VaultPayload, keyPassphrase, symmetricPassp
 	return pgp.DecryptOptions{
 		KeyRing:             keyring,
 		SymmetricPassphrase: symmetricPassphrase,
-	}, nil
+	}, protectedKeyErr
 }

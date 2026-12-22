@@ -178,8 +178,9 @@ func (a *App) renderBackupView() {
 							if err != nil {
 								return err
 							}
+							qrBmp := decodeTOTPQRBitmap(res.NewTOTPURL)
 							post(func() {
-								hasNewSecrets := len(res.NewRecoveryCodes) > 0 || res.NewOfflineKey != ""
+								hasNewSecrets := len(res.NewRecoveryCodes) > 0 || res.NewOfflineKey != "" || res.NewTOTPSecret != "" || res.NewTOTPURL != ""
 								// RestoreBackup locks the vault on backend; scrub all old UI drafts & clipboard!
 								a.scrubSensitiveUIState(false)
 								msg := fmt.Sprintf("Restored vault %s (%d keys, mode=%s)", res.Username, res.KeyCount, res.Mode)
@@ -188,6 +189,9 @@ func (a *App) renderBackupView() {
 								}
 								a.backupStatusMsg.Set(msg)
 								if hasNewSecrets {
+									a.recoveryOutTOTPSecret.Set(res.NewTOTPSecret)
+									a.recoveryOutTOTPURL.Set(res.NewTOTPURL)
+									a.recoveryOutTOTPBitmap.Set(qrBmp)
 									a.recoveryOutCodes.Set(res.NewRecoveryCodes)
 									a.recoveryOutOffline.Set(res.NewOfflineKey)
 									a.modalRecoveryOutOpen.Set(true)
@@ -234,6 +238,9 @@ func (a *App) renderBackupView() {
 									return err
 								}
 								post(func() {
+									a.recoveryOutTOTPSecret.Set("")
+									a.recoveryOutTOTPURL.Set("")
+									a.recoveryOutTOTPBitmap.Set(nil)
 									a.recoveryOutCodes.Set(codes)
 									a.recoveryOutOffline.Set(offKey)
 									a.modalRecoveryOutOpen.Set(true)

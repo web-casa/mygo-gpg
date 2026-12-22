@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
 )
 
@@ -57,16 +58,32 @@ func LookupPublicKeyByEmail(ctx context.Context, email string, existingSummaries
 		fmt.Sprintf("https://openpgpkey.%s/.well-known/openpgpkey/%s/hu/%s?l=%s", domain, domain, wkdHash, url.QueryEscape(localPart)),
 		fmt.Sprintf("https://%s/.well-known/openpgpkey/hu/%s?l=%s", domain, wkdHash, url.QueryEscape(localPart)),
 	}
-	for _, u := range wkdURLs {
-		if body, err := fetchSafeHTTPS(ctx, client, u); err == nil {
-			return finalizeLookupResult(email, SourceWKD, body, existingSummaries)
-		}
-	}
-
 	// 2. Fallback to keys.openpgp.org VKS API.
 	vksURL := "https://keys.openpgp.org/vks/v1/by-email/" + url.PathEscape(email)
+	return lookupPublicKeyWithEndpoints(ctx, client, email, wkdURLs, vksURL, existingSummaries)
+}
+
+func lookupPublicKeyWithEndpoints(ctx context.Context, client *http.Client, email string, wkdURLs []string, vksURL string, existingSummaries []KeySummary) (*LookupResult, error) {
+	var lastWKDErr error
+	for _, u := range wkdURLs {
+		body, err := fetchSafeHTTPS(ctx, client, u)
+		if err != nil {
+			lastWKDErr = err
+			continue
+		}
+		res, err := finalizeLookupResult(email, SourceWKD, body, existingSummaries)
+		if err != nil {
+			lastWKDErr = err
+			continue
+		}
+		return res, nil
+	}
+
 	body, err := fetchSafeHTTPS(ctx, client, vksURL)
 	if err != nil {
+		if lastWKDErr != nil {
+			return nil, fmt.Errorf("public key lookup for %s failed (wkd: %v; keyserver: %w)", email, lastWKDErr, err)
+		}
 		return nil, fmt.Errorf("public key lookup for %s failed: %w", email, err)
 	}
 	return finalizeLookupResult(email, SourceKeyserver, body, existingSummaries)
@@ -77,24 +94,32 @@ func finalizeLookupResult(email string, source KeySource, raw []byte, existing [
 	if err != nil {
 		return nil, err
 	}
-	rec := records[0]
-	if rec.HasSecret {
-		return nil, errors.New("refusing unexpected secret key returned from remote lookup")
-	}
-	entity, err := DecodeRecordPublic(rec)
-	if err != nil {
-		return nil, err
+	var rec StoredKeyRecord
+	var entity *openpgp.Entity
+	emailMatches := false
+	for i, r := range records {
+		if r.HasSecret {
+			return nil, errors.New("refusing unexpected secret key returned from remote lookup")
+		}
+		ent, err := DecodeRecordPublic(r)
+		if err != nil {
+			return nil, err
+		}
+		matched := false
+		for _, id := range ent.Identities {
+			if strings.EqualFold(strings.TrimSpace(id.UserId.Email), email) {
+				matched = true
+				break
+			}
+		}
+		if i == 0 || (matched && !emailMatches) {
+			rec = r
+			entity = ent
+			emailMatches = matched
+		}
 	}
 	now := time.Now().UTC()
 	summary := SummarizeEntity(entity, rec, now, DefaultExpiryWarnDays)
-
-	emailMatches := false
-	for _, id := range entity.Identities {
-		if strings.EqualFold(strings.TrimSpace(id.UserId.Email), email) {
-			emailMatches = true
-			break
-		}
-	}
 
 	res := &LookupResult{
 		Email:             email,

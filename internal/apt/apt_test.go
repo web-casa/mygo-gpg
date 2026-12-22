@@ -645,7 +645,7 @@ func TestBuildAndVerifyRepoMultiArchMultiVersionTamperAndExpiry(t *testing.T) {
 	_ = xw.Close()
 	xzPath := filepath.Join(expiredRoot, "Packages.xz")
 	_ = os.WriteFile(xzPath, xzBuf.Bytes(), 0o644)
-	if n, err := verifyPackagesDebs(expiredRoot, xzPath, "xz", map[string]bool{}); err != nil || n != 1 {
+	if n, err := verifyPackagesDebs(expiredRoot, xzPath, "xz", map[string]verifiedDebMeta{}); err != nil || n != 1 {
 		t.Fatalf("verifyPackagesDebs(xz) failed: n=%d err=%v", n, err)
 	}
 	var zstBuf bytes.Buffer
@@ -654,10 +654,10 @@ func TestBuildAndVerifyRepoMultiArchMultiVersionTamperAndExpiry(t *testing.T) {
 	_ = zw.Close()
 	zstPath := filepath.Join(expiredRoot, "Packages.zst")
 	_ = os.WriteFile(zstPath, zstBuf.Bytes(), 0o644)
-	if n, err := verifyPackagesDebs(expiredRoot, zstPath, "zst", map[string]bool{}); err != nil || n != 1 {
+	if n, err := verifyPackagesDebs(expiredRoot, zstPath, "zst", map[string]verifiedDebMeta{}); err != nil || n != 1 {
 		t.Fatalf("verifyPackagesDebs(zst) failed: n=%d err=%v", n, err)
 	}
-	if _, err := verifyPackagesDebs(expiredRoot, zstPath, "bz2", map[string]bool{}); err == nil {
+	if _, err := verifyPackagesDebs(expiredRoot, zstPath, "bz2", map[string]verifiedDebMeta{}); err == nil {
 		t.Fatal("expected unsupported Packages format error")
 	}
 
@@ -754,17 +754,17 @@ func TestBuildAndVerifyRepoMultiArchMultiVersionTamperAndExpiry(t *testing.T) {
 	// verifyPackagesDebs error cases: corrupt gz/xz/zst, missing fields, unsafe Filename, invalid Size, mismatched hash.
 	badGz := filepath.Join(expiredRoot, "bad.gz")
 	_ = os.WriteFile(badGz, []byte("not gzip"), 0o644)
-	if _, err := verifyPackagesDebs(expiredRoot, badGz, "gz", map[string]bool{}); err == nil {
+	if _, err := verifyPackagesDebs(expiredRoot, badGz, "gz", map[string]verifiedDebMeta{}); err == nil {
 		t.Error("expected error for corrupt gz Packages")
 	}
 	badXz := filepath.Join(expiredRoot, "bad.xz")
 	_ = os.WriteFile(badXz, []byte("not xz"), 0o644)
-	if _, err := verifyPackagesDebs(expiredRoot, badXz, "xz", map[string]bool{}); err == nil {
+	if _, err := verifyPackagesDebs(expiredRoot, badXz, "xz", map[string]verifiedDebMeta{}); err == nil {
 		t.Error("expected error for corrupt xz Packages")
 	}
 	badZst := filepath.Join(expiredRoot, "bad.zst")
 	_ = os.WriteFile(badZst, []byte("not zst"), 0o644)
-	if _, err := verifyPackagesDebs(expiredRoot, badZst, "zst", map[string]bool{}); err == nil {
+	if _, err := verifyPackagesDebs(expiredRoot, badZst, "zst", map[string]verifiedDebMeta{}); err == nil {
 		t.Error("expected error for corrupt zst Packages")
 	}
 	for name, content := range map[string]string{
@@ -775,7 +775,7 @@ func TestBuildAndVerifyRepoMultiArchMultiVersionTamperAndExpiry(t *testing.T) {
 	} {
 		p := filepath.Join(expiredRoot, "Packages."+name)
 		_ = os.WriteFile(p, []byte(content), 0o644)
-		if _, err := verifyPackagesDebs(expiredRoot, p, "", map[string]bool{}); err == nil {
+		if _, err := verifyPackagesDebs(expiredRoot, p, "", map[string]verifiedDebMeta{}); err == nil {
 			t.Errorf("expected verifyPackagesDebs(%s) to fail", name)
 		}
 	}
@@ -834,5 +834,104 @@ func TestBuildAndVerifyRepoMultiArchMultiVersionTamperAndExpiry(t *testing.T) {
 	_ = os.WriteFile(unsupDataDeb, ar2.Bytes(), 0o644)
 	if _, err := InspectDeb(unsupDataDeb); err == nil {
 		t.Error("expected unsupported data archive error")
+	}
+
+	// CODEX-B-03: duplicate Filename stanzas with conflicting Size/SHA256 MUST fail.
+	conflictPkg := filepath.Join(expiredRoot, "Packages.conflict")
+	pkgInfo, err := InspectDeb(debAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	debBytes, err := os.ReadFile(debAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relDebName := "dup_test.deb"
+	if err := os.WriteFile(filepath.Join(expiredRoot, relDebName), debBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dupSame := fmt.Sprintf("Filename: %s\nSize: %d\nSHA256: %s\n\nFilename: ./%s\nSize: %d\nSHA256: %s\n",
+		relDebName, pkgInfo.Size, pkgInfo.SHA256,
+		relDebName, pkgInfo.Size, strings.ToUpper(pkgInfo.SHA256),
+	)
+	_ = os.WriteFile(conflictPkg, []byte(dupSame), 0o644)
+	if n, err := verifyPackagesDebs(expiredRoot, conflictPkg, "", map[string]verifiedDebMeta{}); err != nil || n != 1 {
+		t.Fatalf("CODEX-B-03 matching duplicates should pass once: n=%d err=%v", n, err)
+	}
+	dupConflictHash := fmt.Sprintf("Filename: %s\nSize: %d\nSHA256: %s\n\nFilename: ./%s\nSize: %d\nSHA256: %s\n",
+		relDebName, pkgInfo.Size, pkgInfo.SHA256,
+		relDebName, pkgInfo.Size, strings.Repeat("0", 64),
+	)
+	_ = os.WriteFile(conflictPkg, []byte(dupConflictHash), 0o644)
+	if _, err := verifyPackagesDebs(expiredRoot, conflictPkg, "", map[string]verifiedDebMeta{}); err == nil || !strings.Contains(err.Error(), "conflicting metadata for duplicate package path") {
+		t.Fatalf("CODEX-B-03 expected conflicting duplicate SHA256 error, got %v", err)
+	}
+	dupConflictSize := fmt.Sprintf("Filename: %s\nSize: %d\nSHA256: %s\n\nFilename: %s\nSize: %d\nSHA256: %s\n",
+		relDebName, pkgInfo.Size, pkgInfo.SHA256,
+		relDebName, pkgInfo.Size+1, pkgInfo.SHA256,
+	)
+	_ = os.WriteFile(conflictPkg, []byte(dupConflictSize), 0o644)
+	if _, err := verifyPackagesDebs(expiredRoot, conflictPkg, "", map[string]verifiedDebMeta{}); err == nil || !strings.Contains(err.Error(), "conflicting metadata for duplicate package path") {
+		t.Fatalf("CODEX-B-03 expected conflicting duplicate Size error, got %v", err)
+	}
+
+	// CODEX-B-04: BuildAndSignRepo with CopyDebsToPool=false MUST reject symlink .deb inside repoRoot.
+	symBuildRoot := filepath.Join(t.TempDir(), "sym-build")
+	_ = os.MkdirAll(symBuildRoot, 0o755)
+	linkPath := filepath.Join(symBuildRoot, "linked.deb")
+	if err := os.Symlink(debAll, linkPath); err == nil {
+		if _, err := BuildAndSignRepo(BuildRepoOptions{
+			RepoRoot:       symBuildRoot,
+			DebSources:     []string{symBuildRoot},
+			Layout:         LayoutFlat,
+			CopyDebsToPool: false,
+		}, priv); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("CODEX-B-04 expected symlink rejection during BuildAndSignRepo, got %v", err)
+		}
+	}
+
+	// CODEX-B-05: InRelease-only repositories (standard and flat) MUST verify cleanly.
+	inRelStdRoot := filepath.Join(t.TempDir(), "inrel-std")
+	stdRes, err := BuildAndSignRepo(BuildRepoOptions{
+		RepoRoot:       inRelStdRoot,
+		DebSources:     []string{debAmd1},
+		Layout:         LayoutStandard,
+		Suite:          "stable",
+		Component:      "main",
+		ValidFor:       24 * time.Hour,
+		CopyDebsToPool: true,
+	}, priv)
+	if err != nil {
+		t.Fatalf("build std repo for InRelease-only test: %v", err)
+	}
+	_ = os.Remove(stdRes.ReleasePath)
+	_ = os.Remove(stdRes.ReleaseGPG)
+	vrStd, err := VerifyRepo(inRelStdRoot, "", kr, true)
+	if err != nil || !vrStd.Valid || vrStd.Status != "OK" || vrStd.Layout != LayoutStandard || vrStd.Suite != "stable" || vrStd.DebChecksCount != 1 {
+		t.Fatalf("CODEX-B-05 standard InRelease-only verify failed: vr=%+v err=%v", vrStd, err)
+	}
+
+	inRelFlatRoot := filepath.Join(t.TempDir(), "inrel-flat")
+	flatRes, err := BuildAndSignRepo(BuildRepoOptions{
+		RepoRoot:       inRelFlatRoot,
+		DebSources:     []string{debAll},
+		Layout:         LayoutFlat,
+		CopyDebsToPool: true,
+	}, priv)
+	if err != nil {
+		t.Fatalf("build flat repo for InRelease-only test: %v", err)
+	}
+	_ = os.Remove(flatRes.ReleasePath)
+	_ = os.Remove(flatRes.ReleaseGPG)
+	vrFlat, err := VerifyRepo(inRelFlatRoot, "", kr, true)
+	if err != nil || !vrFlat.Valid || vrFlat.Status != "OK" || vrFlat.Layout != LayoutFlat || vrFlat.DebChecksCount != 1 {
+		t.Fatalf("CODEX-B-05 flat InRelease-only verify failed: vr=%+v err=%v", vrFlat, err)
+	}
+	// Tampering InRelease body MUST fail verification.
+	inRelRaw, _ := os.ReadFile(flatRes.InReleasePath)
+	tampered := bytes.Replace(inRelRaw, []byte("Packages"), []byte("Packagex"), 1)
+	_ = os.WriteFile(flatRes.InReleasePath, tampered, 0o644)
+	if vrBad, err := VerifyRepo(inRelFlatRoot, "", kr, true); err != nil || vrBad.Valid || vrBad.Status == "OK" {
+		t.Fatalf("CODEX-B-05 tampered InRelease-only should fail: vr=%+v err=%v", vrBad, err)
 	}
 }

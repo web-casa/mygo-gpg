@@ -109,6 +109,24 @@ func TestTOTPReplayGuard(t *testing.T) {
 	if g.CheckAndMark("vault.unlock", secret, "123456", base.Add(5*time.Second)) {
 		t.Fatalf("expected replayed TOTP in same scope and step to be rejected")
 	}
+	// CODEX-A-07: Replay across a 30-second step boundary (t=29s -> t=31s) with the exact same code
+	// MUST be rejected (keyed without wall-clock step to block ±1 step skew replays).
+	stepStart := time.Unix(1700000010, 0).UTC() // 1700000010 % 30 == 0
+	t29 := stepStart.Add(29 * time.Second)
+	t31 := stepStart.Add(31 * time.Second)
+	if t29.Unix()/30 == t31.Unix()/30 {
+		t.Fatalf("test setup error: expected t29 and t31 in distinct 30s steps")
+	}
+	if !g.CheckAndMark("vault.unlock", secret, "246810", t29) {
+		t.Fatalf("expected first TOTP use at t=29s to succeed")
+	}
+	if g.CheckAndMark("vault.unlock", secret, "246810", t31) {
+		t.Fatalf("CODEX-A-07: expected cross-step-boundary TOTP replay (t=29s -> t=31s) to be rejected")
+	}
+	// Also reject replay at exactly 180s boundary (only >180s expires).
+	if g.CheckAndMark("vault.unlock", secret, "246810", t29.Add(180*time.Second)) {
+		t.Fatalf("expected TOTP replay within 180s retention window to be rejected")
+	}
 	// Distinct scope succeeds.
 	if !g.CheckAndMark("backup.export", secret, "123456", base) {
 		t.Fatalf("expected same TOTP in distinct scope to succeed")
@@ -118,7 +136,7 @@ func TestTOTPReplayGuard(t *testing.T) {
 		t.Fatalf("expected empty code to be rejected")
 	}
 	// After 180s retention expires, old entries are cleaned up.
-	later := base.Add(181 * time.Second)
+	later := t29.Add(181 * time.Second)
 	if !g.CheckAndMark("vault.unlock", secret, "123456", later) {
 		t.Fatalf("expected TOTP use after expiry window to succeed")
 	}

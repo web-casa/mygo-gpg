@@ -287,4 +287,83 @@ func TestFinalizeLookupResultAndConflictDetection(t *testing.T) {
 	if _, err := LookupPublicKeyByEmail(canceledCtx, "nobody@example.invalid", existing); err == nil {
 		t.Errorf("expected canceled context lookup to fail")
 	}
+
+	// CODEX-B-07: Multi-entity key material (binary keyring as returned by WKD) MUST prefer
+	// the entity whose UID matches the requested email.
+	otherRec, _, err := GenerateKey(GenerateOptions{Name: "Other", Email: "other@example.com", Preset: PresetEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBin, err := ExportPublicKey(*otherRec, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub1Bin, err := ExportPublicKey(*rec1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	combinedBin := append(append([]byte{}, otherBin...), pub1Bin...)
+
+	resMatched, err := finalizeLookupResult("alice@example.com", SourceWKD, combinedBin, existing)
+	if err != nil {
+		t.Fatalf("CODEX-B-07 multi-entity finalizeLookupResult failed: %v", err)
+	}
+	if !resMatched.EmailMatchesUID || resMatched.Record.Fingerprint != rec1.Fingerprint {
+		t.Fatalf("CODEX-B-07 expected second matching entity %s, got fpr=%s match=%v", rec1.Fingerprint, resMatched.Record.Fingerprint, resMatched.EmailMatchesUID)
+	}
+	// If none match, fall back to records[0] with EmailMatchesUID=false.
+	resFallback, err := finalizeLookupResult("nobody@example.com", SourceWKD, combinedBin, existing)
+	if err != nil {
+		t.Fatalf("CODEX-B-07 fallback finalizeLookupResult failed: %v", err)
+	}
+	if resFallback.EmailMatchesUID || resFallback.Record.Fingerprint != otherRec.Fingerprint {
+		t.Fatalf("CODEX-B-07 expected fallback to records[0] %s with match=false, got fpr=%s match=%v", otherRec.Fingerprint, resFallback.Record.Fingerprint, resFallback.EmailMatchesUID)
+	}
+
+	// CODEX-B-07: WKD returning HTTP 200 with corrupt body MUST fall back to VKS keyserver!
+	vksStatus := http.StatusOK
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wkd-corrupt":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("corrupt-not-openpgp"))
+		case "/vks":
+			w.WriteHeader(vksStatus)
+			if vksStatus == http.StatusOK {
+				_, _ = w.Write(pub1)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	resVKS, err := lookupPublicKeyWithEndpoints(
+		context.Background(),
+		srv.Client(),
+		"alice@example.com",
+		[]string{srv.URL + "/wkd-corrupt"},
+		srv.URL+"/vks",
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CODEX-B-07 expected VKS fallback after corrupt WKD 200, got err=%v", err)
+	}
+	if resVKS.Source != SourceKeyserver || resVKS.Record.Fingerprint != rec1.Fingerprint || !resVKS.EmailMatchesUID {
+		t.Fatalf("CODEX-B-07 unexpected fallback result: %+v", resVKS)
+	}
+
+	// When both WKD (corrupt 200) and VKS (404) fail, error includes both contexts.
+	vksStatus = http.StatusNotFound
+	_, err = lookupPublicKeyWithEndpoints(
+		context.Background(),
+		srv.Client(),
+		"alice@example.com",
+		[]string{srv.URL + "/wkd-corrupt"},
+		srv.URL+"/vks",
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "wkd:") || !strings.Contains(err.Error(), "keyserver:") {
+		t.Fatalf("CODEX-B-07 expected combined wkd+keyserver error, got %v", err)
+	}
 }

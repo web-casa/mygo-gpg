@@ -21,6 +21,21 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/vault"
 )
 
+func decodeTOTPQRBitmap(totpURL string) *mui.Bitmap {
+	if strings.TrimSpace(totpURL) == "" {
+		return nil
+	}
+	pngBytes, err := auth.RenderQRCodePNG(totpURL, 220)
+	if err != nil {
+		return nil
+	}
+	bmp, err := mui.DecodeBitmap(pngBytes)
+	if err != nil {
+		return nil
+	}
+	return bmp
+}
+
 func (a *App) renderModals() {
 	a.renderInitVaultModal()
 	a.renderGenerateKeyModal()
@@ -641,6 +656,9 @@ func (a *App) renderRemoveHWSlotModal() {
 						curPass.Set("")
 						a.modalRemoveHWSlotID.Set("")
 						if newOffKey != "" {
+							a.recoveryOutTOTPSecret.Set("")
+							a.recoveryOutTOTPURL.Set("")
+							a.recoveryOutTOTPBitmap.Set(nil)
 							a.recoveryOutCodes.Set(nil)
 							a.recoveryOutOffline.Set(newOffKey)
 							a.modalRecoveryOutOpen.Set(true)
@@ -741,6 +759,9 @@ func (a *App) renderChangePasswordModal() {
 						newPwd2.Set("")
 						a.modalChangePassOpen.Set(false)
 						if newRecKey != "" {
+							a.recoveryOutTOTPSecret.Set("")
+							a.recoveryOutTOTPURL.Set("")
+							a.recoveryOutTOTPBitmap.Set(nil)
 							a.recoveryOutCodes.Set(nil)
 							a.recoveryOutOffline.Set(newRecKey)
 							a.modalRecoveryOutOpen.Set(true)
@@ -832,6 +853,25 @@ func (a *App) renderRecoveryOutputModal() {
 			mui.Text(a.tr("modal.init.done_warn")).Style(s.FontSize(12), s.Grow(1))
 		})
 		mui.Dynamic(func() {
+			sec := a.recoveryOutTOTPSecret.Get()
+			totpURL := a.recoveryOutTOTPURL.Get()
+			if sec != "" || totpURL != "" {
+				if bmp := a.recoveryOutTOTPBitmap.Get(); bmp != nil {
+					mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
+						mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
+							mui.Image(bmp).Style(s.Width(176), s.Height(176))
+						})
+					})
+				}
+				if sec != "" {
+					uiFormField(a.tr("modal.init.totp_secret"), func() {
+						mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+							mui.Text(sec).Style(stMonoBlock, s.Grow(1)).Selectable()
+							mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(sec) })
+						})
+					})
+				}
+			}
 			if off := a.recoveryOutOffline.Get(); off != "" {
 				uiFormField(a.tr("modal.init.offline_key"), func() {
 					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
@@ -852,6 +892,9 @@ func (a *App) renderRecoveryOutputModal() {
 		})
 		mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
 			mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
+				a.recoveryOutTOTPSecret.Set("")
+				a.recoveryOutTOTPURL.Set("")
+				a.recoveryOutTOTPBitmap.Set(nil)
 				a.recoveryOutCodes.Set(nil)
 				a.recoveryOutOffline.Set("")
 				a.modalRecoveryOutOpen.Set(false)
@@ -905,11 +948,15 @@ func (a *App) renderOfflineRecoveryModal() {
 					if err != nil {
 						return err
 					}
+					qrBmp := decodeTOTPQRBitmap(res.NewTOTPURL)
 					post(func() {
 						offKey.Set("")
 						newPwd1.Set("")
 						newPwd2.Set("")
 						a.modalOfflineRecOpen.Set(false)
+						a.recoveryOutTOTPSecret.Set(res.NewTOTPSecret)
+						a.recoveryOutTOTPURL.Set(res.NewTOTPURL)
+						a.recoveryOutTOTPBitmap.Set(qrBmp)
 						a.recoveryOutCodes.Set(res.NewRecoveryCodes)
 						a.recoveryOutOffline.Set(res.NewRecoveryKey)
 						a.modalRecoveryOutOpen.Set(true)
@@ -950,6 +997,23 @@ func (a *App) renderMigrateGPGToolsModal() {
 						mui.Text(i18n.Tf(a.lang.Get(), "modal.migrate.dropped_warn", len(res.DroppedUnsafeFiles), strings.Join(res.DroppedUnsafeFiles, ", "))).Style(s.FontSize(12), s.Grow(1))
 					})
 				}
+				if res.NewTOTPSecret != "" || res.NewTOTPURL != "" {
+					if bmp := a.migrateQRBitmap.Get(); bmp != nil {
+						mui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
+							mui.Box().Style(s.Padding(8), s.Radius(10), s.Background(s.Hex("#ffffff"))).Children(func() {
+								mui.Image(bmp).Style(s.Width(176), s.Height(176))
+							})
+						})
+					}
+					if res.NewTOTPSecret != "" {
+						uiFormField(a.tr("modal.init.totp_secret"), func() {
+							mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+								mui.Text(res.NewTOTPSecret).Style(stMonoBlock, s.Grow(1)).Selectable()
+								mui.Button(a.tr("common.copy")).OnClick(func() { a.CopyConcealed(res.NewTOTPSecret) })
+							})
+						})
+					}
+				}
 				uiFormField(a.tr("modal.init.offline_key"), func() {
 					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
 						mui.Text(res.NewOfflineKey).Style(stMonoBlock, s.Grow(1)).Selectable()
@@ -966,6 +1030,7 @@ func (a *App) renderMigrateGPGToolsModal() {
 				mui.Row().Style(s.Justify(s.End), s.Width(s.Fill)).Children(func() {
 					mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
 						a.migrateResult.Set(nil)
+						a.migrateQRBitmap.Set(nil)
 						a.modalMigrateOpen.Set(false)
 					})
 				})
@@ -1005,10 +1070,12 @@ func (a *App) renderMigrateGPGToolsModal() {
 						if err != nil {
 							return err
 						}
+						qrBmp := decodeTOTPQRBitmap(res.NewTOTPURL)
 						post(func() {
 							oldPass.Set("")
 							newPass.Set("")
 							a.scrubSensitiveUIState(true)
+							a.migrateQRBitmap.Set(qrBmp)
 							a.migrateResult.Set(res)
 							a.modalMigrateOpen.Set(true)
 						})

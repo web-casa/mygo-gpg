@@ -58,6 +58,32 @@ func (LinuxHIDRAWOpener) Open(ctx context.Context) (HIDDevice, error) {
 	return nil, errors.New("unable to open any FIDO2 hidraw device")
 }
 
+// Enumerate returns lazy openers for all discovered FIDO2 /dev/hidraw devices so Unlock can try each authenticator sequentially.
+func (LinuxHIDRAWOpener) Enumerate(ctx context.Context) ([]func(context.Context) (HIDDevice, error), error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	paths := findLinuxFIDODevices()
+	if len(paths) == 0 {
+		return nil, errors.New("no FIDO2 /dev/hidraw device found")
+	}
+	openers := make([]func(context.Context) (HIDDevice, error), 0, len(paths))
+	for _, p := range paths {
+		devPath := p
+		openers = append(openers, func(openCtx context.Context) (HIDDevice, error) {
+			if openCtx != nil && openCtx.Err() != nil {
+				return nil, openCtx.Err()
+			}
+			fd, err := unix.Open(devPath, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+			if err != nil {
+				return nil, fmt.Errorf("open FIDO2 hidraw device %s: %w", devPath, err)
+			}
+			return &linuxHIDDevice{fd: fd, path: devPath}, nil
+		})
+	}
+	return openers, nil
+}
+
 type linuxHIDDevice struct {
 	fd   int
 	path string

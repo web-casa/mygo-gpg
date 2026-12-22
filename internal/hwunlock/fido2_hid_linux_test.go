@@ -132,6 +132,7 @@ func TestLinuxProvidersSafeWithoutDevicesOrDBus(t *testing.T) {
 		t.Fatalf("expected unavailable Linux Secret Service without DBUS_SESSION_BUS_ADDRESS, got %+v", capInfo)
 	}
 	var opener LinuxHIDRAWOpener
+	var _ MultiHIDOpener = opener
 	_, _ = opener.Probe() // must not panic even when /dev/hidraw has no FIDO keys
 	if dev, err := opener.Open(context.Background()); err == nil {
 		_ = dev.Close()

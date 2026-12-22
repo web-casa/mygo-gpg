@@ -46,6 +46,9 @@ var (
 	ErrInvalidSecondFactor = errors.New("invalid TOTP code or recovery code")
 	ErrSlotNotFound        = errors.New("hardware unlock slot not found")
 	generationNamePattern  = regexp.MustCompile(`^gen-[0-9]{8,}$`)
+	writeJSONAtomicFn      = fsutil.WriteJSONAtomic
+	writeTombstoneFn       = fsutil.WriteSyncedNewFile
+	syncDirFn              = platform.SyncDir
 )
 
 type CurrentPointer struct {
@@ -1316,10 +1319,26 @@ func (s *Store) CommitTOTP(rootKey []byte, expectedCommitSeq uint64, newSecret, 
 	return snap, err
 }
 
+// RestoreCommitPolicy controls atomic on-disk preconditions verified under the vault lock
+// before committing a restored or migrated generation.
+type RestoreCommitPolicy struct {
+	ForceOverwrite    bool
+	ExpectInitialized bool
+	ExpectedKeyEpoch  uint64
+	ExpectedCommitSeq uint64
+	CheckExpected     bool
+}
+
 // ReplaceFromRestore writes a fully-prepared state+payload under rootKey as a new generation
 // (used during backup restore or migration). Refuses to overwrite a corrupted existing vault
 // (only ErrVaultNotInitialized starts at seq 1) and rejects key_epoch downgrades.
 func (s *Store) ReplaceFromRestore(state State, payload VaultPayload, rootKey []byte) (*Snapshot, error) {
+	return s.ReplaceFromRestoreWithPolicy(state, payload, rootKey, RestoreCommitPolicy{ForceOverwrite: true})
+}
+
+// ReplaceFromRestoreWithPolicy atomically validates policy preconditions under the vault lock
+// and writes a fully-prepared state+payload under rootKey as a new generation.
+func (s *Store) ReplaceFromRestoreWithPolicy(newState State, payload VaultPayload, rootKey []byte, policy RestoreCommitPolicy) (*Snapshot, error) {
 	var snap *Snapshot
 	err := s.WithLock(func() error {
 		if err := os.MkdirAll(s.generationsDir(), 0o700); err != nil {
@@ -1329,28 +1348,52 @@ func (s *Store) ReplaceFromRestore(state State, payload VaultPayload, rootKey []
 		purgePrior := false
 		existing, rErr := s.readSnapshotUnlocked()
 		if rErr == nil {
-			if state.KeyEpoch < existing.State.KeyEpoch {
-				return fmt.Errorf("refusing key_epoch downgrade from %d to %d during restore", existing.State.KeyEpoch, state.KeyEpoch)
+			if !policy.ForceOverwrite {
+				return fmt.Errorf("%w: refusing to overwrite without ForceOverwrite", ErrVaultAlreadyExists)
 			}
-			if state.KeyEpoch > existing.State.KeyEpoch {
+			if policy.CheckExpected {
+				if !policy.ExpectInitialized ||
+					existing.State.KeyEpoch != policy.ExpectedKeyEpoch ||
+					existing.Pointer.CommitSeq != policy.ExpectedCommitSeq {
+					return ErrConflict
+				}
+			}
+			if newState.KeyEpoch < existing.State.KeyEpoch {
+				return fmt.Errorf("refusing key_epoch downgrade from %d to %d during restore", existing.State.KeyEpoch, newState.KeyEpoch)
+			}
+			if newState.KeyEpoch > existing.State.KeyEpoch {
 				purgePrior = true
 			}
 			nextSeq = existing.Pointer.CommitSeq + 1
-		} else if !errors.Is(rErr, ErrVaultNotInitialized) {
+		} else if errors.Is(rErr, ErrVaultNotInitialized) {
+			if policy.CheckExpected && policy.ExpectInitialized {
+				return ErrConflict
+			}
+		} else {
 			return fmt.Errorf("cannot safely replace existing vault with unreadable current state: %w", rErr)
 		}
-		state.VaultID = s.vaultID
-		state.SchemaVersion = vaultSchemaVersion
-		state.Settings = sanitizeSettings(state.Settings)
-		if state.Settings.HighSecurityPerOp && !hasHardwareTierSlot(state.HardwareSlots, nil) {
-			state.Settings.HighSecurityPerOp = false
+		newState.VaultID = s.vaultID
+		newState.SchemaVersion = vaultSchemaVersion
+		newState.Settings = sanitizeSettings(newState.Settings)
+		if newState.Settings.HighSecurityPerOp && !hasHardwareTierSlot(newState.HardwareSlots, nil) {
+			newState.Settings.HighSecurityPerOp = false
 		}
-		state.UpdatedAt = time.Now().UTC()
+		newState.UpdatedAt = time.Now().UTC()
 		var err error
-		snap, err = s.commitGenerationUnlocked(nextSeq, state, payload, rootKey, purgePrior)
+		snap, err = s.commitGenerationUnlocked(nextSeq, newState, payload, rootKey, purgePrior)
 		return err
 	})
 	return snap, err
+}
+
+func appendWarning(cur, msg string) string {
+	if msg == "" {
+		return cur
+	}
+	if cur == "" {
+		return msg
+	}
+	return cur + "; " + msg
 }
 
 func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload VaultPayload, rootKey []byte, purgePriorEpochs bool) (*Snapshot, error) {
@@ -1364,22 +1407,6 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 			return nil, fmt.Errorf("refusing to overwrite active CURRENT generation %s", genName)
 		}
 	}
-
-	// If an uncommitted orphan dir with this sequence exists from a previous crash, clear it first.
-	if _, statErr := os.Stat(genDir); statErr == nil {
-		if err := os.RemoveAll(genDir); err != nil {
-			return nil, fmt.Errorf("clean interrupted generation %s: %w", genName, err)
-		}
-	}
-	if err := os.Mkdir(genDir, 0o700); err != nil {
-		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.RemoveAll(genDir)
-		}
-	}()
 
 	now := time.Now().UTC()
 	state.SchemaVersion = vaultSchemaVersion
@@ -1429,6 +1456,49 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 		return nil, err
 	}
 
+	// Enforce reader byte-size limits BEFORE writing generation files or updating CURRENT
+	// so an unreadable generation can never be committed.
+	if int64(len(vaultEncBytes)) > maxVaultFileBytes {
+		return nil, fmt.Errorf("serialized vault.enc exceeds maximum size (%d > %d bytes)", len(vaultEncBytes), maxVaultFileBytes)
+	}
+	if int64(len(stateBytes)) > maxStateFileBytes {
+		return nil, fmt.Errorf("serialized state.json exceeds maximum size (%d > %d bytes)", len(stateBytes), maxStateFileBytes)
+	}
+	if int64(len(indexBytes)) > maxStateFileBytes {
+		return nil, fmt.Errorf("serialized index.json exceeds maximum size (%d > %d bytes)", len(indexBytes), maxStateFileBytes)
+	}
+	if int64(len(manifestBytes)) > maxStateFileBytes {
+		return nil, fmt.Errorf("serialized manifest.json exceeds maximum size (%d > %d bytes)", len(manifestBytes), maxStateFileBytes)
+	}
+
+	// Compute high-water HMAC tag BEFORE replacing CURRENT so tag errors abort cleanly pre-commit.
+	tag, tagErr := computeHighWaterTag(rootKey, s.vaultID, state.KeyEpoch, commitSeq)
+	if tagErr != nil {
+		return nil, fmt.Errorf("compute high-water mark tag: %w", tagErr)
+	}
+	hw := highWaterMark{
+		VaultID:   s.vaultID,
+		KeyEpoch:  state.KeyEpoch,
+		CommitSeq: commitSeq,
+		Tag:       tag,
+	}
+
+	// If an uncommitted orphan dir with this sequence exists from a previous crash, clear it first.
+	if _, statErr := os.Stat(genDir); statErr == nil {
+		if err := os.RemoveAll(genDir); err != nil {
+			return nil, fmt.Errorf("clean interrupted generation %s: %w", genName, err)
+		}
+	}
+	if err := os.Mkdir(genDir, 0o700); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(genDir)
+		}
+	}()
+
 	if err := fsutil.WriteSyncedNewFile(filepath.Join(genDir, "state.json"), stateBytes, 0o600); err != nil {
 		return nil, err
 	}
@@ -1441,10 +1511,10 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 	if err := fsutil.WriteSyncedNewFile(filepath.Join(genDir, "manifest.json"), manifestBytes, 0o600); err != nil {
 		return nil, err
 	}
-	if err := platform.SyncDir(genDir); err != nil && !errors.Is(err, platform.ErrDirSyncUnsupported) {
+	if err := syncDirFn(genDir); err != nil && !errors.Is(err, platform.ErrDirSyncUnsupported) {
 		return nil, err
 	}
-	if err := platform.SyncDir(s.generationsDir()); err != nil && !errors.Is(err, platform.ErrDirSyncUnsupported) {
+	if err := syncDirFn(s.generationsDir()); err != nil && !errors.Is(err, platform.ErrDirSyncUnsupported) {
 		return nil, err
 	}
 
@@ -1456,7 +1526,7 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 		Generation:    genName,
 		UpdatedAt:     now,
 	}
-	syncWarn, err := fsutil.WriteJSONAtomic(s.currentPath(), ptr, 0o600)
+	syncWarn, err := writeJSONAtomicFn(s.currentPath(), ptr, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -1464,30 +1534,25 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 
 	var syncWarnStr string
 	if syncWarn != nil {
-		syncWarnStr = syncWarn.Error()
+		syncWarnStr = appendWarning(syncWarnStr, syncWarn.Error())
 	}
 
-	tag, tagErr := computeHighWaterTag(rootKey, s.vaultID, state.KeyEpoch, commitSeq)
-	if tagErr != nil {
-		return nil, fmt.Errorf("compute high-water mark tag: %w", tagErr)
-	}
-	hw := highWaterMark{
-		VaultID:   s.vaultID,
-		KeyEpoch:  state.KeyEpoch,
-		CommitSeq: commitSeq,
-		Tag:       tag,
-	}
-	if hwWarn, hwErr := fsutil.WriteJSONAtomic(s.highWaterPath(), hw, 0o600); hwErr != nil {
-		return nil, fmt.Errorf("persist high-water mark: %w", hwErr)
-	} else if hwWarn != nil && syncWarnStr == "" {
-		syncWarnStr = hwWarn.Error()
+	// CURRENT is already committed: never discard the committed Snapshot or newly issued
+	// credentials if highwater.json persistence fails; surface the failure via SyncWarning.
+	if hwWarn, hwErr := writeJSONAtomicFn(s.highWaterPath(), hw, 0o600); hwErr != nil {
+		syncWarnStr = appendWarning(syncWarnStr, fmt.Sprintf("persist high-water mark: %v", hwErr))
+	} else if hwWarn != nil {
+		syncWarnStr = appendWarning(syncWarnStr, hwWarn.Error())
 	}
 
-	// Always purge prior key_epoch generations on epoch rotation (security requirement),
-	// and prune normally when directory fsync succeeded or is natively unsupported on the host OS
-	// (e.g. unprivileged Windows NTFS where ReplaceFileAtomic already uses MOVEFILE_WRITE_THROUGH).
-	if syncWarn == nil || errors.Is(syncWarn, platform.ErrDirSyncUnsupported) || purgePriorEpochs {
+	// Only prune prior generations when directory fsync succeeded or is natively unsupported on the
+	// host OS (e.g. unprivileged Windows NTFS where ReplaceFileAtomic already uses MOVEFILE_WRITE_THROUGH).
+	// On a genuine OS directory fsync failure, defer pruning so a crash cannot leave an unsynced
+	// CURRENT pointing to a deleted generation.
+	if syncWarn == nil || errors.Is(syncWarn, platform.ErrDirSyncUnsupported) {
 		s.pruneOldGenerationsUnlocked(genName, purgePriorEpochs)
+	} else {
+		syncWarnStr = appendWarning(syncWarnStr, "deferred pruning prior generations because directory fsync failed")
 	}
 
 	return &Snapshot{

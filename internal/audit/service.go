@@ -5,18 +5,23 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/platform"
 )
 
 const (
-	defaultLimit      = 50
-	maxLimit          = 10000
-	maxAuditLineBytes = 1 << 20 // 1 MiB
+	defaultLimit          = 50
+	maxLimit              = 10000
+	maxAuditLineBytes     = 1 << 20  // 1 MiB
+	defaultMaxAuditBytes  = 32 << 20 // 32 MiB
 )
 
 type Event struct {
@@ -41,14 +46,20 @@ func New(path string) Logger {
 	return Logger{Path: path}
 }
 
-func (l Logger) Append(vaultID, account, action, status string, details map[string]string) error {
-	if err := os.MkdirAll(filepath.Dir(l.Path), 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(l.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+func lockPath(auditPath string) string {
+	return auditPath + ".lock"
+}
+
+func withLock(auditPath string, fn func() error) error {
+	unlock, err := platform.LockFile(lockPath(auditPath))
 	if err != nil {
 		return err
 	}
+	defer func() { _ = unlock() }()
+	return fn()
+}
+
+func (l Logger) Append(vaultID, account, action, status string, details map[string]string) error {
 	payload, err := json.Marshal(Event{
 		Timestamp: time.Now().UTC(),
 		VaultID:   vaultID,
@@ -58,15 +69,105 @@ func (l Logger) Append(vaultID, account, action, status string, details map[stri
 		Details:   details,
 	})
 	if err != nil {
-		_ = f.Close()
 		return err
 	}
-	_, writeErr := f.Write(append(payload, '\n'))
-	closeErr := f.Close()
-	if writeErr != nil {
-		return writeErr
+	return withLock(l.Path, func() error {
+		if err := os.MkdirAll(filepath.Dir(l.Path), 0o700); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(l.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		_, writeErr := f.Write(append(payload, '\n'))
+		closeErr := f.Close()
+		if writeErr != nil {
+			return writeErr
+		}
+		return closeErr
+	})
+}
+
+// PreserveExisting acquires the shared audit advisory lock and, if auditPath exists and is
+// non-empty, copies its contents to a unique timestamped sibling file named
+// "<base>.<backupPrefix>-<UTC-ts>" (with a nanosecond suffix on collision).
+func PreserveExisting(auditPath, backupPrefix string, maxBytes int64) (preservedName string, err error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxAuditBytes
 	}
-	return closeErr
+	err = withLock(auditPath, func() error {
+		var pErr error
+		preservedName, pErr = preserveExistingUnlocked(auditPath, backupPrefix, maxBytes)
+		return pErr
+	})
+	return preservedName, err
+}
+
+func preserveExistingUnlocked(auditPath, backupPrefix string, maxBytes int64) (string, error) {
+	info, statErr := os.Stat(auditPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", statErr
+	}
+	if !info.IsDir() && info.Size() == 0 {
+		return "", nil
+	}
+	prevBytes, rErr := fsutil.ReadFileLimited(auditPath, maxBytes)
+	if rErr != nil {
+		return "", rErr
+	}
+	if strings.TrimSpace(backupPrefix) == "" {
+		backupPrefix = "pre-restore"
+	}
+	dir := filepath.Dir(auditPath)
+	base := filepath.Base(auditPath)
+	stamp := time.Now().UTC().Format("20060102-150405")
+	for attempt := range 32 {
+		name := fmt.Sprintf("%s.%s-%s", base, backupPrefix, stamp)
+		if attempt > 0 {
+			name = fmt.Sprintf("%s.%s-%s-%09d", base, backupPrefix, stamp, time.Now().UTC().Nanosecond()+attempt)
+		}
+		backupPath := filepath.Join(dir, name)
+		wErr := fsutil.WriteSyncedNewFile(backupPath, prevBytes, 0o600)
+		if wErr == nil {
+			if sErr := platform.SyncDir(dir); sErr != nil && !errors.Is(sErr, platform.ErrDirSyncUnsupported) {
+				return name, fmt.Errorf("sync directory %s after preserving %s: %w", dir, name, sErr)
+			}
+			return name, nil
+		}
+		if errors.Is(wErr, os.ErrExist) {
+			continue
+		}
+		return "", fmt.Errorf("preserve existing audit log at %s: %w", name, wErr)
+	}
+	return "", fmt.Errorf("could not allocate unique backup name for %s", base)
+}
+
+// ReplaceLocked atomically replaces auditPath while holding the shared audit advisory lock.
+func ReplaceLocked(auditPath string, newContent []byte) (syncWarn error, err error) {
+	err = withLock(auditPath, func() error {
+		var wErr error
+		syncWarn, wErr = fsutil.WriteFileAtomic(auditPath, newContent, 0o600)
+		return wErr
+	})
+	return syncWarn, err
+}
+
+// PreserveAndReplace preserves any existing non-empty auditPath as "<base>.<backupPrefix>-<UTC-ts>"
+// and atomically replaces auditPath with newContent under a single advisory lock acquisition.
+func PreserveAndReplace(auditPath string, newContent []byte, backupPrefix string) (preservedName string, err error) {
+	err = withLock(auditPath, func() error {
+		var pErr error
+		preservedName, pErr = preserveExistingUnlocked(auditPath, backupPrefix, defaultMaxAuditBytes)
+		if pErr != nil {
+			return pErr
+		}
+		_, wErr := fsutil.WriteFileAtomic(auditPath, newContent, 0o600)
+		return wErr
+	})
+	return preservedName, err
 }
 
 func (l Logger) List(limit int) (ListResult, error) {

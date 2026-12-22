@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -263,7 +264,11 @@ func (s *Service) Status() (*Status, error) {
 				if s.unlocked && s.authSettings != nil && s.authSettings.AutoLockMinutes > 0 {
 					rem := time.Duration(s.authSettings.AutoLockMinutes)*time.Minute - time.Since(s.lastActivity)
 					if rem > 0 {
-						st.AutoLockRemaining = int(rem.Seconds())
+						secs := int(math.Ceil(rem.Seconds()))
+						if secs < 1 {
+							secs = 1
+						}
+						st.AutoLockRemaining = secs
 					}
 				}
 			}
@@ -301,20 +306,18 @@ func (s *Service) InitVault(opts vault.InitOptions) (*vault.InitResult, error) {
 	}()
 
 	s.mu.Lock()
-	if s.sessionGen != gen || s.activeStore != store {
-		s.mu.Unlock()
-		return nil, vault.ErrConflict
+	if s.sessionGen == gen && s.activeStore == store {
+		s.lockLocked()
+		s.unlocked = true
+		s.highSecMode = false
+		s.rootKey = make([]byte, len(res.RootKey))
+		copy(s.rootKey, res.RootKey)
+		setCopy := res.Snapshot.State.Settings
+		s.authSettings = &setCopy
+		idxCopy := res.Snapshot.Index
+		s.index = &idxCopy
+		s.lastActivity = time.Now().UTC()
 	}
-	s.lockLocked()
-	s.unlocked = true
-	s.highSecMode = false
-	s.rootKey = make([]byte, len(res.RootKey))
-	copy(s.rootKey, res.RootKey)
-	setCopy := res.Snapshot.State.Settings
-	s.authSettings = &setCopy
-	idxCopy := res.Snapshot.Index
-	s.index = &idxCopy
-	s.lastActivity = time.Now().UTC()
 	s.mu.Unlock()
 
 	s.auditLog(store, res.Snapshot.State.Username, "vault.init", "ok", map[string]string{"keys": fmt.Sprintf("%d", len(opts.InitialKeys))})
@@ -463,20 +466,35 @@ func (s *Service) withSensitiveSession(ctx context.Context, promptReason string,
 			crypto.ZeroBytes(rkCopy)
 			return err
 		}
+		// Re-check session validity, expiration, and caller cancellation right after DecryptPayload
+		// and before executing fn (or upgrading to per-op hardware unlock).
+		s.mu.Lock()
+		expired := s.unlocked && s.sessionGen == gen && s.activeStore == store && s.isSessionExpiredLocked()
+		if expired {
+			s.lockLocked()
+		}
+		stillValid := s.unlocked && s.sessionGen == gen && s.activeStore == store && !expired
 		// Cross-process high-security upgrade check BEFORE executing fn:
 		// If another process enabled HighSecurityPerOp on disk, wipe RAM rootKey immediately
 		// and fall through to mandatory per-operation hardware unlock!
+		if stillValid && snap.State.Settings.HighSecurityPerOp {
+			crypto.ZeroBytes(s.rootKey)
+			s.rootKey = nil
+			s.highSecMode = true
+		}
+		s.mu.Unlock()
+		if ctx != nil && ctx.Err() != nil {
+			crypto.ZeroBytes(rkCopy)
+			return ctx.Err()
+		}
+		if !stillValid {
+			crypto.ZeroBytes(rkCopy)
+			return ErrVaultLocked
+		}
 		if snap.State.Settings.HighSecurityPerOp {
 			crypto.ZeroBytes(rkCopy)
 			rkCopy = nil
 			highSec = true
-			s.mu.Lock()
-			if s.sessionGen == gen && s.activeStore == store {
-				crypto.ZeroBytes(s.rootKey)
-				s.rootKey = nil
-				s.highSecMode = true
-			}
-			s.mu.Unlock()
 		}
 	}
 	if highSec {
@@ -608,20 +626,18 @@ func (s *Service) RecoverWithOfflineKey(opts vault.OfflineRecoveryOptions) (*vau
 	}()
 
 	s.mu.Lock()
-	if s.sessionGen != gen || s.activeStore != store {
-		s.mu.Unlock()
-		return nil, vault.ErrConflict
+	if s.sessionGen == gen && s.activeStore == store {
+		s.lockLocked()
+		s.unlocked = true
+		s.highSecMode = false
+		s.rootKey = make([]byte, len(res.RootKey))
+		copy(s.rootKey, res.RootKey)
+		setCopy := res.Snapshot.State.Settings
+		s.authSettings = &setCopy
+		idxCopy := res.Snapshot.Index
+		s.index = &idxCopy
+		s.lastActivity = time.Now().UTC()
 	}
-	s.lockLocked()
-	s.unlocked = true
-	s.highSecMode = false
-	s.rootKey = make([]byte, len(res.RootKey))
-	copy(s.rootKey, res.RootKey)
-	setCopy := res.Snapshot.State.Settings
-	s.authSettings = &setCopy
-	idxCopy := res.Snapshot.Index
-	s.index = &idxCopy
-	s.lastActivity = time.Now().UTC()
 	s.mu.Unlock()
 
 	s.auditLog(store, res.Snapshot.State.Username, "vault.recover_offline", "ok", map[string]string{

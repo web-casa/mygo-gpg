@@ -149,7 +149,66 @@ func IsNewerVersion(current, latest string) bool {
 	if cPre == "" && lPre != "" {
 		return false
 	}
-	return lPre > cPre
+	return comparePrerelease(lPre, cPre) > 0
+}
+
+// comparePrerelease implements SemVer 2.0.0 section 11.4 prerelease precedence.
+func comparePrerelease(a, b string) int {
+	if a == b {
+		return 0
+	}
+	aParts := strings.Split(a, ".")
+	bParts := strings.Split(b, ".")
+	for i := 0; i < len(aParts) && i < len(bParts); i++ {
+		pa, pb := aParts[i], bParts[i]
+		if pa == pb {
+			continue
+		}
+		aNum := isAllASCIIDigits(pa)
+		bNum := isAllASCIIDigits(pb)
+		switch {
+		case aNum && bNum:
+			return compareNumericIdentifiers(pa, pb)
+		case aNum:
+			return -1
+		case bNum:
+			return 1
+		default:
+			return strings.Compare(pa, pb)
+		}
+	}
+	switch {
+	case len(aParts) < len(bParts):
+		return -1
+	case len(aParts) > len(bParts):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNumericIdentifiers(a, b string) int {
+	sa := strings.TrimLeft(a, "0")
+	sb := strings.TrimLeft(b, "0")
+	if len(sa) != len(sb) {
+		if len(sa) < len(sb) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(sa, sb)
 }
 
 func parseSemver(s string) ([3]int, string, bool) {

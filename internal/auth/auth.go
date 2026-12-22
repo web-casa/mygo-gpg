@@ -51,7 +51,8 @@ func ValidateTOTP(secret, code string) bool {
 
 const totpReplayRetention = 180 * time.Second
 
-// TOTPReplayGuard prevents replay of the same TOTP code within the same 30-second step per scope.
+// TOTPReplayGuard prevents replay of the exact same TOTP code within the retention window
+// (including across 30-second step boundaries under ±1 step skew) per scope.
 type TOTPReplayGuard struct {
 	mu   sync.Mutex
 	seen map[string]time.Time
@@ -61,8 +62,8 @@ func NewTOTPReplayGuard() *TOTPReplayGuard {
 	return &TOTPReplayGuard{seen: make(map[string]time.Time)}
 }
 
-// CheckAndMark records (scope, sha256(secret||code||step)) and returns false if already seen
-// within the retention window. Entries older than 180 seconds are automatically cleaned up.
+// CheckAndMark records (scope, sha256(secret||0x00||trimmedCode)) and returns false if already
+// seen within the 180-second retention window. Entries older than 180 seconds are purged.
 func (g *TOTPReplayGuard) CheckAndMark(scope, secret, code string, now time.Time) bool {
 	if g == nil {
 		return true
@@ -72,13 +73,10 @@ func (g *TOTPReplayGuard) CheckAndMark(scope, secret, code string, now time.Time
 		return false
 	}
 	now = now.UTC()
-	step := now.Unix() / 30
 	h := sha256.New()
 	_, _ = h.Write([]byte(secret))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(trimmed))
-	_, _ = h.Write([]byte{0})
-	_, _ = fmt.Fprintf(h, "%d", step)
 	key := scope + ":" + fmt.Sprintf("%x", h.Sum(nil))
 
 	g.mu.Lock()
