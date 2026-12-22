@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -126,11 +128,129 @@ func (s *Service) SetDefaultProfile(idOrName string) (*vault.VaultProfile, error
 	return s.profiles.SetDefault(idOrName)
 }
 
-func (s *Service) DeleteProfile(idOrName string) (*vault.VaultProfile, error) {
+type DeleteProfileAuth struct {
+	Password       string
+	UseHardware    bool
+	HardwareSlotID string
+}
+
+type ProfileDeletePolicy struct {
+	Initialized       bool `json:"initialized"`
+	HighSecurityPerOp bool `json:"high_security_per_op"`
+	HasHardwareSlots  bool `json:"has_hardware_slots"`
+}
+
+func (s *Service) InspectProfileDeletePolicy(idOrName string) (*ProfileDeletePolicy, error) {
 	prof, err := s.profiles.Resolve(idOrName)
 	if err != nil {
 		return nil, err
 	}
+	vdir, err := s.profiles.VaultDir(prof.ID)
+	if err != nil {
+		return nil, err
+	}
+	targetStore, err := vault.NewStore(prof.ID, vdir)
+	if err != nil {
+		return nil, err
+	}
+	if !targetStore.Initialized() {
+		return &ProfileDeletePolicy{Initialized: false}, nil
+	}
+	snap, err := targetStore.ReadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return &ProfileDeletePolicy{
+		Initialized:       true,
+		HighSecurityPerOp: snap.State.Settings.HighSecurityPerOp,
+		HasHardwareSlots:  len(snap.State.HardwareSlots) > 0,
+	}, nil
+}
+
+func (s *Service) DeleteProfile(ctx context.Context, idOrName string, authOpts DeleteProfileAuth) (*vault.VaultProfile, error) {
+	prof, err := s.profiles.Resolve(idOrName)
+	if err != nil {
+		return nil, err
+	}
+	vdir, err := s.profiles.VaultDir(prof.ID)
+	if err != nil {
+		return nil, err
+	}
+	targetStore, err := vault.NewStore(prof.ID, vdir)
+	if err != nil {
+		return nil, err
+	}
+
+	initialized := targetStore.Initialized()
+	account := ""
+	highSec := false
+	if initialized {
+		snap, err := targetStore.ReadSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		account = snap.State.Username
+		highSec = snap.State.Settings.HighSecurityPerOp
+		if highSec {
+			if !authOpts.UseHardware && strings.TrimSpace(authOpts.HardwareSlotID) == "" {
+				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": hwunlock.ErrHighSecTierRequired.Error()})
+				return nil, hwunlock.ErrHighSecTierRequired
+			}
+			hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, "Confirm permanent deletion of High-Security vault "+prof.Name, true)
+			if hwErr != nil {
+				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": hwErr.Error()})
+				return nil, hwErr
+			}
+			crypto.ZeroBytes(hwRes.RootKey)
+			hwRes.RootKey = nil
+			hwRes.Payload = nil
+		} else if authOpts.UseHardware {
+			hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, "Confirm permanent deletion of vault "+prof.Name, false)
+			if hwErr != nil {
+				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": hwErr.Error()})
+				return nil, hwErr
+			}
+			crypto.ZeroBytes(hwRes.RootKey)
+			hwRes.RootKey = nil
+			hwRes.Payload = nil
+		} else {
+			if authOpts.Password == "" {
+				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": "master password required"})
+				return nil, fmt.Errorf("master password is required to delete initialized vault: %w", vault.ErrInvalidCredentials)
+			}
+			aad := crypto.BuildAAD("mygogpg", "v1", "slot", prof.ID, "password", strconv.FormatUint(snap.State.KeyEpoch, 10))
+			rk, uErr := crypto.UnwrapKeyWithAAD(authOpts.Password, snap.State.PasswordSlot, aad)
+			if uErr != nil {
+				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": vault.ErrInvalidCredentials.Error()})
+				return nil, vault.ErrInvalidCredentials
+			}
+			_, _, decErr := targetStore.DecryptPayload(rk)
+			crypto.ZeroBytes(rk)
+			if decErr != nil {
+				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": decErr.Error()})
+				return nil, decErr
+			}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if len(snap.State.HardwareSlots) > 0 {
+			_ = vault.CleanupHardwareSlots(ctx, s.hwRegistry, snap.State.HardwareSlots)
+		}
+	}
+
+	_ = audit.New(filepath.Join(s.profiles.DataDir(), "profiles-audit.log")).Append(
+		prof.ID, account, "profile.delete", "ok",
+		map[string]string{
+			"name":        prof.Name,
+			"initialized": fmt.Sprintf("%t", initialized),
+			"high_sec":    fmt.Sprintf("%t", highSec),
+		},
+	)
+
 	s.mu.Lock()
 	if s.activeProfile != nil && s.activeProfile.ID == prof.ID {
 		s.lockLocked()
@@ -286,13 +406,19 @@ func (s *Service) auditLog(store *vault.Store, account, action, status string, d
 
 // ---- Vault Initialization & Authentication ----
 
-func (s *Service) InitVault(opts vault.InitOptions) (*vault.InitResult, error) {
+func (s *Service) InitVault(ctx context.Context, opts vault.InitOptions) (*vault.InitResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	_, store, err := s.ensureActiveStoreLocked()
 	gen := s.sessionGen
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	res, err := store.Init(opts)
@@ -341,6 +467,7 @@ func (s *Service) UnlockPassword(username, password, secondFactor string) (*vaul
 	defer func() {
 		crypto.ZeroBytes(res.RootKey)
 		res.RootKey = nil
+		res.Payload = nil
 	}()
 
 	if !s.activateSessionIfCurrent(gen, store, res, "") {
@@ -382,6 +509,7 @@ func (s *Service) UnlockHardware(ctx context.Context, slotID, promptReason strin
 	defer func() {
 		crypto.ZeroBytes(res.RootKey)
 		res.RootKey = nil
+		res.Payload = nil
 	}()
 
 	usedSlotID := ""
@@ -505,6 +633,11 @@ func (s *Service) withSensitiveSession(ctx context.Context, promptReason string,
 		if err != nil {
 			return err
 		}
+		defer func() {
+			crypto.ZeroBytes(unlockRes.RootKey)
+			unlockRes.RootKey = nil
+			unlockRes.Payload = nil
+		}()
 		rkCopy = unlockRes.RootKey
 		snap = unlockRes.Snapshot
 		payload = unlockRes.Payload
@@ -553,6 +686,9 @@ func (s *Service) withSensitiveSession(ctx context.Context, promptReason string,
 // ---- Vault Security Mutations ----
 
 func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPassword string, rotateRootKey bool, existingRecoveryKey string) (newRecKey string, invalidatedSlots []string, err error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", nil, ctx.Err()
+	}
 	s.mu.Lock()
 	_, store, err := s.ensureActiveStoreLocked()
 	gen := s.sessionGen
@@ -562,19 +698,24 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		return "", nil, err
 	}
 
-	// Enforce High-Security Per-Op policy: rotating rootKey / clearing hardware slots requires hardware confirmation!
+	// Enforce High-Security Per-Op policy: any password change requires hardware confirmation!
 	hwAuthorized := false
-	if snap, sErr := store.ReadSnapshot(); sErr == nil && snap.State.Settings.HighSecurityPerOp && rotateRootKey {
-		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, "Confirm password change with rootKey rotation", true)
+	if snap, sErr := store.ReadSnapshot(); sErr == nil && snap.State.Settings.HighSecurityPerOp {
+		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, "Confirm master password change", true)
 		if hwErr != nil {
 			s.auditLog(store, snap.State.Username, "vault.change_password", "error", map[string]string{"error": hwErr.Error()})
 			return "", nil, hwErr
 		}
 		crypto.ZeroBytes(hwRes.RootKey)
+		hwRes.RootKey = nil
+		hwRes.Payload = nil
 		hwAuthorized = true
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", nil, ctx.Err()
+	}
 
-	snap, freshRoot, recKey, invSlots, err := store.ChangePassword(currentPassword, newPassword, rotateRootKey, existingRecoveryKey, hwAuthorized)
+	snap, freshRoot, recKey, invSlots, err := store.ChangePasswordWithRegistry(ctx, s.hwRegistry, currentPassword, newPassword, rotateRootKey, existingRecoveryKey, hwAuthorized)
 	if err != nil {
 		s.auditLog(store, "", "vault.change_password", "error", map[string]string{"error": err.Error()})
 		return "", nil, err
@@ -607,7 +748,10 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	return recKey, invSlots, nil
 }
 
-func (s *Service) RecoverWithOfflineKey(opts vault.OfflineRecoveryOptions) (*vault.OfflineRecoveryResult, error) {
+func (s *Service) RecoverWithOfflineKey(ctx context.Context, opts vault.OfflineRecoveryOptions) (*vault.OfflineRecoveryResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	_, store, err := s.ensureActiveStoreLocked()
 	gen := s.sessionGen
@@ -615,7 +759,10 @@ func (s *Service) RecoverWithOfflineKey(opts vault.OfflineRecoveryOptions) (*vau
 	if err != nil {
 		return nil, err
 	}
-	res, err := store.RecoverWithOfflineKey(opts)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	res, err := store.RecoverWithOfflineKeyWithRegistry(ctx, s.hwRegistry, opts)
 	if err != nil {
 		s.auditLog(store, "", "vault.recover_offline", "error", map[string]string{"error": err.Error()})
 		return nil, err
@@ -779,7 +926,10 @@ func (s *Service) RemoveHardwareSlot(ctx context.Context, slotID string, comprom
 
 // ---- Backup, Restore & Legacy Migration ----
 
-func (s *Service) ExportBackup(password, totpCode, offlineRecoveryKey, outputPath string, overwrite bool) (*backup.ExportResult, error) {
+func (s *Service) ExportBackup(ctx context.Context, password, totpCode, offlineRecoveryKey, outputPath string, overwrite bool) (*backup.ExportResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	prof, store, err := s.ensureActiveStoreLocked()
 	hwSlotID := s.highSecSlotID
@@ -788,12 +938,17 @@ func (s *Service) ExportBackup(password, totpCode, offlineRecoveryKey, outputPat
 		return nil, err
 	}
 	if snap, sErr := store.ReadSnapshot(); sErr == nil && snap.State.Settings.HighSecurityPerOp {
-		hwRes, hwErr := store.UnlockWithHardware(context.Background(), s.hwRegistry, hwSlotID, "Confirm exporting backup from High-Security vault", true)
+		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, "Confirm exporting backup from High-Security vault", true)
 		if hwErr != nil {
 			s.auditLog(store, snap.State.Username, "backup.export", "error", map[string]string{"error": hwErr.Error()})
 			return nil, hwErr
 		}
 		crypto.ZeroBytes(hwRes.RootKey)
+		hwRes.RootKey = nil
+		hwRes.Payload = nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	res, err := backup.Export(backup.ExportOptions{
 		Store:              store,
@@ -829,8 +984,15 @@ func (s *Service) RestoreBackup(ctx context.Context, opts backup.RestoreOptions)
 				return nil, hwErr
 			}
 			crypto.ZeroBytes(hwRes.RootKey)
+			hwRes.RootKey = nil
+			hwRes.Payload = nil
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	opts.Context = ctx
+	opts.HardwareRegistry = s.hwRegistry
 	opts.TargetStore = store
 	res, err := backup.Restore(opts)
 	if err != nil {
@@ -863,6 +1025,8 @@ func (s *Service) MigrateGPGToolsBackup(ctx context.Context, opts backup.Migrate
 			return nil, hwErr
 		}
 		crypto.ZeroBytes(hwRes.RootKey)
+		hwRes.RootKey = nil
+		hwRes.Payload = nil
 	}
 	opts.TargetStore = store
 	res, err := backup.MigrateFromGPGTools(ctx, opts)

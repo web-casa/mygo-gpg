@@ -32,24 +32,51 @@ func TestCodexA01HighWaterWriteFailureKeepsCommittedCredentials(t *testing.T) {
 	}
 	t.Cleanup(func() { writeJSONAtomicFn = orig })
 
-	res, err := store.Init(InitOptions{
+	// PI-P1-03: On initial commit (when highwater.json does not yet exist), writing highwater.json
+	// happens BEFORE CURRENT, so failure MUST abort cleanly without committing CURRENT.
+	if _, err := store.Init(InitOptions{
+		Username: "alice",
+		Password: "StrongPassword#2026!",
+	}); err == nil {
+		t.Fatalf("PI-P1-03: expected Init to fail when initial highwater.json cannot be persisted")
+	}
+	if store.Initialized() {
+		t.Fatalf("PI-P1-03: CURRENT must NOT exist when initial highwater.json failed")
+	}
+
+	// Normal Init succeeds with highwater.json persisted first.
+	writeJSONAtomicFn = orig
+	initRes, err := store.Init(InitOptions{
 		Username: "alice",
 		Password: "StrongPassword#2026!",
 	})
 	if err != nil {
-		t.Fatalf("CODEX-A-01: Init must NOT discard committed credentials on highwater.json failure: %v", err)
+		t.Fatalf("normal Init failed: %v", err)
 	}
-	defer crypto.ZeroBytes(res.RootKey)
+	defer crypto.ZeroBytes(initRes.RootKey)
 
-	if res.TOTPSecret == "" || len(res.RecoveryCodes) != 8 || res.OfflineRecoveryKey == "" {
-		t.Fatalf("CODEX-A-01: expected issued credentials to be returned")
+	// CODEX-A-01: On subsequent commit (highwater.json already exists), failure updating
+	// highwater.json after CURRENT MUST NOT discard committed credentials; it surfaces SyncWarning.
+	writeJSONAtomicFn = func(path string, value any, mode os.FileMode) (error, error) {
+		if filepath.Base(path) == "highwater.json" {
+			return nil, errors.New("injected highwater disk failure")
+		}
+		return orig(path, value, mode)
 	}
-	if !strings.Contains(res.Snapshot.SyncWarning, "highwater") && !strings.Contains(res.Snapshot.SyncWarning, "high-water") {
-		t.Fatalf("CODEX-A-01: expected high-water failure in SyncWarning, got %q", res.Snapshot.SyncWarning)
+	snap2, newRoot, newRec, _, err := store.ChangePassword("StrongPassword#2026!", "NewStrongPassword#2026!", true, "", false)
+	if err != nil {
+		t.Fatalf("CODEX-A-01: subsequent ChangePassword must NOT discard committed credentials on highwater.json failure: %v", err)
 	}
-	// Vault CURRENT must actually be committed and readable.
-	if _, _, err := store.DecryptPayload(res.RootKey); err != nil {
-		t.Fatalf("expected committed vault to be readable: %v", err)
+	defer crypto.ZeroBytes(newRoot)
+	if newRec == "" {
+		t.Fatalf("CODEX-A-01: expected newly issued recovery key to be returned")
+	}
+	if !strings.Contains(snap2.SyncWarning, "highwater") && !strings.Contains(snap2.SyncWarning, "high-water") {
+		t.Fatalf("CODEX-A-01: expected high-water failure in SyncWarning, got %q", snap2.SyncWarning)
+	}
+	// Vault CURRENT must remain readable via authenticated PrevHighWaterSHA256 crash window.
+	if _, _, err := store.DecryptPayload(newRoot); err != nil {
+		t.Fatalf("expected committed vault to be readable after epoch rotation crash window: %v", err)
 	}
 }
 

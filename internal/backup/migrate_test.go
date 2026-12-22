@@ -264,6 +264,7 @@ func TestMigrateLegacyV1AndV2EndToEndCryptoRoundtrip(t *testing.T) {
 			}
 			pt, dRes, err := pgp.DecryptText(context.Background(), []byte(encCT), pgp.DecryptOptions{
 				KeyRing:               openpgp.EntityList{migEnt},
+				VerifyKeyRing:         openpgp.EntityList{migEnt},
 				RequireValidSignature: true,
 			})
 			if err != nil || pt != legacySecret || !dRes.SignatureValid {

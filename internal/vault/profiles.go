@@ -403,12 +403,28 @@ func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 
 		// 2. Persist tombstone beside the external lock file so any waiting Store immediately observes ErrVaultDeleted.
 		tombstoneCreated := false
-		if tErr := writeTombstoneFn(tombstonePath, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600); tErr != nil && !errors.Is(tErr, os.ErrExist) {
-			if rbErr := ps.saveUnlocked(&prevIdx); rbErr != nil {
-				return fmt.Errorf("write vault deletion tombstone: %w (rollback profiles.json failed: %v)", tErr, rbErr)
+		if tErr := writeTombstoneFn(tombstonePath, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600); tErr != nil {
+			if errors.Is(tErr, os.ErrExist) {
+				info, lErr := os.Lstat(tombstonePath)
+				if lErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+					detail := "tombstone path is not a regular file"
+					if lErr != nil {
+						detail = lErr.Error()
+					} else if info.Mode()&os.ModeSymlink != 0 {
+						detail = "tombstone path is a symlink"
+					}
+					if rbErr := ps.saveUnlocked(&prevIdx); rbErr != nil {
+						return fmt.Errorf("validate existing vault deletion tombstone (%s) (rollback profiles.json failed: %v)", detail, rbErr)
+					}
+					return fmt.Errorf("validate existing vault deletion tombstone: %s", detail)
+				}
+			} else {
+				if rbErr := ps.saveUnlocked(&prevIdx); rbErr != nil {
+					return fmt.Errorf("write vault deletion tombstone: %w (rollback profiles.json failed: %v)", tErr, rbErr)
+				}
+				return fmt.Errorf("write vault deletion tombstone: %w", tErr)
 			}
-			return fmt.Errorf("write vault deletion tombstone: %w", tErr)
-		} else if tErr == nil {
+		} else {
 			tombstoneCreated = true
 		}
 		if sErr := syncDirFn(filepath.Dir(tombstonePath)); sErr != nil && !errors.Is(sErr, platform.ErrDirSyncUnsupported) {

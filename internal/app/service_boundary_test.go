@@ -35,7 +35,7 @@ func initTestService(t *testing.T) (*Service, *vault.InitResult, *hwunlock.MockP
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := svc.InitVault(vault.InitOptions{
+	res, err := svc.InitVault(context.Background(), vault.InitOptions{
 		Username: "alice",
 		Password: "StrongMasterPass#2026!",
 	})
@@ -136,7 +136,7 @@ func TestHighSecurityPerOpFullEnforcementAndAntiLockout(t *testing.T) {
 			return err
 		}},
 		{"ExportBackup", func() error {
-			_, err := svc.ExportBackup("StrongMasterPass#2026!", freshTOTP(), initRes.OfflineRecoveryKey, bakOut, false)
+			_, err := svc.ExportBackup(ctx, "StrongMasterPass#2026!", freshTOTP(), initRes.OfflineRecoveryKey, bakOut, false)
 			return err
 		}},
 		{"ChangePassword(rotateRootKey=true)", func() error {
@@ -208,7 +208,7 @@ func TestHighSecurityPerOpFullEnforcementAndAntiLockout(t *testing.T) {
 	}
 
 	// 7. RestoreBackup (non-offline) on HighSecurityPerOp vault requires live HW confirmation!
-	if _, err := svc.ExportBackup("StrongMasterPass#2026!", freshTOTP(), initRes.OfflineRecoveryKey, bakOut, true); err != nil {
+	if _, err := svc.ExportBackup(ctx, "StrongMasterPass#2026!", freshTOTP(), initRes.OfflineRecoveryKey, bakOut, true); err != nil {
 		t.Fatalf("ExportBackup for restore test: %v", err)
 	}
 	mockHW.NextErr = hwunlock.ErrUserCanceled
@@ -256,7 +256,7 @@ func TestMultiProfileOrchestrationAndIsolation(t *testing.T) {
 	if err := svc.SelectProfile(pWork.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.InitVault(vault.InitOptions{Username: "work-user", Password: "WorkPassword#2026!"}); err != nil {
+	if _, err := svc.InitVault(ctx, vault.InitOptions{Username: "work-user", Password: "WorkPassword#2026!"}); err != nil {
 		t.Fatal(err)
 	}
 	workKey, err := svc.GenerateKey(ctx, pgp.GenerateOptions{Name: "Work Key", Email: "work@example.com", Preset: pgp.PresetEd25519}, true)
@@ -271,7 +271,7 @@ func TestMultiProfileOrchestrationAndIsolation(t *testing.T) {
 	if svc.HasRootKeyInMemory() {
 		t.Fatal("SelectProfile must lock previous session and wipe rootKey")
 	}
-	if _, err := svc.InitVault(vault.InitOptions{Username: "personal-user", Password: "PersonalPassword#2026!"}); err != nil {
+	if _, err := svc.InitVault(ctx, vault.InitOptions{Username: "personal-user", Password: "PersonalPassword#2026!"}); err != nil {
 		t.Fatal(err)
 	}
 	persKey, err := svc.GenerateKey(ctx, pgp.GenerateOptions{Name: "Personal Key", Email: "personal@example.com", Preset: pgp.PresetEd25519}, true)
@@ -320,7 +320,7 @@ func TestMultiProfileOrchestrationAndIsolation(t *testing.T) {
 	}
 
 	// Delete active profile locks session and removes it from listing.
-	if _, err := svc.DeleteProfile(pWork.ID); err != nil {
+	if _, err := svc.DeleteProfile(ctx, pWork.ID, DeleteProfileAuth{Password: "WorkPassword#2026!"}); err != nil {
 		t.Fatalf("DeleteProfile: %v", err)
 	}
 	if svc.HasRootKeyInMemory() {
@@ -454,7 +454,7 @@ func TestCryptoOpsAndIndependentPassphraseLifecycle(t *testing.T) {
 	if err != nil || len(codes) != 8 || newOff == "" {
 		t.Fatalf("RotateRecoveryCodes: len=%d off=%q err=%v", len(codes), newOff, err)
 	}
-	if _, err := svc.RecoverWithOfflineKey(vault.OfflineRecoveryOptions{
+	if _, err := svc.RecoverWithOfflineKey(ctx, vault.OfflineRecoveryOptions{
 		OfflineRecoveryKey: newOff,
 		NewPassword:        "RecoveredPass#2026!",
 		RotateRecoveryKey:  true,

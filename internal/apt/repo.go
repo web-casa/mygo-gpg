@@ -286,6 +286,9 @@ func BuildAndSignRepo(opts BuildRepoOptions, signerKey *packet.PrivateKey) (*Bui
 	writeIndexPair := func(baseDir, relPrefix string, list []DebPackage) error {
 		var plainBuf bytes.Buffer
 		for _, p := range list {
+			if err := ValidateDebPackageFields(p); err != nil {
+				return fmt.Errorf("invalid APT stanza fields for %s: %w", p.Package, err)
+			}
 			plainBuf.WriteString(RenderPackagesStanza(p))
 		}
 		plainBytes := plainBuf.Bytes()
@@ -882,7 +885,7 @@ func splitDeb822Stanzas(raw []byte) ([][]byte, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
+		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {
 			if cur.Len() > 0 {
 				cp := make([]byte, cur.Len())

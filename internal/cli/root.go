@@ -13,6 +13,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/app"
 	"github.com/web-casa/mygo-gpg/internal/audit"
 	"github.com/web-casa/mygo-gpg/internal/buildinfo"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/pgp"
 	"github.com/web-casa/mygo-gpg/internal/prompt"
@@ -414,30 +415,66 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 		},
 	})
 
-	var confirmDelete bool
-	deleteCmd := &cobra.Command{
-		Use:   "delete <id-or-name>",
-		Short: "Permanently delete a Vault profile and its data",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
-			if !confirmDelete {
-				return rc.emitFail(nil, errors.New("pass --yes to confirm permanent vault profile deletion"), nil)
-			}
-			svc, err := rc.openService()
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			prof, err := svc.DeleteProfile(args[0])
-			if err != nil {
-				return rc.emitFail(nil, err, nil)
-			}
-			return rc.emitOK(prof, func(w io.Writer) {
-				writef(w, "Deleted profile %q (%s)\n", prof.Name, prof.ID)
-			})
-		},
+	{
+		var confirmDelete, useHardware bool
+		var passwordFile string
+		deleteCmd := &cobra.Command{
+			Use:   "delete <id-or-name>",
+			Short: "Permanently delete a Vault profile and its data",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				if !confirmDelete {
+					return rc.emitFail(nil, errors.New("pass --yes to confirm permanent vault profile deletion"), nil)
+				}
+				if useHardware && strings.TrimSpace(passwordFile) != "" {
+					return rc.emitFail(nil, errors.New("--hardware and --password-file are mutually exclusive"), nil)
+				}
+				svc, err := rc.openService()
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				policy, err := svc.InspectProfileDeletePolicy(args[0])
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				var authOpts app.DeleteProfileAuth
+				if policy.Initialized {
+					if policy.HighSecurityPerOp {
+						if strings.TrimSpace(passwordFile) != "" {
+							return rc.emitFail(nil, errors.New("High-Security vault deletion requires hardware confirmation; --password-file cannot be used"), nil)
+						}
+						authOpts.UseHardware = true
+					} else if useHardware {
+						authOpts.UseHardware = true
+					} else if strings.TrimSpace(passwordFile) != "" {
+						raw, err := app.ReadRestrictedSecretFile(passwordFile, 4096)
+						if err != nil {
+							return rc.emitFail(nil, fmt.Errorf("read password file: %w", err), nil)
+						}
+						defer crypto.ZeroBytes(raw)
+						authOpts.Password = strings.TrimRight(string(raw), "\r\n")
+					} else {
+						pw, err := prompt.ReadSecret("Master password to confirm permanent vault deletion")
+						if err != nil {
+							return rc.emitFail(nil, err, nil)
+						}
+						authOpts.Password = pw
+					}
+				}
+				prof, err := svc.DeleteProfile(cmd.Context(), args[0], authOpts)
+				if err != nil {
+					return rc.emitFail(nil, err, nil)
+				}
+				return rc.emitOK(prof, func(w io.Writer) {
+					writef(w, "Deleted profile %q (%s)\n", prof.Name, prof.ID)
+				})
+			},
+		}
+		deleteCmd.Flags().BoolVar(&confirmDelete, "yes", false, "Confirm deletion")
+		deleteCmd.Flags().StringVar(&passwordFile, "password-file", "", "0600 file containing the vault master password (required for non-interactive deletion of initialized vaults)")
+		deleteCmd.Flags().BoolVar(&useHardware, "hardware", false, "Confirm deletion using an enrolled hardware unlock device")
+		profileCmd.AddCommand(deleteCmd)
 	}
-	deleteCmd.Flags().BoolVar(&confirmDelete, "yes", false, "Confirm deletion")
-	profileCmd.AddCommand(deleteCmd)
 
 	return profileCmd
 }
@@ -482,7 +519,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 	initCmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize a new Vault with master password, TOTP, 80-bit recovery codes, and offline recovery key",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			svc, err := rc.openService()
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
@@ -497,7 +534,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			res, err := svc.InitVault(vault.InitOptions{
+			res, err := svc.InitVault(cmd.Context(), vault.InitOptions{
 				Username: initUsername,
 				Password: pw,
 			})
@@ -563,7 +600,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 	recoverCmd := &cobra.Command{
 		Use:   "recover",
 		Short: "Recover Vault access using Offline Recovery Key (forces rootKey rotation)",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			svc, err := rc.openService()
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
@@ -576,7 +613,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			res, err := svc.RecoverWithOfflineKey(vault.OfflineRecoveryOptions{
+			res, err := svc.RecoverWithOfflineKey(cmd.Context(), vault.OfflineRecoveryOptions{
 				OfflineRecoveryKey: recKey,
 				NewPassword:        newPw,
 				RotateRecoveryKey:  rotateRecOnRecover,
@@ -625,7 +662,11 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err := svc.CommitRotateTOTP(cmd.Context(), pending.ExpectedCommitSeq, pending.Secret, code); err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			return rc.emitOK(map[string]any{"rotated": true}, func(w io.Writer) {
+			return rc.emitOK(map[string]any{
+				"rotated":       true,
+				"totp_secret":   pending.Secret,
+				"provision_url": pending.ProvisionURL,
+			}, func(w io.Writer) {
 				writeLine(w, "TOTP secret rotated successfully.")
 			})
 		},

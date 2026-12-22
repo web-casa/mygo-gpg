@@ -201,7 +201,7 @@ func InspectDeb(path string) (*DebPackage, error) {
 		return nil, errors.New("deb control file missing required Package, Version, or Architecture field")
 	}
 
-	return &DebPackage{
+	pkg := &DebPackage{
 		FilePath:     path,
 		Package:      pkgName,
 		Version:      version,
@@ -212,7 +212,11 @@ func InspectDeb(path string) (*DebPackage, error) {
 		SHA1:         hex.EncodeToString(hSHA1.Sum(nil)),
 		SHA256:       hex.EncodeToString(hSHA256.Sum(nil)),
 		SHA512:       hex.EncodeToString(hSHA512.Sum(nil)),
-	}, nil
+	}
+	if err := ValidateDebPackageFields(*pkg); err != nil {
+		return nil, err
+	}
+	return pkg, nil
 }
 
 func extractControlFromTar(memberName string, data []byte) ([]byte, error) {
@@ -272,6 +276,67 @@ func extractControlFromTar(memberName string, data []byte) ([]byte, error) {
 	return nil, fmt.Errorf("control file not found inside %s", memberName)
 }
 
+// validateDebControlText rejects bare CR, NUL, DEL, and illegal C0/C1 control characters.
+func validateDebControlText(s, label string) error {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '\r' || b == 0x00 || b == 0x7f || (b < 0x20 && b != '\t') {
+			return fmt.Errorf("disallowed control character 0x%02x in deb822 %s", b, label)
+		}
+	}
+	for _, r := range s {
+		if r >= 0x80 && r <= 0x9f {
+			return fmt.Errorf("disallowed C1 control character U+%04X in deb822 %s", r, label)
+		}
+	}
+	return nil
+}
+
+func validateDebFieldName(name string) error {
+	if name == "" {
+		return errors.New("empty deb822 field name")
+	}
+	if name[0] == '-' || name[0] == '#' {
+		return fmt.Errorf("invalid deb822 field name %q", name)
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if b <= 0x20 || b >= 0x7f || b == ':' {
+			return fmt.Errorf("invalid character 0x%02x in deb822 field name %q", b, name)
+		}
+	}
+	return nil
+}
+
+// ValidateDebPackageFields enforces strict deb822 control-field and Filename hygiene
+// before rendering an APT Packages stanza (rejecting bare CR, NUL, C0/C1/DEL control chars,
+// invalid field names, and unindented newline injection).
+func ValidateDebPackageFields(pkg DebPackage) error {
+	if pkg.Filename != "" {
+		if err := validateDebControlText(pkg.Filename, "Filename"); err != nil {
+			return err
+		}
+		if strings.ContainsAny(pkg.Filename, "\n\t") || strings.HasPrefix(pkg.Filename, " ") || strings.HasPrefix(pkg.Filename, "-") {
+			return fmt.Errorf("unsafe deb Filename %q", pkg.Filename)
+		}
+	}
+	for _, f := range pkg.Fields {
+		if err := validateDebFieldName(f.Name); err != nil {
+			return err
+		}
+		lines := strings.Split(f.Value, "\n")
+		for i, line := range lines {
+			if err := validateDebControlText(line, f.Name); err != nil {
+				return err
+			}
+			if i > 0 && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+				return fmt.Errorf("unindented newline injection in deb822 field %q", f.Name)
+			}
+		}
+	}
+	return nil
+}
+
 // ParseDeb822 parses a single Debian RFC 822 / deb822 control stanza preserving multiline values
 // (such as Description continuation lines and " ." blank-line markers).
 func ParseDeb822(raw []byte) ([]DebField, error) {
@@ -280,7 +345,10 @@ func ParseDeb822(raw []byte) ([]DebField, error) {
 
 	var fields []DebField
 	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
+		line := scanner.Text()
+		if err := validateDebControlText(line, "line"); err != nil {
+			return nil, err
+		}
 		if strings.TrimSpace(line) == "" {
 			if len(fields) > 0 {
 				break
@@ -298,11 +366,11 @@ func ParseDeb822(raw []byte) ([]DebField, error) {
 		if colon <= 0 {
 			return nil, fmt.Errorf("malformed deb822 line %q", line)
 		}
-		name := strings.TrimSpace(line[:colon])
-		value := strings.TrimSpace(line[colon+1:])
-		if strings.ContainsAny(name, " \t\r\n") {
-			return nil, fmt.Errorf("invalid deb822 field name %q", name)
+		name := line[:colon]
+		if err := validateDebFieldName(name); err != nil {
+			return nil, err
 		}
+		value := strings.TrimSpace(line[colon+1:])
 		fields = append(fields, DebField{Name: name, Value: value})
 	}
 	if err := scanner.Err(); err != nil {
@@ -323,6 +391,51 @@ func getDebField(fields []DebField, key string) string {
 	return ""
 }
 
+func sanitizeStanzaSingleLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == 0x00 || r == 0x7f || (r < 0x20 && r != '\t') || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func sanitizeStanzaFieldName(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == ':' {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func sanitizeStanzaValue(s string) string {
+	var cleaned strings.Builder
+	cleaned.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == 0x00 || r == 0x7f || (r < 0x20 && r != '\t' && r != '\n') || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	lines := strings.Split(cleaned.String(), "\n")
+	for i := 1; i < len(lines); i++ {
+		if lines[i] == "" {
+			lines[i] = " ."
+		} else if !strings.HasPrefix(lines[i], " ") && !strings.HasPrefix(lines[i], "\t") {
+			lines[i] = " " + lines[i]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // RenderPackagesStanza formats a DebPackage into a canonical APT Packages stanza.
 func RenderPackagesStanza(pkg DebPackage) string {
 	var b strings.Builder
@@ -338,23 +451,28 @@ func RenderPackagesStanza(pkg DebPackage) string {
 	var descField *DebField
 	for i := range pkg.Fields {
 		f := pkg.Fields[i]
-		lower := strings.ToLower(f.Name)
+		safeName := sanitizeStanzaFieldName(f.Name)
+		if safeName == "" || safeName[0] == '-' || safeName[0] == '#' {
+			continue
+		}
+		lower := strings.ToLower(safeName)
 		if skip[lower] {
 			continue
 		}
+		safeVal := sanitizeStanzaValue(f.Value)
 		if lower == "description" {
-			cp := f
+			cp := DebField{Name: safeName, Value: safeVal}
 			descField = &cp
 			continue
 		}
-		fmt.Fprintf(&b, "%s: %s\n", f.Name, f.Value)
+		fmt.Fprintf(&b, "%s: %s\n", safeName, safeVal)
 	}
-	fmt.Fprintf(&b, "Filename: %s\n", pkg.Filename)
+	fmt.Fprintf(&b, "Filename: %s\n", sanitizeStanzaSingleLine(pkg.Filename))
 	fmt.Fprintf(&b, "Size: %d\n", pkg.Size)
-	fmt.Fprintf(&b, "MD5sum: %s\n", pkg.MD5)
-	fmt.Fprintf(&b, "SHA1: %s\n", pkg.SHA1)
-	fmt.Fprintf(&b, "SHA256: %s\n", pkg.SHA256)
-	fmt.Fprintf(&b, "SHA512: %s\n", pkg.SHA512)
+	fmt.Fprintf(&b, "MD5sum: %s\n", sanitizeStanzaSingleLine(pkg.MD5))
+	fmt.Fprintf(&b, "SHA1: %s\n", sanitizeStanzaSingleLine(pkg.SHA1))
+	fmt.Fprintf(&b, "SHA256: %s\n", sanitizeStanzaSingleLine(pkg.SHA256))
+	fmt.Fprintf(&b, "SHA512: %s\n", sanitizeStanzaSingleLine(pkg.SHA512))
 	if descField != nil {
 		fmt.Fprintf(&b, "%s: %s\n", descField.Name, descField.Value)
 	}

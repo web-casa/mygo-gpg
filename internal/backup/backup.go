@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/auth"
 	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
+	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/platform"
 	"github.com/web-casa/mygo-gpg/internal/vault"
 )
@@ -78,6 +80,8 @@ type ExportResult struct {
 }
 
 type RestoreOptions struct {
+	Context                 context.Context
+	HardwareRegistry        *hwunlock.Registry
 	BackupPath              string
 	TargetStore             *vault.Store
 	Mode                    RestoreMode
@@ -171,6 +175,10 @@ func exportLocked(opts ExportOptions) (*ExportResult, error) {
 	if err != nil {
 		return nil, vault.ErrInvalidCredentials
 	}
+	if err := opts.Store.VerifyHighWaterMark(snap, rootKey); err != nil {
+		crypto.ZeroBytes(plainVault)
+		return nil, err
+	}
 	var payload vault.VaultPayload
 	unmarshalErr := json.Unmarshal(plainVault, &payload)
 	if unmarshalErr != nil {
@@ -181,6 +189,9 @@ func exportLocked(opts ExportOptions) (*ExportResult, error) {
 
 	if !auth.ValidateTOTP(payload.TOTPSecret, opts.TOTPCode) {
 		return nil, errors.New("invalid TOTP code")
+	}
+	if err := opts.Store.CheckAndMarkTOTP("backup.export", payload.TOTPSecret, opts.TOTPCode); err != nil {
+		return nil, err
 	}
 
 	canonicalRec := auth.CanonicalOfflineRecoveryKey(opts.OfflineRecoveryKey)
@@ -213,6 +224,10 @@ func exportLocked(opts ExportOptions) (*ExportResult, error) {
 		}
 		backupState.HardwareSlots = nil
 		backupState.Settings.HighSecurityPerOp = false
+		backupState.HighWaterRequired = false
+		backupState.EpochStartCommitSeq = 0
+		backupState.PrevHighWaterSHA256 = ""
+		backupState.IndexDigest = ""
 		reBox, reErr := crypto.EncryptWithAAD(rootKey, plainVault, vault.PayloadAAD(backupState, snap.Pointer.CommitSeq))
 		if reErr != nil {
 			return nil, reErr
@@ -378,6 +393,9 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		if opts.Username != "" && strings.TrimSpace(opts.Username) != env.Username {
 			return nil, vault.ErrInvalidCredentials
 		}
+		if len(opts.Password) < 12 {
+			return nil, errors.New("master password must be at least 12 characters")
+		}
 		dataKey, err = crypto.UnwrapKeyWithAAD(opts.Password, env.DataKeyByPassword, envelopePasswordAAD(env.VaultID, env.KeyEpoch))
 		if err != nil {
 			return nil, vault.ErrInvalidCredentials
@@ -408,6 +426,9 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	var inner InnerPayload
 	if err := json.Unmarshal(innerPlain, &inner); err != nil {
 		return nil, fmt.Errorf("parse inner backup payload: %w", err)
+	}
+	if inner.State.KeyEpoch == 0 || inner.State.KeyEpoch != env.KeyEpoch || inner.State.VaultID != env.VaultID {
+		return nil, errors.New("backup inner state metadata mismatch against envelope header")
 	}
 
 	var origRootKey []byte
@@ -443,6 +464,9 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		if !auth.ValidateTOTP(payload.TOTPSecret, opts.SecondFactor) {
 			return nil, vault.ErrInvalidSecondFactor
 		}
+		if err := opts.TargetStore.CheckAndMarkTOTP("backup.restore:normal:"+env.VaultID, payload.TOTPSecret, opts.SecondFactor); err != nil {
+			return nil, err
+		}
 	case ModeRecovery:
 		matched, updatedCodes, recErr := auth.ConsumeRecoveryCode(payload.RecoveryCodes, opts.SecondFactor)
 		if recErr != nil {
@@ -466,10 +490,12 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	newState.Settings.HighSecurityPerOp = false
 
 	var existingEpoch, existingCommitSeq uint64
+	var existingSlots []hwunlock.HardwareSlot
 	targetAlreadyInit := false
 	if existingSnap, sErr := opts.TargetStore.ReadSnapshot(); sErr == nil {
 		existingEpoch = existingSnap.State.KeyEpoch
 		existingCommitSeq = existingSnap.Pointer.CommitSeq
+		existingSlots = append([]hwunlock.HardwareSlot(nil), existingSnap.State.HardwareSlots...)
 		targetAlreadyInit = true
 	} else if !errors.Is(sErr, vault.ErrVaultNotInitialized) {
 		return nil, fmt.Errorf("cannot safely inspect existing target vault before restore: %w", sErr)
@@ -547,12 +573,10 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		defer crypto.ZeroBytes(targetRootKey)
 	}
 
-	// Decode backup audit log (check DecodedLen BEFORE allocating) and preserve any existing
-	// target audit.log BEFORE committing the vault so any read/preserve failure aborts cleanly
-	// without discarding newly generated recovery/TOTP credentials.
+	// Decode backup audit log (check DecodedLen BEFORE allocating) and preserve/commit/replace
+	// under a single continuous audit.lock so concurrent Append calls cannot be silently lost.
 	var auditBytes []byte
 	auditPath := opts.TargetStore.AuditPath()
-	var preservedAuditName string
 	if inner.AuditLogBase64 != "" {
 		if int64(base64.StdEncoding.DecodedLen(len(inner.AuditLogBase64))) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("audit log in backup exceeds %d byte cap and was skipped", maxAuditBytes))
@@ -561,38 +585,60 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 		} else if int64(len(decoded)) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("audit log in backup exceeds %d byte cap and was skipped", maxAuditBytes))
 		} else {
-			var pErr error
-			preservedAuditName, pErr = audit.PreserveExisting(auditPath, "pre-restore", maxAuditBytes)
-			if pErr != nil {
-				return nil, fmt.Errorf("preserve existing audit.log before restore: %w", pErr)
-			}
 			auditBytes = decoded
 		}
 	}
 
-	snap, err := opts.TargetStore.ReplaceFromRestoreWithPolicy(newState, payload, targetRootKey, vault.RestoreCommitPolicy{
+	policy := vault.RestoreCommitPolicy{
 		ForceOverwrite:    opts.ForceOverwrite,
 		CheckExpected:     true,
 		ExpectInitialized: targetAlreadyInit,
 		ExpectedKeyEpoch:  existingEpoch,
 		ExpectedCommitSeq: existingCommitSeq,
-	})
-	if err != nil {
-		if preservedAuditName != "" {
-			_ = os.Remove(filepath.Join(filepath.Dir(auditPath), preservedAuditName))
-		}
-		return nil, err
 	}
-
-	if preservedAuditName != "" {
-		warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before restoring backup audit history", preservedAuditName))
+	var snap *vault.Snapshot
+	var preservedAuditName string
+	enteredCommit := false
+	committed := false
+	commitFn := func() error {
+		enteredCommit = true
+		var cErr error
+		snap, cErr = opts.TargetStore.ReplaceFromRestoreWithPolicy(newState, payload, targetRootKey, policy)
+		if cErr != nil {
+			return cErr
+		}
+		committed = true
+		return nil
 	}
 	if auditBytes != nil {
-		if syncWarn, wErr := audit.ReplaceLocked(auditPath, auditBytes); wErr != nil {
-			warnings = append(warnings, fmt.Sprintf("could not restore audit.log: %v", wErr))
+		var syncWarn error
+		preservedAuditName, syncWarn, err = audit.PreserveCommitAndReplace(auditPath, "pre-restore", maxAuditBytes, auditBytes, commitFn)
+		if !committed && err != nil {
+			if !enteredCommit {
+				return nil, fmt.Errorf("preserve existing audit.log before restore: %w", err)
+			}
+			return nil, err
+		}
+		if preservedAuditName != "" {
+			warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before restoring backup audit history", preservedAuditName))
+		}
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("could not restore audit.log: %v", err))
 		} else if syncWarn != nil {
 			warnings = append(warnings, fmt.Sprintf("sync audit.log directory after restore: %v", syncWarn))
 		}
+	} else {
+		if err = commitFn(); err != nil {
+			return nil, err
+		}
+	}
+
+	if opts.HardwareRegistry != nil && len(existingSlots) > 0 {
+		cleanupCtx := opts.Context
+		if cleanupCtx == nil {
+			cleanupCtx = context.Background()
+		}
+		warnings = append(warnings, vault.CleanupHardwareSlots(cleanupCtx, opts.HardwareRegistry, existingSlots)...)
 	}
 
 	backupUpdated := false

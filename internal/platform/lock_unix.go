@@ -55,6 +55,9 @@ func SyncDir(dir string) error {
 	sErr := d.Sync()
 	cErr := d.Close()
 	if sErr != nil {
+		if errors.Is(sErr, unix.EINVAL) || errors.Is(sErr, unix.ENOTSUP) || errors.Is(sErr, unix.EOPNOTSUPP) {
+			return fmt.Errorf("%w: %v", ErrDirSyncUnsupported, sErr)
+		}
 		return sErr
 	}
 	return cErr

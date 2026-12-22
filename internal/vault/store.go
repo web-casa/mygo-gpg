@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/web-casa/mygo-gpg/internal/auth"
@@ -95,17 +95,21 @@ func DefaultSettings() VaultSettings {
 }
 
 type State struct {
-	SchemaVersion   int                     `json:"schema_version"`
-	VaultID         string                  `json:"vault_id"`
-	Username        string                  `json:"username"`
-	KeyEpoch        uint64                  `json:"key_epoch"`
-	CreatedAt       time.Time               `json:"created_at"`
-	UpdatedAt       time.Time               `json:"updated_at"`
-	PasswordSlot    crypto.WrappedKey       `json:"password_slot"`
-	RecoverySlot    crypto.WrappedKey       `json:"recovery_slot"`
-	RecoveryKeyHint string                  `json:"recovery_key_hint"`
-	HardwareSlots   []hwunlock.HardwareSlot `json:"hardware_slots,omitempty"`
-	Settings        VaultSettings           `json:"settings"`
+	SchemaVersion       int                     `json:"schema_version"`
+	VaultID             string                  `json:"vault_id"`
+	Username            string                  `json:"username"`
+	KeyEpoch            uint64                  `json:"key_epoch"`
+	CreatedAt           time.Time               `json:"created_at"`
+	UpdatedAt           time.Time               `json:"updated_at"`
+	PasswordSlot        crypto.WrappedKey       `json:"password_slot"`
+	RecoverySlot        crypto.WrappedKey       `json:"recovery_slot"`
+	RecoveryKeyHint     string                  `json:"recovery_key_hint"`
+	HardwareSlots       []hwunlock.HardwareSlot `json:"hardware_slots,omitempty"`
+	Settings            VaultSettings           `json:"settings"`
+	HighWaterRequired   bool                    `json:"high_water_required,omitempty"`
+	EpochStartCommitSeq uint64                  `json:"epoch_start_commit_seq,omitempty"`
+	PrevHighWaterSHA256 string                  `json:"prev_high_water_sha256,omitempty"`
+	IndexDigest         string                  `json:"index_digest,omitempty"`
 }
 
 type VaultPayload struct {
@@ -151,17 +155,8 @@ type Snapshot struct {
 
 // Store manages one Vault directory using immutable generation commits under .lock.
 type Store struct {
-	vaultID   string
-	vaultDir  string
-	guardOnce sync.Once
-	totpGuard *auth.TOTPReplayGuard
-}
-
-func (s *Store) totpReplayGuard() *auth.TOTPReplayGuard {
-	s.guardOnce.Do(func() {
-		s.totpGuard = auth.NewTOTPReplayGuard()
-	})
-	return s.totpGuard
+	vaultID  string
+	vaultDir string
 }
 
 func NewStore(vaultID, vaultDir string) (*Store, error) {
@@ -173,9 +168,8 @@ func NewStore(vaultID, vaultDir string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{
-		vaultID:   vaultID,
-		vaultDir:  abs,
-		totpGuard: auth.NewTOTPReplayGuard(),
+		vaultID:  vaultID,
+		vaultDir: abs,
 	}, nil
 }
 
@@ -205,8 +199,52 @@ func (s *Store) currentPath() string {
 func (s *Store) highWaterPath() string {
 	return filepath.Join(s.vaultDir, "highwater.json")
 }
+func (s *Store) totpReplayPath() string {
+	return filepath.Join(s.vaultDir, "totp_replay.json")
+}
 func (s *Store) generationsDir() string {
 	return filepath.Join(s.vaultDir, "generations")
+}
+
+const maxTOTPReplayEntries = 4096
+
+// CheckAndMarkTOTP enforces persistent, cross-Store/cross-restart TOTP replay protection
+// backed by a 0600 totp_replay.json file under vault.lock (storing only SHA-256 digests).
+func (s *Store) CheckAndMarkTOTP(scope, secret, code string) error {
+	return s.WithLock(func() error {
+		return s.checkAndMarkTOTPUnlocked(scope, secret, code, time.Now().UTC())
+	})
+}
+
+func (s *Store) checkAndMarkTOTPUnlocked(scope, secret, code string, now time.Time) error {
+	if strings.TrimSpace(code) == "" {
+		return ErrInvalidSecondFactor
+	}
+	seen := make(map[string]time.Time)
+	raw, err := platform.ReadRegularFileNoSymlink(s.totpReplayPath(), maxStateFileBytes)
+	if err == nil {
+		if jErr := json.Unmarshal(raw, &seen); jErr != nil {
+			return fmt.Errorf("parse TOTP replay guard state: %w", jErr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read TOTP replay guard state: %w", err)
+	}
+	if seen == nil {
+		seen = make(map[string]time.Time)
+	}
+	if !auth.CheckAndMarkMap(seen, scope, secret, code, now) {
+		return fmt.Errorf("%w: TOTP code already used", ErrInvalidSecondFactor)
+	}
+	if len(seen) > maxTOTPReplayEntries {
+		return errors.New("TOTP replay guard capacity exceeded; wait for window expiration")
+	}
+	if err := os.MkdirAll(s.vaultDir, 0o700); err != nil {
+		return fmt.Errorf("prepare vault directory for TOTP replay guard: %w", err)
+	}
+	if _, wErr := writeJSONAtomicFn(s.totpReplayPath(), seen, 0o600); wErr != nil {
+		return fmt.Errorf("persist TOTP replay guard state: %w", wErr)
+	}
+	return nil
 }
 
 type highWaterMark struct {
@@ -247,7 +285,7 @@ func (s *Store) WithLock(fn func() error) error {
 }
 
 func (s *Store) checkDeleted() (bool, error) {
-	_, err := os.Stat(s.tombstonePath())
+	_, err := os.Lstat(s.tombstonePath())
 	if err == nil {
 		return true, nil
 	}
@@ -259,7 +297,7 @@ func (s *Store) checkDeleted() (bool, error) {
 }
 
 func (s *Store) Initialized() bool {
-	_, err := os.Stat(s.currentPath())
+	_, err := os.Lstat(s.currentPath())
 	return err == nil
 }
 
@@ -272,18 +310,28 @@ func recoverySlotAAD(vaultID string, keyEpoch uint64) []byte {
 }
 
 // StatePolicyDigest produces a canonical SHA-256 commitment over ALL security-relevant plaintext
-// fields in state.json (username, complete VaultSettings, and every bound hardware slot's
-// ID/Kind/TrustTier/CredentialID/ExternalBlob) so any offline tampering with state.json or
-// manifest.json fails vault.enc AEAD decryption cryptographically.
+// fields in state.json (username, complete VaultSettings, every bound hardware slot's
+// ID/Kind/TrustTier/CredentialID/ExternalBlob, and v4 high-water / index commitments) so any offline
+// tampering with state.json, index.json, or manifest.json fails vault.enc AEAD decryption.
 func StatePolicyDigest(state State) string {
 	slots := make([]hwunlock.HardwareSlot, len(state.HardwareSlots))
 	copy(slots, state.HardwareSlots)
 	sort.Slice(slots, func(i, j int) bool {
 		return slots[i].SlotID < slots[j].SlotID
 	})
-	fields := make([]string, 0, 24+len(slots)*5)
+	useV4 := state.HighWaterRequired ||
+		state.EpochStartCommitSeq != 0 ||
+		state.PrevHighWaterSHA256 != "" ||
+		state.IndexDigest != ""
+	versionTag := "policy-v3"
+	extraCap := 0
+	if useV4 {
+		versionTag = "policy-v4"
+		extraCap = 4
+	}
+	fields := make([]string, 0, 24+extraCap+len(slots)*5)
 	fields = append(fields,
-		"policy-v3",
+		versionTag,
 		state.Username,
 		strconv.FormatBool(state.Settings.HighSecurityPerOp),
 		strconv.Itoa(state.Settings.AutoLockMinutes),
@@ -310,6 +358,14 @@ func StatePolicyDigest(state State) string {
 	)
 	for _, sl := range slots {
 		fields = append(fields, sl.SlotID, string(sl.Kind), string(sl.TrustTier), sl.CredentialID, crypto.SHA256Hex([]byte(sl.ExternalBlob)))
+	}
+	if useV4 {
+		fields = append(fields,
+			strconv.FormatBool(state.HighWaterRequired),
+			strconv.FormatUint(state.EpochStartCommitSeq, 10),
+			state.PrevHighWaterSHA256,
+			state.IndexDigest,
+		)
 	}
 	return crypto.SHA256Hex(crypto.BuildAAD(fields...))
 }
@@ -461,7 +517,7 @@ func (s *Store) readSnapshotUnlocked() (*Snapshot, error) {
 }
 
 func (s *Store) readSnapshotAndEncBytesUnlocked() (*Snapshot, []byte, error) {
-	rawPtr, err := fsutil.ReadFileLimited(s.currentPath(), maxStateFileBytes)
+	rawPtr, err := platform.ReadRegularFileNoSymlink(s.currentPath(), maxStateFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil, ErrVaultNotInitialized
@@ -491,6 +547,11 @@ func (s *Store) readSnapshotAndEncBytesUnlocked() (*Snapshot, []byte, error) {
 	}
 	if state.VaultID != s.vaultID || state.KeyEpoch != ptr.KeyEpoch {
 		return nil, nil, errors.New("state.json vault_id or key_epoch mismatch against CURRENT pointer")
+	}
+	if state.IndexDigest != "" {
+		if subtle.ConstantTimeCompare([]byte(crypto.SHA256Hex(verifiedFiles["index.json"])), []byte(state.IndexDigest)) != 1 {
+			return nil, nil, errors.New("index.json integrity digest mismatch against authenticated state.json")
+		}
 	}
 
 	var idx VaultIndex
@@ -556,17 +617,7 @@ func readAndVerifyGenerationManifest(genDir string, ptr CurrentPointer) (map[str
 }
 
 func readRegularNoSymlink(path string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink vault file %q", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing non-regular vault file %q", path)
-	}
-	return fsutil.ReadFileLimited(path, limit)
+	return platform.ReadRegularFileNoSymlink(path, limit)
 }
 
 // ReadSnapshotWithEncryptedVault reads and verifies CURRENT + manifest + state + index + vault.enc
@@ -620,10 +671,21 @@ func (s *Store) decryptPayloadFromBytes(snap *Snapshot, encBytes, rootKey []byte
 	return &payload, nil
 }
 
+// VerifyHighWaterMark verifies the vault's on-disk highwater.json against snap and rootKey.
+func (s *Store) VerifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
+	if snap == nil {
+		return errors.New("snapshot is required to verify high-water mark")
+	}
+	return s.verifyHighWaterMark(snap, rootKey)
+}
+
 func (s *Store) verifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
 	hwRaw, hwErr := readRegularNoSymlink(s.highWaterPath(), maxStateFileBytes)
 	if hwErr != nil {
 		if errors.Is(hwErr, os.ErrNotExist) {
+			if snap.State.HighWaterRequired {
+				return errors.New("vault high-water mark missing but required by authenticated state")
+			}
 			return nil
 		}
 		return fmt.Errorf("inspect vault high-water mark: %w", hwErr)
@@ -645,9 +707,13 @@ func (s *Store) verifyHighWaterMark(snap *Snapshot, rootKey []byte) error {
 	gotBytes, err1 := base64.StdEncoding.DecodeString(hw.Tag)
 	expBytes, err2 := base64.StdEncoding.DecodeString(expectedTag)
 	if err1 != nil || err2 != nil || !hmac.Equal(gotBytes, expBytes) {
-		// Allow a stale lower-epoch high-water mark strictly when CURRENT has already advanced to a
-		// newer key_epoch (crash window between committing CURRENT and updating highwater.json).
-		if hw.KeyEpoch < snap.State.KeyEpoch {
+		// Allow a stale lower-epoch high-water mark strictly during the genuine epoch-rotation
+		// crash window whose exact raw bytes were authenticated in state.json (PrevHighWaterSHA256).
+		if hw.KeyEpoch < snap.State.KeyEpoch &&
+			snap.State.EpochStartCommitSeq > 0 &&
+			snap.Pointer.CommitSeq == snap.State.EpochStartCommitSeq &&
+			snap.State.PrevHighWaterSHA256 != "" &&
+			subtle.ConstantTimeCompare([]byte(crypto.SHA256Hex(hwRaw)), []byte(snap.State.PrevHighWaterSHA256)) == 1 {
 			return nil
 		}
 		return fmt.Errorf("vault high-water mark integrity verification failed (epoch=%d seq=%d)", hw.KeyEpoch, hw.CommitSeq)
@@ -709,9 +775,9 @@ func (s *Store) UnlockWithPassword(username, password, secondFactor string) (*Un
 		usedRecovery := false
 		now := time.Now().UTC()
 		if auth.ValidateTOTP(payload.TOTPSecret, secondFactor) {
-			if !s.totpReplayGuard().CheckAndMark("vault.unlock", payload.TOTPSecret, secondFactor, now) {
+			if err := s.checkAndMarkTOTPUnlocked("vault.unlock", payload.TOTPSecret, secondFactor, now); err != nil {
 				crypto.ZeroBytes(rootKey)
-				return ErrInvalidSecondFactor
+				return err
 			}
 		} else {
 			matched, updatedCodes, recErr := auth.ConsumeRecoveryCode(payload.RecoveryCodes, secondFactor)
@@ -883,11 +949,37 @@ func (s *Store) mutatePayloadWithOptions(rootKey []byte, expectedCommitSeq uint6
 	return newSnap, updatedPayload, err
 }
 
+// CleanupHardwareSlots attempts provider.Remove on each invalidated hardware slot and returns
+// warning messages for any slot whose provider is unavailable or failed to remove.
+func CleanupHardwareSlots(ctx context.Context, reg *hwunlock.Registry, slots []hwunlock.HardwareSlot) []string {
+	if reg == nil || len(slots) == 0 {
+		return nil
+	}
+	var warnings []string
+	for _, sl := range slots {
+		p, err := reg.Get(sl.Kind)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("hardware slot %q (%s) provider unavailable for cleanup: %v", sl.Label, sl.Kind, err))
+			continue
+		}
+		if err := p.Remove(ctx, sl); err != nil {
+			warnings = append(warnings, fmt.Sprintf("failed to remove hardware slot %q (%s) from provider: %v", sl.Label, sl.Kind, err))
+		}
+	}
+	return warnings
+}
+
 // ChangePassword rotates the master password slot. When rotateRootKey is true, it increments keyEpoch,
 // generates a fresh 32-byte rootKey, invalidates old hardware slots, and re-wraps the recovery slot.
 // If HighSecurityPerOp is enabled, hwAuthorized MUST be true (verified via TrustTierHardware by caller)
-// before rotating rootKey or clearing hardware slots.
+// for ALL password changes.
 func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKey bool, existingRecoveryKey string, hwAuthorized bool) (*Snapshot, []byte, string, []string, error) {
+	return s.ChangePasswordWithRegistry(context.Background(), nil, currentPassword, newPassword, rotateRootKey, existingRecoveryKey, hwAuthorized)
+}
+
+// ChangePasswordWithRegistry behaves like ChangePassword and, when reg is non-nil and rootKey rotates,
+// calls CleanupHardwareSlots outside vault.lock for any invalidated hardware slots.
+func (s *Store) ChangePasswordWithRegistry(ctx context.Context, reg *hwunlock.Registry, currentPassword, newPassword string, rotateRootKey bool, existingRecoveryKey string, hwAuthorized bool) (*Snapshot, []byte, string, []string, error) {
 	if len(newPassword) < 12 {
 		return nil, nil, "", nil, errors.New("new master password must be at least 12 characters")
 	}
@@ -895,13 +987,14 @@ func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKe
 	var outRootKey []byte
 	var newRecoveryKey string
 	var invalidatedSlots []string
+	var slotsToClean []hwunlock.HardwareSlot
 
 	err := s.WithLock(func() error {
 		snap, encBytes, err := s.readSnapshotAndEncBytesUnlocked()
 		if err != nil {
 			return err
 		}
-		if snap.State.Settings.HighSecurityPerOp && rotateRootKey && !hwAuthorized {
+		if snap.State.Settings.HighSecurityPerOp && !hwAuthorized {
 			return hwunlock.ErrHighSecTierRequired
 		}
 		oldRootKey, err := crypto.UnwrapKeyWithAAD(currentPassword, snap.State.PasswordSlot, passwordSlotAAD(s.vaultID, snap.State.KeyEpoch))
@@ -929,6 +1022,7 @@ func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKe
 			nextRootKey = fresh
 			stateCopy.KeyEpoch++
 
+			slotsToClean = append([]hwunlock.HardwareSlot(nil), stateCopy.HardwareSlots...)
 			for _, hs := range stateCopy.HardwareSlots {
 				invalidatedSlots = append(invalidatedSlots, hs.Label)
 			}
@@ -979,7 +1073,15 @@ func (s *Store) ChangePassword(currentPassword, newPassword string, rotateRootKe
 		outRootKey = nextRootKey
 		return nil
 	})
-	return outSnap, outRootKey, newRecoveryKey, invalidatedSlots, err
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+	if reg != nil && len(slotsToClean) > 0 {
+		for _, w := range CleanupHardwareSlots(ctx, reg, slotsToClean) {
+			outSnap.SyncWarning = appendWarning(outSnap.SyncWarning, w)
+		}
+	}
+	return outSnap, outRootKey, newRecoveryKey, invalidatedSlots, nil
 }
 
 type OfflineRecoveryOptions struct {
@@ -1003,6 +1105,12 @@ type OfflineRecoveryResult struct {
 // (keyEpoch++) to invalidate compromised/old password and hardware slots, sets a new master password,
 // and optionally rotates the offline recovery key and TOTP+recovery codes.
 func (s *Store) RecoverWithOfflineKey(opts OfflineRecoveryOptions) (*OfflineRecoveryResult, error) {
+	return s.RecoverWithOfflineKeyWithRegistry(context.Background(), nil, opts)
+}
+
+// RecoverWithOfflineKeyWithRegistry behaves like RecoverWithOfflineKey and, when reg is non-nil,
+// calls CleanupHardwareSlots outside vault.lock for any invalidated hardware slots.
+func (s *Store) RecoverWithOfflineKeyWithRegistry(ctx context.Context, reg *hwunlock.Registry, opts OfflineRecoveryOptions) (*OfflineRecoveryResult, error) {
 	canonicalRec := auth.CanonicalOfflineRecoveryKey(opts.OfflineRecoveryKey)
 	if canonicalRec == "" {
 		return nil, errors.New("offline recovery key is required")
@@ -1012,6 +1120,7 @@ func (s *Store) RecoverWithOfflineKey(opts OfflineRecoveryOptions) (*OfflineReco
 	}
 
 	var res *OfflineRecoveryResult
+	var slotsToClean []hwunlock.HardwareSlot
 	err := s.WithLock(func() error {
 		snap, err := s.readSnapshotUnlocked()
 		if err != nil {
@@ -1035,6 +1144,7 @@ func (s *Store) RecoverWithOfflineKey(opts OfflineRecoveryOptions) (*OfflineReco
 
 		stateCopy := snap.State
 		stateCopy.KeyEpoch++
+		slotsToClean = append([]hwunlock.HardwareSlot(nil), stateCopy.HardwareSlots...)
 		var invalidated []string
 		for _, hs := range stateCopy.HardwareSlots {
 			invalidated = append(invalidated, hs.Label)
@@ -1105,7 +1215,15 @@ func (s *Store) RecoverWithOfflineKey(opts OfflineRecoveryOptions) (*OfflineReco
 		}
 		return nil
 	})
-	return res, err
+	if err != nil {
+		return nil, err
+	}
+	if reg != nil && len(slotsToClean) > 0 {
+		for _, w := range CleanupHardwareSlots(ctx, reg, slotsToClean) {
+			res.Snapshot.SyncWarning = appendWarning(res.Snapshot.SyncWarning, w)
+		}
+	}
+	return res, nil
 }
 
 // EnrollHardwareSlot binds a new biometric/Passkey device to the current keyEpoch.
@@ -1339,6 +1457,9 @@ func (s *Store) ReplaceFromRestore(state State, payload VaultPayload, rootKey []
 // ReplaceFromRestoreWithPolicy atomically validates policy preconditions under the vault lock
 // and writes a fully-prepared state+payload under rootKey as a new generation.
 func (s *Store) ReplaceFromRestoreWithPolicy(newState State, payload VaultPayload, rootKey []byte, policy RestoreCommitPolicy) (*Snapshot, error) {
+	if newState.KeyEpoch == 0 {
+		return nil, errors.New("invalid key_epoch 0 during restore")
+	}
 	var snap *Snapshot
 	err := s.WithLock(func() error {
 		if err := os.MkdirAll(s.generationsDir(), 0o700); err != nil {
@@ -1401,16 +1522,46 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 	genDir := filepath.Join(s.generationsDir(), genName)
 
 	// Guard: NEVER remove a directory that CURRENT already points to!
-	if curBytes, err := fsutil.ReadFileLimited(s.currentPath(), maxStateFileBytes); err == nil {
+	hasPrevPtr := false
+	prevEpoch := uint64(0)
+	if curBytes, err := platform.ReadRegularFileNoSymlink(s.currentPath(), maxStateFileBytes); err == nil {
 		var curPtr CurrentPointer
-		if json.Unmarshal(curBytes, &curPtr) == nil && curPtr.Generation == genName {
-			return nil, fmt.Errorf("refusing to overwrite active CURRENT generation %s", genName)
+		if json.Unmarshal(curBytes, &curPtr) == nil {
+			if curPtr.Generation == genName {
+				return nil, fmt.Errorf("refusing to overwrite active CURRENT generation %s", genName)
+			}
+			hasPrevPtr = true
+			prevEpoch = curPtr.KeyEpoch
 		}
 	}
 
 	now := time.Now().UTC()
 	state.SchemaVersion = vaultSchemaVersion
 	state.VaultID = s.vaultID
+	state.HighWaterRequired = true
+
+	if commitSeq == 1 || !hasPrevPtr || prevEpoch != state.KeyEpoch || state.EpochStartCommitSeq == 0 {
+		state.EpochStartCommitSeq = commitSeq
+		state.PrevHighWaterSHA256 = ""
+		if hasPrevPtr && prevEpoch < state.KeyEpoch {
+			oldHWRaw, hwErr := platform.ReadRegularFileNoSymlink(s.highWaterPath(), maxStateFileBytes)
+			if hwErr == nil {
+				state.PrevHighWaterSHA256 = crypto.SHA256Hex(oldHWRaw)
+			} else if !errors.Is(hwErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("read prior high-water mark before epoch rotation: %w", hwErr)
+			}
+		}
+	} else if commitSeq > state.EpochStartCommitSeq {
+		state.PrevHighWaterSHA256 = ""
+	}
+
+	// Build and marshal index.json BEFORE sealing vault.enc so IndexDigest is AEAD-authenticated.
+	idx := buildIndex(state, payload, commitSeq, now)
+	indexBytes, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	state.IndexDigest = crypto.SHA256Hex(indexBytes)
 
 	// Encrypt vault payload bound to (vaultID, keyEpoch, commitSeq, statePolicyDigest).
 	plainPayload, err := json.Marshal(payload)
@@ -1429,12 +1580,6 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 	}
 
 	stateBytes, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-
-	idx := buildIndex(state, payload, commitSeq, now)
-	indexBytes, err := json.MarshalIndent(idx, "", "  ")
 	if err != nil {
 		return nil, err
 	}
@@ -1526,23 +1671,42 @@ func (s *Store) commitGenerationUnlocked(commitSeq uint64, state State, payload 
 		Generation:    genName,
 		UpdatedAt:     now,
 	}
+
+	_, hwStatErr := os.Lstat(s.highWaterPath())
+	hwExists := hwStatErr == nil
+	var syncWarnStr string
+
+	// On initial commit (or when highwater.json does not yet exist / CURRENT is absent), persist
+	// highwater.json BEFORE CURRENT so CURRENT never exists without a required highwater.json.
+	if !hwExists || !hasPrevPtr {
+		hwWarn, hwErr := writeJSONAtomicFn(s.highWaterPath(), hw, 0o600)
+		if hwErr != nil {
+			return nil, fmt.Errorf("persist initial high-water mark: %w", hwErr)
+		}
+		if hwWarn != nil {
+			syncWarnStr = appendWarning(syncWarnStr, hwWarn.Error())
+		}
+	}
+
 	syncWarn, err := writeJSONAtomicFn(s.currentPath(), ptr, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	committed = true
 
-	var syncWarnStr string
 	if syncWarn != nil {
 		syncWarnStr = appendWarning(syncWarnStr, syncWarn.Error())
 	}
 
-	// CURRENT is already committed: never discard the committed Snapshot or newly issued
-	// credentials if highwater.json persistence fails; surface the failure via SyncWarning.
-	if hwWarn, hwErr := writeJSONAtomicFn(s.highWaterPath(), hw, 0o600); hwErr != nil {
-		syncWarnStr = appendWarning(syncWarnStr, fmt.Sprintf("persist high-water mark: %v", hwErr))
-	} else if hwWarn != nil {
-		syncWarnStr = appendWarning(syncWarnStr, hwWarn.Error())
+	// On subsequent commits where highwater.json already exists, CURRENT is already committed:
+	// never discard the committed Snapshot or newly issued credentials if highwater.json update
+	// fails; surface the failure via SyncWarning.
+	if hwExists && hasPrevPtr {
+		if hwWarn, hwErr := writeJSONAtomicFn(s.highWaterPath(), hw, 0o600); hwErr != nil {
+			syncWarnStr = appendWarning(syncWarnStr, fmt.Sprintf("persist high-water mark: %v", hwErr))
+		} else if hwWarn != nil {
+			syncWarnStr = appendWarning(syncWarnStr, hwWarn.Error())
+		}
 	}
 
 	// Only prune prior generations when directory fsync succeeded or is natively unsupported on the

@@ -166,6 +166,11 @@ func TestCodexC10ExportPubJSONFormatAndBinaryLossless(t *testing.T) {
 	initData := r.mustRunJSON(masterPw+"\n"+masterPw+"\n", "vault", "init", "--username", "alice")
 	totpSecret := initData["totp_secret"].(string)
 	freshTOTP := func() string {
+		if matches, err := filepath.Glob(filepath.Join(dataDir, "vaults", "*", "totp_replay.json")); err == nil {
+			for _, m := range matches {
+				_ = os.Remove(m)
+			}
+		}
 		code, err := totp.GenerateCode(totpSecret, time.Now().UTC())
 		if err != nil {
 			t.Fatal(err)

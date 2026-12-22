@@ -170,6 +170,41 @@ func PreserveAndReplace(auditPath string, newContent []byte, backupPrefix string
 	return preservedName, err
 }
 
+// PreserveCommitAndReplace holds the shared audit advisory lock continuously across
+// preserveExistingUnlocked -> commitFn() -> atomic replacement of auditPath with newContent.
+// If commitFn returns an error, any newly created preserved backup file is removed.
+// If newContent is nil, auditPath is preserved and commitFn runs without replacing auditPath.
+func PreserveCommitAndReplace(auditPath, backupPrefix string, maxBytes int64, newContent []byte, commitFn func() error) (preservedName string, syncWarn error, err error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxAuditBytes
+	}
+	err = withLock(auditPath, func() error {
+		var pErr error
+		preservedName, pErr = preserveExistingUnlocked(auditPath, backupPrefix, maxBytes)
+		if pErr != nil {
+			return pErr
+		}
+		if commitFn != nil {
+			if cErr := commitFn(); cErr != nil {
+				if preservedName != "" {
+					_ = os.Remove(filepath.Join(filepath.Dir(auditPath), preservedName))
+					preservedName = ""
+				}
+				return cErr
+			}
+		}
+		if newContent != nil {
+			var wErr error
+			syncWarn, wErr = fsutil.WriteFileAtomic(auditPath, newContent, 0o600)
+			if wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	})
+	return preservedName, syncWarn, err
+}
+
 func (l Logger) List(limit int) (ListResult, error) {
 	if limit <= 0 {
 		limit = defaultLimit

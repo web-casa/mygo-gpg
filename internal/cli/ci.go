@@ -400,13 +400,20 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 	{
 		var keyFile, passFile, outPath string
 		var pubKeyFiles []string
+		var requireValidSig, allowUnverifiedSig bool
 		decCmd := &cobra.Command{
 			Use:   "decrypt <file>",
-			Short: "Safely decrypt a file in headless CI mode (staging first until MDC/AEAD passes)",
+			Short: "Safely decrypt a file in headless CI mode (staging first until MDC/AEAD and signature checks pass)",
 			Args:  cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
 				if outPath == "" {
 					return rc.emitFail(nil, errors.New("--output is required"), nil)
+				}
+				if requireValidSig && allowUnverifiedSig {
+					return rc.emitFail(nil, errors.New("--require-valid-sig and --allow-unverified-sig are mutually exclusive"), nil)
+				}
+				if requireValidSig && len(pubKeyFiles) == 0 {
+					return rc.emitFail(nil, errors.New("--require-valid-sig requires at least one --pubkey"), nil)
 				}
 				kr, err := app.LoadCIDecryptKeyRing(keyFile, passFile)
 				if err != nil {
@@ -419,9 +426,11 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 						return rc.emitFail(nil, err, nil)
 					}
 				}
+				requireSig := requireValidSig || (len(pubKeyFiles) > 0 && !allowUnverifiedSig)
 				res, err := pgp.DecryptFileSafe(cmd.Context(), args[0], outPath, pgp.DecryptOptions{
-					KeyRing:       kr,
-					VerifyKeyRing: verifyKR,
+					KeyRing:               kr,
+					VerifyKeyRing:         verifyKR,
+					RequireValidSignature: requireSig,
 				})
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
@@ -433,7 +442,9 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 		}
 		decCmd.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file")
 		decCmd.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file")
-		decCmd.Flags().StringArrayVar(&pubKeyFiles, "pubkey", nil, "Optional signer public key file(s) for verification")
+		decCmd.Flags().StringArrayVar(&pubKeyFiles, "pubkey", nil, "Optional signer public key file(s) for verification (fail-closed unless --allow-unverified-sig is set)")
+		decCmd.Flags().BoolVar(&requireValidSig, "require-valid-sig", false, "Require a valid signature (requires --pubkey)")
+		decCmd.Flags().BoolVar(&allowUnverifiedSig, "allow-unverified-sig", false, "Explicitly opt out of fail-closed signature verification when --pubkey is supplied")
 		decCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output plaintext file path")
 		ciCmd.AddCommand(decCmd)
 	}

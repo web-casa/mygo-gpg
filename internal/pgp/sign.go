@@ -344,14 +344,60 @@ func matchSigningSubkey(sig *packet.Signature, signer *openpgp.Entity, signingPu
 	return nil
 }
 
+// ValidatePublicKeyPolicy enforces the unified OpenPGP public key algorithm and minimum
+// strength policy across verification paths, rejecting weak/deprecated algorithms while
+// allowing modern RFC 9580 and PQC algorithms supported by ProtonMail/go-crypto.
+func ValidatePublicKeyPolicy(pk *packet.PublicKey) error {
+	if pk == nil {
+		return errors.New("public key is nil")
+	}
+	switch pk.PubKeyAlgo {
+	case packet.PubKeyAlgoDSA:
+		return errors.New("disallowed weak/deprecated public key algorithm: DSA")
+	case packet.PubKeyAlgoElGamal:
+		return errors.New("disallowed weak/deprecated public key algorithm: ElGamal")
+	case packet.PubKeyAlgoRSA, packet.PubKeyAlgoRSASignOnly, packet.PubKeyAlgoRSAEncryptOnly:
+		bits, err := pk.BitLength()
+		if err != nil {
+			return fmt.Errorf("unable to determine RSA key length: %w", err)
+		}
+		if bits < 2048 {
+			return fmt.Errorf("RSA key length %d bits is below minimum policy of 2048 bits", bits)
+		}
+		return nil
+	case packet.PubKeyAlgoECDSA:
+		bits, err := pk.BitLength()
+		if err != nil {
+			return fmt.Errorf("unable to determine ECDSA key length: %w", err)
+		}
+		if bits < 256 {
+			return fmt.Errorf("ECDSA key length %d bits is below minimum policy of 256 bits", bits)
+		}
+		return nil
+	case packet.PubKeyAlgoEdDSA,
+		packet.PubKeyAlgoEd25519, packet.PubKeyAlgoEd448,
+		packet.PubKeyAlgoX25519, packet.PubKeyAlgoX448,
+		packet.PubKeyAlgoMldsa65Ed25519, packet.PubKeyAlgoMldsa87Ed448,
+		packet.PubKeyAlgoMlkem768X25519, packet.PubKeyAlgoMlkem1024X448,
+		packet.PubKeyAlgoSlhdsaShake128s, packet.PubKeyAlgoSlhdsaShake128f, packet.PubKeyAlgoSlhdsaShake256s:
+		return nil
+	default:
+		return fmt.Errorf("unsupported or disallowed public key algorithm: %s", AlgoName(pk.PubKeyAlgo))
+	}
+}
+
 // validateSignatureSemantics checks signature expiration, primary key/identity revocation and expiry,
-// and signing subkey revocation, expiry, binding-signature expiry, and signing capability flag.
+// public key algorithm/strength policy, and signing subkey revocation, expiry, binding-signature expiry,
+// and signing capability flag.
 func validateSignatureSemantics(sig *packet.Signature, signer *openpgp.Entity, signingPub *packet.PublicKey, now time.Time) (status, reason string) {
 	if sig != nil && sig.SigExpired(now) {
 		return "EXPIRED", "signature has expired"
 	}
 	if signer == nil {
 		return "NOKEY", "unknown signing key"
+	}
+	if err := ValidatePublicKeyPolicy(signer.PrimaryKey); err != nil {
+		return "FAILED", "signing primary key rejected by algorithm policy: " + err.Error()
 	}
 	if signer.Revoked(now) {
 		return "REVOKED", "signing primary key is revoked"
@@ -375,7 +421,15 @@ func validateSignatureSemantics(sig *packet.Signature, signer *openpgp.Entity, s
 		if sk.Sig.FlagsValid && !sk.Sig.FlagSign {
 			return "FAILED", "signing subkey does not have signing capability"
 		}
+		if err := ValidatePublicKeyPolicy(sk.PublicKey); err != nil {
+			return "FAILED", "signing subkey rejected by algorithm policy: " + err.Error()
+		}
 		return "OK", ""
+	}
+	if signingPub != nil && signingPub != signer.PrimaryKey {
+		if err := ValidatePublicKeyPolicy(signingPub); err != nil {
+			return "FAILED", "signing key rejected by algorithm policy: " + err.Error()
+		}
 	}
 	if selfSig, _ := signer.PrimarySelfSignature(); selfSig != nil && selfSig.FlagsValid && !selfSig.FlagSign {
 		return "FAILED", "signing primary key does not have signing capability"

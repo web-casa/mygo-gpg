@@ -382,12 +382,10 @@ func (rc *rootContext) newPGPCmd() *cobra.Command {
 		Short: "General OpenPGP text, file, and directory encrypt/decrypt/sign/verify",
 	}
 
-	var recipients []string
-	var signerKey, outPath string
-	var armorOut, compressOut, symmetric bool
 	{
-		var keyPassFile string
-		var promptKeyPass bool
+		var recipients []string
+		var signerKey, outPath, keyPassFile string
+		var armorOut, compressOut, symmetric, promptKeyPass bool
 		encCmd := &cobra.Command{
 			Use:   "encrypt <input-file>",
 			Short: "Stream-encrypt a file using recipient public key(s) or symmetric passphrase",
@@ -458,8 +456,8 @@ func (rc *rootContext) newPGPCmd() *cobra.Command {
 	}
 
 	{
-		var requireValidSig, promptKeyPass bool
-		var keyPassFile string
+		var outPath, keyPassFile string
+		var symmetric, requireValidSig, promptKeyPass bool
 		decCmd := &cobra.Command{
 			Use:   "decrypt <input-file>",
 			Short: "Safely decrypt a file (staging first until full MDC/AEAD auth passes)",
@@ -502,8 +500,9 @@ func (rc *rootContext) newPGPCmd() *cobra.Command {
 	}
 
 	{
-		var keyPassFile string
-		var promptKeyPass bool
+		var recipients []string
+		var signerKey, outPath, keyPassFile string
+		var armorOut, promptKeyPass bool
 		encDirCmd := &cobra.Command{
 			Use:   "encrypt-dir <src-dir>",
 			Short: "Archive a directory to tar.gz and encrypt it in a single streaming pipeline",
@@ -556,8 +555,8 @@ func (rc *rootContext) newPGPCmd() *cobra.Command {
 	}
 
 	{
+		var outPath, keyPassFile string
 		var requireValidSig, promptKeyPass bool
-		var keyPassFile string
 		decDirCmd := &cobra.Command{
 			Use:   "decrypt-dir <encrypted-archive>",
 			Short: "Safely decrypt, authenticate, and extract an encrypted directory archive",
@@ -861,7 +860,7 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 		Use:   "export <output.mygogpg>",
 		Short: "Export an encrypted .mygogpg backup (verifies password, TOTP, and offline recovery key)",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := rc.openService()
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
@@ -878,7 +877,7 @@ func (rc *rootContext) newBackupCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
-			res, err := svc.ExportBackup(pw, totpCode, recKey, args[0], overwriteBackup)
+			res, err := svc.ExportBackup(cmd.Context(), pw, totpCode, recKey, args[0], overwriteBackup)
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}

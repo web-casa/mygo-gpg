@@ -576,13 +576,13 @@ func mapWebAuthnHR(hr uint32) error {
 	return fmt.Errorf("Windows WebAuthn failed (HRESULT 0x%08X)", hr)
 }
 
-// WindowsDPAPIProvider implements SlotKindWindowsHelloTPM using Windows DPAPI current-user protection
+// WindowsDPAPIProvider implements SlotKindWindowsDPAPI using Windows DPAPI current-user protection
 // with per-slot AAD entropy. Honestly labeled TrustTierOSConvenience (NEVER eligible for High-Security Per-Op).
 type WindowsDPAPIProvider struct{}
 
 func NewWindowsDPAPIProvider() *WindowsDPAPIProvider { return &WindowsDPAPIProvider{} }
 
-func (p *WindowsDPAPIProvider) Kind() SlotKind       { return SlotKindWindowsHelloTPM }
+func (p *WindowsDPAPIProvider) Kind() SlotKind       { return SlotKindWindowsDPAPI }
 func (p *WindowsDPAPIProvider) TrustTier() TrustTier { return TrustTierOSConvenience }
 
 func (p *WindowsDPAPIProvider) Available() Capability {
@@ -627,7 +627,7 @@ func (p *WindowsDPAPIProvider) Enroll(ctx context.Context, vaultID string, keyEp
 	slot := HardwareSlot{
 		SlotID:       slotID,
 		Label:        label,
-		Kind:         SlotKindWindowsHelloTPM,
+		Kind:         SlotKindWindowsDPAPI,
 		TrustTier:    TrustTierOSConvenience,
 		CredentialID: "dpapi:" + slotID,
 		Salt:         base64.StdEncoding.EncodeToString(salt),

@@ -71,6 +71,7 @@ func main() {
 
 		// Re-show window when Dock icon is clicked on macOS.
 		mygo.App.OnActivate(func(_ bool) {
+			controller.FlushPendingScrubSafe()
 			if mainWin != nil {
 				mainWin.Show()
 				mainWin.Focus()

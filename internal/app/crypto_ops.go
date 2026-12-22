@@ -751,11 +751,17 @@ func wrapDecryptError(err, protectedKeyErr error) error {
 
 func buildDecryptOpts(payload *vault.VaultPayload, keyPassphrase, symmetricPassphrase string) (opts pgp.DecryptOptions, protectedKeyErr error) {
 	keyring := make(openpgp.EntityList, 0, len(payload.Keys))
+	verifyRing := make(openpgp.EntityList, 0, len(payload.Keys))
 	for _, rec := range payload.Keys {
 		if rec.HasSecret {
 			ent, err := pgp.DecodeRecord(rec, keyPassphrase)
 			if err == nil {
 				keyring = append(keyring, ent)
+				if rec.Trusted {
+					if pubEnt, pErr := pgp.DecodeRecordPublic(rec); pErr == nil {
+						verifyRing = append(verifyRing, pubEnt)
+					}
+				}
 				continue
 			}
 			if isKeyPassphraseError(err) && protectedKeyErr == nil {
@@ -765,11 +771,13 @@ func buildDecryptOpts(payload *vault.VaultPayload, keyPassphrase, symmetricPassp
 		if rec.Trusted {
 			if ent, err := pgp.DecodeRecordPublic(rec); err == nil {
 				keyring = append(keyring, ent)
+				verifyRing = append(verifyRing, ent)
 			}
 		}
 	}
 	return pgp.DecryptOptions{
 		KeyRing:             keyring,
+		VerifyKeyRing:       verifyRing,
 		SymmetricPassphrase: symmetricPassphrase,
 	}, protectedKeyErr
 }

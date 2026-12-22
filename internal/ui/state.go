@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -61,10 +62,11 @@ type App struct {
 	hooks PlatformHooks
 	clip  *SecureClipboard
 
-	ctxMu       sync.Mutex
-	uiCtx       *mui.Context
-	lockCancel  func()
-	lockTickGen uint64
+	ctxMu        sync.Mutex
+	uiCtx        *mui.Context
+	lockCancel   func()
+	lockTickGen  uint64
+	pendingScrub atomic.Bool
 
 	opMu     sync.Mutex
 	opGen    uint64 // Monotonic generation incremented on LockNow() / SwitchProfile() to reject stale async results
@@ -212,9 +214,12 @@ type App struct {
 	modalProfileTargetID *mui.Signal[string]
 	alertDeleteKeyOpen   *mui.Signal[bool]
 	alertDeleteKeyFpr    *mui.Signal[string]
-	alertDeleteProfOpen  *mui.Signal[bool]
-	alertDeleteProfID    *mui.Signal[string]
-	alertDeleteProfName  *mui.Signal[string]
+	alertDeleteProfOpen    *mui.Signal[bool]
+	alertDeleteProfID      *mui.Signal[string]
+	alertDeleteProfName    *mui.Signal[string]
+	alertDeleteProfInit    *mui.Signal[bool]
+	alertDeleteProfHighSec *mui.Signal[bool]
+	alertDeleteProfPass    *mui.Signal[string]
 }
 
 // NewApp constructs the reactive UI controller backed by svc.
@@ -354,9 +359,12 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		modalProfileTargetID: mui.NewSignal(""),
 		alertDeleteKeyOpen:   mui.NewSignal(false),
 		alertDeleteKeyFpr:    mui.NewSignal(""),
-		alertDeleteProfOpen:  mui.NewSignal(false),
-		alertDeleteProfID:    mui.NewSignal(""),
-		alertDeleteProfName:  mui.NewSignal(""),
+		alertDeleteProfOpen:    mui.NewSignal(false),
+		alertDeleteProfID:      mui.NewSignal(""),
+		alertDeleteProfName:    mui.NewSignal(""),
+		alertDeleteProfInit:    mui.NewSignal(false),
+		alertDeleteProfHighSec: mui.NewSignal(false),
+		alertDeleteProfPass:    mui.NewSignal(""),
 	}
 	a.pal.Height = 368
 	a.syncPaletteLocale(lang)
@@ -582,7 +590,15 @@ func (a *App) scheduleAutoLockTick(gen uint64) {
 		a.lockCancel = nil
 		a.ctxMu.Unlock()
 
+		st, err := a.svc.Status()
+		if err == nil && (st == nil || !st.Unlocked || (st.Index != nil && st.Index.Settings.AutoLockMinutes > 0 && st.AutoLockRemaining <= 0)) {
+			a.LockNow()
+			return
+		}
 		rem := a.autoLockSeconds.Peek() - 1
+		if err == nil && st != nil && st.AutoLockRemaining > 0 && st.AutoLockRemaining < rem {
+			rem = st.AutoLockRemaining
+		}
 		if rem <= 0 {
 			a.LockNow()
 			return
@@ -735,6 +751,9 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 	a.modalProfileMode.Set("")
 	a.alertDeleteKeyOpen.Set(false)
 	a.alertDeleteProfOpen.Set(false)
+	a.alertDeleteProfInit.Set(false)
+	a.alertDeleteProfHighSec.Set(false)
+	a.alertDeleteProfPass.Set("")
 
 	// Scrub shared UI draft/secret signals.
 	a.unlockPass.Set("")
@@ -788,6 +807,7 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 // closes open modals, clears owned concealed clipboard, and scrubs all sensitive UI buffers.
 // Must run on the UI main thread.
 func (a *App) LockNow() {
+	a.pendingScrub.Store(false)
 	a.invalidateInFlightOps()
 	a.svc.Lock()
 	a.scrubSensitiveUIState(false)
@@ -797,15 +817,36 @@ func (a *App) LockNow() {
 }
 
 // LockNowSafe can be invoked from OS power/tray/quit callbacks on any thread: it immediately
-// zeros backend rootKey + owned clipboard synchronously, then posts full UI scrubbing onto the main thread.
+// marks UI state for scrubbing, zeros backend rootKey + owned clipboard synchronously,
+// then posts full UI scrubbing onto the main thread.
 func (a *App) LockNowSafe() {
+	a.pendingScrub.Store(true)
 	a.invalidateInFlightOps()
 	a.svc.Lock()
 	a.clip.ClearNowIfOwnedAsync()
 	a.postUI(func() {
-		a.scrubSensitiveUIState(false)
-		a.RefreshAll()
-		a.route.Set("overview")
+		a.FlushPendingScrub()
+	})
+}
+
+// FlushPendingScrub synchronously scrubs all UI plaintexts if LockNowSafe ran while
+// the UI event loop was paused (e.g., OS sleep/suspend). Must run on the UI main thread.
+func (a *App) FlushPendingScrub() {
+	if !a.pendingScrub.Swap(false) {
+		return
+	}
+	a.scrubSensitiveUIState(false)
+	a.RefreshAll()
+	a.route.Set("overview")
+}
+
+// FlushPendingScrubSafe posts FlushPendingScrub onto the UI thread (safe from OS callbacks).
+func (a *App) FlushPendingScrubSafe() {
+	if !a.pendingScrub.Load() {
+		return
+	}
+	a.postUI(func() {
+		a.FlushPendingScrub()
 	})
 }
 

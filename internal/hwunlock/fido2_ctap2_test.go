@@ -529,7 +529,7 @@ func TestDefaultRegistryTrustTiers(t *testing.T) {
 			if c.TrustTier != TrustTierHardware {
 				t.Errorf("%s must be TrustTierHardware, got %s", c.Kind, c.TrustTier)
 			}
-		case SlotKindLinuxSecretService, SlotKindWindowsHelloTPM:
+		case SlotKindLinuxSecretService, SlotKindWindowsDPAPI, SlotKindWindowsHelloTPM:
 			if c.TrustTier != TrustTierOSConvenience {
 				t.Errorf("%s must be TrustTierOSConvenience, got %s", c.Kind, c.TrustTier)
 			}

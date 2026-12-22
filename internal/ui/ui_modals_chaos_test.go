@@ -33,7 +33,7 @@ import (
 func initTestVaultWithKey(t *testing.T, reg *hwunlock.Registry) (*App, *app.Service, *fakeClipboard, *vault.InitResult, *pgp.KeySummary) {
 	t.Helper()
 	a, svc, cb := newTestApp(t, reg, "en-US")
-	initRes, err := svc.InitVault(vault.InitOptions{
+	initRes, err := svc.InitVault(context.Background(), vault.InitOptions{
 		Username: "admin",
 		Password: "Strong-Test-Password-2026!",
 	})
@@ -84,7 +84,7 @@ func TestAllSixViewsRenderMatrix(t *testing.T) {
 	reg := hwunlock.NewRegistry()
 	reg.Register(hwunlock.NewMockProvider(hwunlock.TrustTierHardware))
 	a2, svc2, _ := newTestApp(t, reg, "en-US")
-	if _, err := svc2.InitVault(vault.InitOptions{
+	if _, err := svc2.InitVault(context.Background(), vault.InitOptions{
 		Username: "matrix",
 		Password: "Matrix-Strong-Password-2026!",
 	}); err != nil {
@@ -1228,6 +1228,7 @@ func TestCryptoFileDirPackagesBackupSettingsAndDialogsFlows(t *testing.T) {
 	for _, k := range []hwunlock.SlotKind{
 		hwunlock.SlotKindMacOSTouchID,
 		hwunlock.SlotKindWindowsHelloPRF,
+		hwunlock.SlotKindWindowsDPAPI,
 		hwunlock.SlotKindWindowsHelloTPM,
 		hwunlock.SlotKindFIDO2HMACSecret,
 		hwunlock.SlotKindLinuxSecretService,
@@ -1442,7 +1443,7 @@ func TestTOTPEnrollmentDisplayAndScrubRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("totp.GenerateCode: %v", err)
 		}
-		if _, err := svc.ExportBackup("Strong-Test-Password-2026!", code, initRes.OfflineRecoveryKey, backupPath, true); err != nil {
+		if _, err := svc.ExportBackup(context.Background(), "Strong-Test-Password-2026!", code, initRes.OfflineRecoveryKey, backupPath, true); err != nil {
 			t.Fatalf("ExportBackup: %v", err)
 		}
 

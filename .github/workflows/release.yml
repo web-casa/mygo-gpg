@@ -56,11 +56,11 @@ jobs:
     # macos-15-intel avoids GitHub Actions macOS arm64 runner capacity queues while keeping full Xcode/notarytool support.
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate-tag.outputs.tag }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
           cache: true
@@ -148,13 +148,34 @@ jobs:
           DMG_PATH="release-assets/mygo-gpg-${TAG}-darwin-universal.dmg"
 
           if [[ "$SIGNED" == "true" && -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            export NOTARY_PROFILE="mygo-gpg-notary"
+            export KEYCHAIN_PATH="$RUNNER_TEMP/mygo-gpg-signing.keychain-db"
+
+            # Store credentials once in the temporary keychain via expect so the password never appears on argv.
+            /usr/bin/expect <<'EOF'
+          set timeout 60
+          log_user 0
+          spawn xcrun notarytool store-credentials $env(NOTARY_PROFILE) --apple-id $env(APPLE_ID) --team-id $env(APPLE_TEAM_ID) --keychain $env(KEYCHAIN_PATH)
+          expect {
+            -re {[Pp]assword.*:} {
+              send -- "$env(APPLE_APP_SPECIFIC_PASSWORD)\r"
+              exp_continue
+            }
+            timeout {
+              exit 124
+            }
+            eof
+          }
+          catch wait result
+          exit [lindex $result 3]
+          EOF
+
             # 1) Notarize & staple inner .app bundle before creating DMG so extracted .app carries stapled ticket.
             APP_ZIP="$RUNNER_TEMP/mygo-gpg-app-notarize.zip"
             ditto -c -k --keepParent dist/mygo-gpg.app "$APP_ZIP"
             xcrun notarytool submit "$APP_ZIP" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" \
+              --keychain-profile "$NOTARY_PROFILE" \
+              --keychain "$KEYCHAIN_PATH" \
               --wait
             xcrun stapler staple dist/mygo-gpg.app
             rm -f "$APP_ZIP"
@@ -163,9 +184,8 @@ jobs:
             hdiutil create -volname "mygo-gpg" -srcfolder dist/mygo-gpg.app -ov -format UDZO "$DMG_PATH"
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
             xcrun notarytool submit "$DMG_PATH" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" \
+              --keychain-profile "$NOTARY_PROFILE" \
+              --keychain "$KEYCHAIN_PATH" \
               --wait
             xcrun stapler staple "$DMG_PATH"
 
@@ -173,9 +193,8 @@ jobs:
             CLI_ZIP="$RUNNER_TEMP/mygo-gpg-cli-notarize.zip"
             ditto -c -k --keepParent dist/mygo-gpg-cli "$CLI_ZIP"
             xcrun notarytool submit "$CLI_ZIP" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" \
+              --keychain-profile "$NOTARY_PROFILE" \
+              --keychain "$KEYCHAIN_PATH" \
               --wait
             rm -f "$CLI_ZIP"
           else
@@ -193,7 +212,7 @@ jobs:
           fi
           security list-keychain -d user -s login.keychain-db || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos
           path: release-assets/*
@@ -206,11 +225,11 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate-tag.outputs.tag }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
           cache: true
@@ -242,7 +261,7 @@ jobs:
 
           Compress-Archive -Path dist-win\* -DestinationPath "release-assets\mygo-gpg-$env:TAG-windows-$env:TARGET_ARCH.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-${{ matrix.arch }}
           path: release-assets/*
@@ -255,11 +274,11 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate-tag.outputs.tag }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
           cache: true
@@ -313,7 +332,7 @@ jobs:
           # Guard against 0700 mktemp root dir leaking into .deb (would alter / permissions on dpkg -i).
           dpkg-deb -c "$DEB_OUT" | grep -E '^drwxr-xr-x .* \./$' >/dev/null
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-${{ matrix.arch }}
           path: release-assets/*
@@ -324,22 +343,107 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download macOS artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: all-assets
-          merge-multiple: true
+          name: release-macos
+          path: staged-assets/release-macos
+
+      - name: Download Windows amd64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-amd64
+          path: staged-assets/release-windows-amd64
+
+      - name: Download Windows arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-arm64
+          path: staged-assets/release-windows-arm64
+
+      - name: Download Linux amd64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-amd64
+          path: staged-assets/release-linux-amd64
+
+      - name: Download Linux arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-arm64
+          path: staged-assets/release-linux-arm64
+
+      - name: Stage and verify unique release assets
+        env:
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          VER: ${{ needs.validate-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf all-assets
+          mkdir -p all-assets
+
+          expected_files=(
+            "release-macos/mygo-gpg-${TAG}-darwin-universal.dmg"
+            "release-macos/mygo-gpg-cli-${TAG}-darwin-universal.tar.gz"
+            "release-windows-amd64/mygo-gpg-${TAG}-windows-amd64.zip"
+            "release-windows-arm64/mygo-gpg-${TAG}-windows-arm64.zip"
+            "release-linux-amd64/mygo-gpg-${TAG}-linux-amd64.tar.gz"
+            "release-linux-amd64/mygo-gpg_${VER}_amd64.deb"
+            "release-linux-arm64/mygo-gpg-${TAG}-linux-arm64.tar.gz"
+            "release-linux-arm64/mygo-gpg_${VER}_arm64.deb"
+          )
+
+          for rel in "${expected_files[@]}"; do
+            if [[ ! -f "staged-assets/${rel}" ]]; then
+              echo "ERROR: Missing expected release asset: staged-assets/${rel}" >&2
+              exit 1
+            fi
+          done
+
+          # Fail immediately if any two jobs produced a colliding basename.
+          for artifact_dir in staged-assets/*; do
+            [[ -d "$artifact_dir" ]] || continue
+            while IFS= read -r -d '' src; do
+              base="$(basename "$src")"
+              if [[ -e "all-assets/${base}" ]]; then
+                echo "ERROR: Duplicate release asset basename detected: '${base}' (from ${src})" >&2
+                exit 1
+              fi
+              cp -- "$src" "all-assets/${base}"
+            done < <(find "$artifact_dir" -type f -print0)
+          done
+
+          ls -la all-assets
 
       - name: Generate SHA256SUMS.txt
         run: |
+          set -euo pipefail
           cd all-assets
-          sha256sum * > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs -r -d '\n' sha256sum -- > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          tag_name: ${{ needs.validate-tag.outputs.tag }}
-          prerelease: ${{ contains(needs.validate-tag.outputs.tag, '-') }}
-          generate_release_notes: true
-          files: all-assets/*
+          subject-path: "all-assets/*"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-assets/* --clobber
+          else
+            args=("$TAG" all-assets/* --verify-tag --generate-notes)
+            if [[ "$TAG" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi

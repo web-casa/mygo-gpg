@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	mui "github.com/egoist/mygo/ui"
+	"github.com/web-casa/mygo-gpg/internal/app"
 	"github.com/web-casa/mygo-gpg/internal/auth"
 	"github.com/web-casa/mygo-gpg/internal/backup"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
@@ -158,7 +159,7 @@ func (a *App) renderInitVaultModal() {
 					shouldGen := genKey.Peek()
 					kName := strings.TrimSpace(keyName.Peek())
 					kEmail := strings.TrimSpace(keyEmail.Peek())
-					a.runAsync("modal.init.submit", func(_ context.Context, post func(func())) error {
+					a.runAsync("modal.init.submit", func(ctx context.Context, post func(func())) error {
 						if shouldGen {
 							rec, _, err := pgp.GenerateKey(pgp.GenerateOptions{
 								Name:   kName,
@@ -171,7 +172,7 @@ func (a *App) renderInitVaultModal() {
 							opts.InitialKeys = []pgp.StoredKeyRecord{*rec}
 							opts.DefaultSigningKey = rec.Fingerprint
 						}
-						res, err := a.svc.InitVault(opts)
+						res, err := a.svc.InitVault(ctx, opts)
 						if err != nil {
 							return err
 						}
@@ -943,8 +944,8 @@ func (a *App) renderOfflineRecoveryModal() {
 					RotateRecoveryKey:  true,
 					ResetTOTP:          true,
 				}
-				a.runAsync("modal.offline.submit", func(_ context.Context, post func(func())) error {
-					res, err := a.svc.RecoverWithOfflineKey(opts)
+				a.runAsync("modal.offline.submit", func(ctx context.Context, post func(func())) error {
+					res, err := a.svc.RecoverWithOfflineKey(ctx, opts)
 					if err != nil {
 						return err
 					}
@@ -1159,32 +1160,90 @@ func (a *App) renderDeleteConfirms() {
 	})
 
 	mui.Dialog(a.alertDeleteProfOpen, func(panel mui.Element) {
-		panel.Label(a.tr("modal.profile.del_title")).Style(s.Width(420), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr("modal.profile.del_title")).Style(s.Width(440), s.Padding(22), s.Gap(12), s.Radius(14))
+
+		formErr := mui.NewSignal("")
+		mui.OnCleanup(func() {
+			a.alertDeleteProfPass.Set("")
+			formErr.Set("")
+		})
+
 		mui.Text(a.tr("modal.profile.del_title")).Style(stTitleLG)
 		mui.Text(func() string {
 			return i18n.Tf(a.lang.Get(), "modal.profile.del_msg", a.alertDeleteProfName.Get())
 		}).Style(stMuted)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() {
+				mui.Text(formErr).Style(s.FontSize(12))
+			})
+		})
+		mui.Show(a.alertDeleteProfHighSec, func() {
+			mui.Row().Style(stBannerWarning).Children(func() {
+				mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
+				mui.Text(a.tr("modal.profile.del_highsec_warn")).Style(s.FontSize(12), s.Grow(1))
+			})
+		})
+		mui.Show(func() bool { return a.alertDeleteProfInit.Get() && !a.alertDeleteProfHighSec.Get() }, func() {
+			uiFormField(a.tr("modal.profile.del_pass_label"), func() {
+				mui.TextInput(a.alertDeleteProfPass).
+					Password(true).
+					Label(a.tr("modal.profile.del_pass_label")).
+					Style(s.Width(s.Fill))
+			})
+		})
 		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
-			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.alertDeleteProfOpen.Set(false) })
-			mui.Button(a.tr("common.delete")).Style(stDangerBtn).Disabled(a.busy).OnClick(func() {
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() {
+				a.alertDeleteProfPass.Set("")
+				a.alertDeleteProfInit.Set(false)
+				a.alertDeleteProfHighSec.Set(false)
+				formErr.Set("")
+				a.alertDeleteProfOpen.Set(false)
+			})
+			delLabel := func() string {
+				if a.alertDeleteProfHighSec.Get() {
+					return i18n.T(a.lang.Get(), "modal.profile.del_confirm_hw")
+				}
+				return i18n.T(a.lang.Get(), "common.delete")
+			}
+			mui.Button(delLabel).Style(stDangerBtn).Disabled(a.busy).OnClick(func() {
 				id := a.alertDeleteProfID.Peek()
+				isInit := a.alertDeleteProfInit.Peek()
+				isHighSec := a.alertDeleteProfHighSec.Peek()
+				pw := a.alertDeleteProfPass.Peek()
+				if isInit && !isHighSec && pw == "" {
+					formErr.Set(a.t("modal.profile.del_pass_required"))
+					return
+				}
+				formErr.Set("")
 				wasActive := false
 				if st := a.status.Peek(); st != nil && st.Profile != nil && st.Profile.ID == id {
 					wasActive = true
 				}
-				a.alertDeleteProfOpen.Set(false)
-				if wasActive {
-					a.invalidateInFlightOps()
+				authOpts := app.DeleteProfileAuth{
+					Password:    pw,
+					UseHardware: isHighSec,
 				}
-				if _, err := a.svc.DeleteProfile(id); err != nil {
-					a.toastError(err)
-					return
-				}
-				if wasActive {
-					a.scrubSensitiveUIState(false)
-					a.unlockUser.Set("")
-				}
-				a.RefreshAll()
+				a.runAsync("modal.profile.del_title", func(ctx context.Context, post func(func())) error {
+					if _, err := a.svc.DeleteProfile(ctx, id, authOpts); err != nil {
+						return err
+					}
+					post(func() {
+						a.alertDeleteProfPass.Set("")
+						a.alertDeleteProfInit.Set(false)
+						a.alertDeleteProfHighSec.Set(false)
+						a.alertDeleteProfOpen.Set(false)
+						if wasActive {
+							a.scrubSensitiveUIState(false)
+							a.unlockUser.Set("")
+						}
+					})
+					return nil
+				}, func(err error) {
+					if err != nil {
+						formErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
 			})
 		})
 	})

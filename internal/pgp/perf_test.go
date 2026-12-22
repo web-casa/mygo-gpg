@@ -88,6 +88,7 @@ func TestPGPStreamingLargeFileMemoryBound(t *testing.T) {
 
 	res, err := DecryptFileSafe(context.Background(), encPath, decPath, DecryptOptions{
 		KeyRing:               openpgp.EntityList{ent},
+		VerifyKeyRing:         openpgp.EntityList{ent},
 		RequireValidSignature: true,
 		OnProgress:            trackMem,
 	})

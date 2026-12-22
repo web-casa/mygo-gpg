@@ -1,9 +1,11 @@
 package pgp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -397,6 +399,10 @@ func DecryptDirectorySafe(ctx context.Context, inputPath, targetDir string, opts
 }
 
 func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts DecryptOptions) (*DecryptResult, error) {
+	if opts.RequireValidSignature && len(opts.VerifyKeyRing) == 0 {
+		return nil, errors.New("valid signature required, but no trusted verification keyring was supplied")
+	}
+
 	// Peek first bytes to detect ASCII armor cleanly while streaming the rest.
 	peekBuf := make([]byte, 64)
 	pn, peekErr := io.ReadFull(src, peekBuf)
@@ -404,28 +410,37 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 		return nil, peekErr
 	}
 	combined := io.MultiReader(bytes.NewReader(peekBuf[:pn]), src)
-	bodyReader := combined
+	br := bufio.NewReader(combined)
+
+	var strictArmor *strictArmorDecoder
+	var packetReader *bufio.Reader
 	if bytes.HasPrefix(bytes.TrimSpace(peekBuf[:pn]), []byte("-----BEGIN PGP ")) {
-		block, err := armor.Decode(combined)
+		dec, err := newStrictArmorDecoder(br)
 		if err != nil {
 			return nil, fmt.Errorf("decode armored PGP message: %w", err)
 		}
-		bodyReader = block.Body
+		strictArmor = dec
+		packetReader = bufio.NewReader(dec.body)
+	} else {
+		packetReader = br
 	}
+	boundary := newSingleMessageBoundaryReader(packetReader)
 
 	keyring := opts.KeyRing
 	var trustedPrimary map[string]bool
-	if len(opts.VerifyKeyRing) > 0 {
+	if opts.VerifyKeyRing != nil {
 		trustedPrimary = make(map[string]bool, len(opts.VerifyKeyRing))
 		for _, ent := range opts.VerifyKeyRing {
 			if ent != nil && ent.PrimaryKey != nil {
 				trustedPrimary[FingerprintHex(ent.PrimaryKey)] = true
 			}
 		}
-		merged := make(openpgp.EntityList, 0, len(opts.KeyRing)+len(opts.VerifyKeyRing))
-		merged = append(merged, opts.KeyRing...)
-		merged = append(merged, opts.VerifyKeyRing...)
-		keyring = merged
+		if len(opts.VerifyKeyRing) > 0 {
+			merged := make(openpgp.EntityList, 0, len(opts.KeyRing)+len(opts.VerifyKeyRing))
+			merged = append(merged, opts.KeyRing...)
+			merged = append(merged, opts.VerifyKeyRing...)
+			keyring = merged
+		}
 	}
 
 	prompted := false
@@ -440,7 +455,7 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 		return nil, errors.New("matching decryption key or passphrase is unavailable")
 	}
 
-	md, err := openpgp.ReadMessage(bodyReader, keyring, promptFn, decryptConfig())
+	md, err := openpgp.ReadMessage(boundary, keyring, promptFn, decryptConfig())
 	if err != nil {
 		return nil, fmt.Errorf("decrypt OpenPGP message: %w", err)
 	}
@@ -448,6 +463,16 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 	n, err := copyWithContext(ctx, dst, md.UnverifiedBody, opts.OnProgress)
 	if err != nil {
 		return nil, fmt.Errorf("authenticate/read decrypted OpenPGP stream: %w", err)
+	}
+
+	// Reject any trailing bytes after the OpenPGP message boundary (garbage or concatenated message).
+	if err := boundary.checkNoTrailing(); err != nil {
+		return nil, err
+	}
+	if strictArmor != nil {
+		if err := strictArmor.finish(); err != nil {
+			return nil, err
+		}
 	}
 
 	res := &DecryptResult{
@@ -482,6 +507,13 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 			} else {
 				res.SignatureValid = true
 			}
+		} else {
+			res.SignatureValid = false
+			if trustedPrimary != nil {
+				res.SignatureError = "signer key is not in trusted verification keyring"
+			} else {
+				res.SignatureError = "unknown signing key"
+			}
 		}
 	}
 	if opts.RequireValidSignature && (!res.IsSigned || !res.SignatureValid) {
@@ -491,6 +523,427 @@ func decryptStreamInto(ctx context.Context, dst io.Writer, src io.Reader, opts D
 		return nil, fmt.Errorf("decrypted file signature is invalid (%s), aborting before commit", res.SignatureError)
 	}
 	return res, nil
+}
+
+const (
+	maxArmorLineBytes = 4096
+	openPGPCRC24Init  = uint32(0xB704CE)
+	openPGPCRC24Poly  = uint32(0x1864CFB)
+)
+
+type crc24Reader struct {
+	r   io.Reader
+	crc uint32
+}
+
+func (c *crc24Reader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	for i := range n {
+		c.crc ^= uint32(p[i]) << 16
+		for range 8 {
+			c.crc <<= 1
+			if c.crc&0x1000000 != 0 {
+				c.crc ^= openPGPCRC24Poly
+			}
+		}
+		c.crc &= 0xFFFFFF
+	}
+	return n, err
+}
+
+type strictArmorLineReader struct {
+	br           *bufio.Reader
+	blockType    string
+	buf          []byte
+	eof          bool
+	sawChecksum  bool
+	checksumLine string
+	sawEnd       bool
+}
+
+func (l *strictArmorLineReader) Read(p []byte) (int, error) {
+	if l.eof {
+		return 0, io.EOF
+	}
+	if len(l.buf) > 0 {
+		n := copy(p, l.buf)
+		l.buf = l.buf[n:]
+		return n, nil
+	}
+	line, err := readArmorLine(l.br, maxArmorLineBytes)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, errors.New("unexpected EOF before PGP armor END line")
+		}
+		return 0, err
+	}
+	line = bytes.Trim(line, " \t\r")
+	if len(line) == 0 {
+		return 0, errors.New("unexpected blank line inside PGP armor body")
+	}
+	if bytes.HasPrefix(line, []byte("-----END ")) {
+		want := "-----END " + l.blockType + "-----"
+		if string(line) != want {
+			return 0, fmt.Errorf("mismatched PGP armor END line: got %q, want %q", string(line), want)
+		}
+		l.sawEnd = true
+		l.eof = true
+		return 0, io.EOF
+	}
+	if len(line) == 5 && line[0] == '=' {
+		l.sawChecksum = true
+		l.checksumLine = string(line[1:])
+		l.eof = true
+		return 0, io.EOF
+	}
+	if len(line) > 96 {
+		return 0, errors.New("PGP armor base64 line exceeds maximum length")
+	}
+	n := copy(p, line)
+	if n < len(line) {
+		l.buf = append(l.buf[:0], line[n:]...)
+	}
+	return n, nil
+}
+
+type strictArmorDecoder struct {
+	br        *bufio.Reader
+	blockType string
+	lineR     strictArmorLineReader
+	crcR      *crc24Reader
+	body      io.Reader
+}
+
+func newStrictArmorDecoder(br *bufio.Reader) (*strictArmorDecoder, error) {
+	var line []byte
+	var err error
+	for {
+		line, err = readArmorLine(br, maxArmorLineBytes)
+		if err != nil {
+			return nil, err
+		}
+		trimmed := bytes.Trim(line, " \t\r")
+		if len(trimmed) == 0 {
+			continue
+		}
+		line = trimmed
+		break
+	}
+	const prefix = "-----BEGIN "
+	const suffix = "-----"
+	if !bytes.HasPrefix(line, []byte(prefix)) || !bytes.HasSuffix(line, []byte(suffix)) || len(line) <= len(prefix)+len(suffix) {
+		return nil, errors.New("invalid PGP armor BEGIN line")
+	}
+	blockType := string(line[len(prefix) : len(line)-len(suffix)])
+	if !strings.HasPrefix(blockType, "PGP ") {
+		return nil, fmt.Errorf("unsupported PGP armor type %q", blockType)
+	}
+	// Consume optional armor header lines until the separating blank line.
+	for {
+		hdr, err := readArmorLine(br, maxArmorLineBytes)
+		if err != nil {
+			return nil, errors.New("unexpected EOF in PGP armor headers")
+		}
+		hdr = bytes.Trim(hdr, " \t\r")
+		if len(hdr) == 0 {
+			break
+		}
+		if bytes.IndexByte(hdr, ':') <= 0 {
+			return nil, fmt.Errorf("malformed PGP armor header line %q", string(hdr))
+		}
+	}
+	d := &strictArmorDecoder{
+		br:        br,
+		blockType: blockType,
+	}
+	d.lineR = strictArmorLineReader{br: br, blockType: blockType}
+	d.crcR = &crc24Reader{
+		r:   base64.NewDecoder(base64.StdEncoding, &d.lineR),
+		crc: openPGPCRC24Init,
+	}
+	d.body = d.crcR
+	return d, nil
+}
+
+func (d *strictArmorDecoder) finish() error {
+	if d.lineR.sawChecksum {
+		rawCRC, err := base64.StdEncoding.DecodeString(d.lineR.checksumLine)
+		if err != nil || len(rawCRC) != 3 {
+			return errors.New("malformed PGP armor CRC-24 checksum")
+		}
+		wantCRC := uint32(rawCRC[0])<<16 | uint32(rawCRC[1])<<8 | uint32(rawCRC[2])
+		if d.crcR.crc != wantCRC {
+			return fmt.Errorf("PGP armor CRC-24 checksum mismatch (got 0x%06x, want 0x%06x)", d.crcR.crc, wantCRC)
+		}
+	}
+	// If base64 decoding stopped before observing the checksum/END line (e.g., due to trailing
+	// base64 bytes inside the armor block), consume/validate the END line explicitly.
+	if !d.lineR.sawEnd {
+		want := "-----END " + d.blockType + "-----"
+		line, err := readArmorLine(d.br, maxArmorLineBytes)
+		if err != nil {
+			return fmt.Errorf("missing PGP armor END line (%s)", want)
+		}
+		trimmed := bytes.Trim(line, " \t\r")
+		if string(trimmed) != want {
+			return fmt.Errorf("unexpected trailing data inside PGP armor block before %s", want)
+		}
+		d.lineR.sawEnd = true
+	}
+	var buf [256]byte
+	for {
+		n, err := d.br.Read(buf[:])
+		for i := range n {
+			b := buf[i]
+			if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+				return errors.New("unexpected trailing data after PGP armor block")
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func readArmorLine(br *bufio.Reader, maxLen int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(out)+len(frag) > maxLen {
+			return nil, errors.New("PGP armor line exceeds maximum length")
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			out = append(out, frag...)
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(out)+len(frag) > 0 {
+				out = append(out, frag...)
+				return out, nil
+			}
+			return nil, err
+		}
+		out = append(out, frag...)
+		if len(out) > 0 && out[len(out)-1] == '\n' {
+			out = out[:len(out)-1]
+		}
+		return out, nil
+	}
+}
+
+// singleMessageBoundaryReader forwards exactly one top-level OpenPGP message (header packets plus
+// the terminating SEIPD/AEAD/SymEnc/Compressed/Literal/Signature sequence) so that trailing bytes
+// or a second concatenated message are never silently swallowed by openpgp.ReadMessage.
+type singleMessageBoundaryReader struct {
+	br                *bufio.Reader
+	hdrBuf            []byte
+	remaining         int64
+	isPartial         bool
+	stopAfterPacket   bool
+	opsCount          int
+	inLiteralAfterOPS bool
+	indeterminate     bool
+	passthrough       bool
+	done              bool
+}
+
+func newSingleMessageBoundaryReader(br *bufio.Reader) *singleMessageBoundaryReader {
+	return &singleMessageBoundaryReader{br: br}
+}
+
+func (b *singleMessageBoundaryReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(b.hdrBuf) > 0 {
+		n := copy(p, b.hdrBuf)
+		b.hdrBuf = b.hdrBuf[n:]
+		return n, nil
+	}
+	if b.passthrough || b.indeterminate {
+		return b.br.Read(p)
+	}
+	if b.done {
+		return 0, io.EOF
+	}
+	for b.remaining == 0 {
+		if b.isPartial {
+			var raw [5]byte
+			length, partial, rawLen, err := readOpenPGPNewLength(b.br, raw[:])
+			if err != nil {
+				return 0, err
+			}
+			b.hdrBuf = append(b.hdrBuf[:0], raw[:rawLen]...)
+			b.remaining = length
+			b.isPartial = partial
+			n := copy(p, b.hdrBuf)
+			b.hdrBuf = b.hdrBuf[n:]
+			return n, nil
+		}
+		if err := b.readNextPacketHeader(); err != nil {
+			return 0, err
+		}
+		if len(b.hdrBuf) > 0 {
+			n := copy(p, b.hdrBuf)
+			b.hdrBuf = b.hdrBuf[n:]
+			return n, nil
+		}
+		if b.passthrough || b.indeterminate {
+			return b.br.Read(p)
+		}
+		if b.done {
+			return 0, io.EOF
+		}
+	}
+	toRead := int64(len(p))
+	if toRead > b.remaining {
+		toRead = b.remaining
+	}
+	n, err := b.br.Read(p[:int(toRead)])
+	b.remaining -= int64(n)
+	if b.remaining == 0 && !b.isPartial && b.stopAfterPacket {
+		b.done = true
+	}
+	if n < int(toRead) && errors.Is(err, io.EOF) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (b *singleMessageBoundaryReader) readNextPacketHeader() error {
+	tagByte, err := b.br.ReadByte()
+	if err != nil {
+		return err
+	}
+	b.hdrBuf = append(b.hdrBuf[:0], tagByte)
+	if tagByte&0x80 == 0 {
+		b.passthrough = true
+		return nil
+	}
+	var tag uint8
+	var length int64
+	var isPartial bool
+	if tagByte&0x40 == 0 {
+		// Old format packet header (RFC 4880 section 4.2.1).
+		tag = (tagByte & 0x3f) >> 2
+		lenType := tagByte & 0x03
+		if lenType == 3 {
+			b.indeterminate = true
+			return nil
+		}
+		lenBytes := 1 << lenType
+		var lb [4]byte
+		if _, err := io.ReadFull(b.br, lb[:lenBytes]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		b.hdrBuf = append(b.hdrBuf, lb[:lenBytes]...)
+		for i := range lenBytes {
+			length = (length << 8) | int64(lb[i])
+		}
+	} else {
+		// New format packet header (RFC 4880 section 4.2.2).
+		tag = tagByte & 0x3f
+		var raw [5]byte
+		var rawLen int
+		length, isPartial, rawLen, err = readOpenPGPNewLength(b.br, raw[:])
+		if err != nil {
+			return err
+		}
+		b.hdrBuf = append(b.hdrBuf, raw[:rawLen]...)
+	}
+
+	b.remaining = length
+	b.isPartial = isPartial
+	switch tag {
+	case 1, 3, 10: // PKESK, SKESK, Marker
+		b.stopAfterPacket = false
+	case 9, 18, 20, 8: // SymEnc, SEIPD, AEAD, Compressed
+		b.stopAfterPacket = true
+	case 4: // OnePassSignature
+		b.opsCount++
+		b.stopAfterPacket = false
+	case 11: // LiteralData
+		if b.opsCount > 0 {
+			b.inLiteralAfterOPS = true
+			b.stopAfterPacket = false
+		} else {
+			b.stopAfterPacket = true
+		}
+	case 2: // Signature
+		if b.inLiteralAfterOPS && b.opsCount > 0 {
+			b.opsCount--
+			b.stopAfterPacket = b.opsCount == 0
+		} else {
+			b.passthrough = true
+			return nil
+		}
+	default:
+		b.passthrough = true
+		return nil
+	}
+	if b.remaining == 0 && !b.isPartial && b.stopAfterPacket {
+		b.done = true
+	}
+	return nil
+}
+
+func readOpenPGPNewLength(br *bufio.Reader, raw []byte) (length int64, isPartial bool, rawLen int, err error) {
+	b0, err := br.ReadByte()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, false, 0, io.ErrUnexpectedEOF
+		}
+		return 0, false, 0, err
+	}
+	raw[0] = b0
+	switch {
+	case b0 < 192:
+		return int64(b0), false, 1, nil
+	case b0 < 224:
+		b1, err := br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, false, 0, io.ErrUnexpectedEOF
+			}
+			return 0, false, 0, err
+		}
+		raw[1] = b1
+		return ((int64(b0) - 192) << 8) + int64(b1) + 192, false, 2, nil
+	case b0 < 255:
+		return int64(1) << (b0 & 0x1f), true, 1, nil
+	default:
+		if _, err := io.ReadFull(br, raw[1:5]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, false, 0, io.ErrUnexpectedEOF
+			}
+			return 0, false, 0, err
+		}
+		l := int64(raw[1])<<24 | int64(raw[2])<<16 | int64(raw[3])<<8 | int64(raw[4])
+		return l, false, 5, nil
+	}
+}
+
+func (b *singleMessageBoundaryReader) checkNoTrailing() error {
+	if b.indeterminate {
+		return nil
+	}
+	if len(b.hdrBuf) > 0 || b.remaining > 0 {
+		return errors.New("unexpected trailing data after OpenPGP message")
+	}
+	_, err := b.br.ReadByte()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("unexpected trailing data after OpenPGP message")
 }
 
 func scopeSignerEntity(signer *openpgp.Entity, selected *packet.PrivateKey) (*openpgp.Entity, error) {

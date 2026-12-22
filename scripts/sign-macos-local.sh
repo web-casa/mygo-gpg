@@ -83,7 +83,7 @@ if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
     echo "==> Embedding provisioning profile and signing with Secure Enclave Touch ID entitlements (${CODESIGN_IDENTITY}, Team ID: ${APPLE_TEAM_ID})"
     cp "$PROFILE_SRC" "$APP_BUNDLE/Contents/embedded.provisionprofile"
     sed "s/__TEAM_ID__/${APPLE_TEAM_ID}/g" "$ROOT_DIR/packaging/macos/entitlements.plist" > "$ENTITLEMENTS_TMP"
-    codesign --force --deep --options runtime --timestamp \
+    codesign --force --options runtime --timestamp \
       --entitlements "$ENTITLEMENTS_TMP" \
       --sign "$CODESIGN_IDENTITY" \
       "$APP_BUNDLE"
@@ -92,7 +92,7 @@ if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
     echo "    NOTE: macOS AMFI requires an embedded Mac provisioning profile (PROVISION_PROFILE_PATH) to authorize"
     echo "          keychain-access-groups for Secure Enclave Touch ID. Supply PROVISION_PROFILE_PATH to enable Touch ID."
     cp "$ROOT_DIR/packaging/macos/entitlements-adhoc.plist" "$ENTITLEMENTS_TMP"
-    codesign --force --deep --options runtime --timestamp \
+    codesign --force --options runtime --timestamp \
       --entitlements "$ENTITLEMENTS_TMP" \
       --sign "$CODESIGN_IDENTITY" \
       "$APP_BUNDLE"
@@ -106,7 +106,7 @@ else
   echo "WARN: No Apple Development / Developer ID signing identity found in keychain." >&2
   echo "      Falling back to ad-hoc signature (GUI runs normally; Touch ID Secure Enclave requires Apple cert + provisioning profile)." >&2
   cp "$ROOT_DIR/packaging/macos/entitlements-adhoc.plist" "$ENTITLEMENTS_TMP"
-  codesign --force --deep --sign - --entitlements "$ENTITLEMENTS_TMP" "$APP_BUNDLE"
+  codesign --force --sign - --entitlements "$ENTITLEMENTS_TMP" "$APP_BUNDLE"
   codesign --force --sign - "$DIST_DIR/mygo-gpg-cli"
 fi
 

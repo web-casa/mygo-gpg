@@ -291,11 +291,10 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 		DefaultSigningKey: defaultSignFpr,
 	}
 
-	// Decode legacy audit log and preserve any existing target audit.log BEFORE committing the
-	// vault so any read/preserve failure aborts cleanly without discarding newly issued credentials.
+	// Decode legacy audit log and preserve/commit/replace under a single continuous audit.lock
+	// so concurrent Append calls cannot be silently lost.
 	var auditBytes []byte
 	auditPath := opts.TargetStore.AuditPath()
-	var preservedAuditName string
 	if opts.MigrateAuditLog && legPayload.AuditLog != "" {
 		if int64(base64.StdEncoding.DecodedLen(len(legPayload.AuditLog))) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("legacy audit.log exceeds %d byte cap and was skipped", maxAuditBytes))
@@ -304,37 +303,51 @@ func MigrateFromGPGTools(ctx context.Context, opts MigrateGPGToolsOptions) (*Mig
 		} else if int64(len(decoded)) > maxAuditBytes {
 			warnings = append(warnings, fmt.Sprintf("legacy audit.log exceeds %d byte cap and was skipped", maxAuditBytes))
 		} else {
-			var pErr error
-			preservedAuditName, pErr = audit.PreserveExisting(auditPath, "pre-migrate", maxAuditBytes)
-			if pErr != nil {
-				return nil, fmt.Errorf("preserve existing audit.log before migration: %w", pErr)
-			}
 			auditBytes = decoded
 		}
 	}
 
-	snap, err := opts.TargetStore.ReplaceFromRestoreWithPolicy(newState, newPayload, freshRootKey, vault.RestoreCommitPolicy{
+	policy := vault.RestoreCommitPolicy{
 		ForceOverwrite:    opts.ForceOverwrite,
 		CheckExpected:     true,
 		ExpectInitialized: targetAlreadyInit,
 		ExpectedKeyEpoch:  existingEpoch,
 		ExpectedCommitSeq: existingCommitSeq,
-	})
-	if err != nil {
-		if preservedAuditName != "" {
-			_ = os.Remove(filepath.Join(filepath.Dir(auditPath), preservedAuditName))
-		}
-		return nil, err
 	}
-
-	if preservedAuditName != "" {
-		warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before migrating legacy audit history", preservedAuditName))
+	var snap *vault.Snapshot
+	var preservedAuditName string
+	enteredCommit := false
+	committed := false
+	commitFn := func() error {
+		enteredCommit = true
+		var cErr error
+		snap, cErr = opts.TargetStore.ReplaceFromRestoreWithPolicy(newState, newPayload, freshRootKey, policy)
+		if cErr != nil {
+			return cErr
+		}
+		committed = true
+		return nil
 	}
 	if auditBytes != nil {
-		if syncWarn, wErr := audit.ReplaceLocked(auditPath, auditBytes); wErr != nil {
-			warnings = append(warnings, fmt.Sprintf("could not migrate legacy audit.log: %v", wErr))
+		var syncWarn error
+		preservedAuditName, syncWarn, err = audit.PreserveCommitAndReplace(auditPath, "pre-migrate", maxAuditBytes, auditBytes, commitFn)
+		if !committed && err != nil {
+			if !enteredCommit {
+				return nil, fmt.Errorf("preserve existing audit.log before migration: %w", err)
+			}
+			return nil, err
+		}
+		if preservedAuditName != "" {
+			warnings = append(warnings, fmt.Sprintf("previous audit.log preserved at %s before migrating legacy audit history", preservedAuditName))
+		}
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("could not migrate legacy audit.log: %v", err))
 		} else if syncWarn != nil {
 			warnings = append(warnings, fmt.Sprintf("sync audit.log directory after migration: %v", syncWarn))
+		}
+	} else {
+		if err = commitFn(); err != nil {
+			return nil, err
 		}
 	}
 

@@ -26,8 +26,11 @@ const (
 type SlotKind string
 
 const (
-	SlotKindMacOSTouchID       SlotKind = "macos_touchid"
-	SlotKindWindowsHelloPRF    SlotKind = "windows_hello_prf"
+	SlotKindMacOSTouchID    SlotKind = "macos_touchid"
+	SlotKindWindowsHelloPRF SlotKind = "windows_hello_prf"
+	SlotKindWindowsDPAPI    SlotKind = "windows_dpapi"
+	// SlotKindWindowsHelloTPM is a deprecated legacy alias for SlotKindWindowsDPAPI,
+	// retained so existing vaults with windows_hello_tpm slots continue unlocking and removing.
 	SlotKindWindowsHelloTPM    SlotKind = "windows_hello_tpm"
 	SlotKindFIDO2HMACSecret    SlotKind = "fido2_hmac_secret"
 	SlotKindLinuxSecretService SlotKind = "linux_secret_service"
@@ -131,6 +134,9 @@ func (r *Registry) Get(kind SlotKind) (Provider, error) {
 	}
 	r.mu.RLock()
 	p, ok := r.providers[kind]
+	if !ok && kind == SlotKindWindowsHelloTPM {
+		p, ok = r.providers[SlotKindWindowsDPAPI]
+	}
 	r.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrProviderUnavailable, kind)

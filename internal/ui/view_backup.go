@@ -78,8 +78,8 @@ func (a *App) renderBackupView() {
 						totp := strings.TrimSpace(a.backupExportTOTP.Peek())
 						offKey := strings.TrimSpace(a.backupExportOffline.Peek())
 						overwrite := a.backupExportOverwrite.Peek()
-						a.runAsync("backup.export.btn", func(_ context.Context, post func(func())) error {
-							res, err := a.svc.ExportBackup(pw, totp, offKey, outPath, overwrite)
+						a.runAsync("backup.export.btn", func(ctx context.Context, post func(func())) error {
+							res, err := a.svc.ExportBackup(ctx, pw, totp, offKey, outPath, overwrite)
 							if err != nil {
 								return err
 							}

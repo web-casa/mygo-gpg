@@ -201,7 +201,7 @@ func TestEncryptDecryptFileStagingAndDirectory(t *testing.T) {
 		t.Fatalf("EncryptDirectory failed: %v", err)
 	}
 	extractDir := filepath.Join(tmp, "extracted")
-	dRes, err := DecryptDirectorySafe(context.Background(), dirEnc, extractDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}}, true)
+	dRes, err := DecryptDirectorySafe(context.Background(), dirEnc, extractDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}, VerifyKeyRing: openpgp.EntityList{ent}}, true)
 	if err != nil || !dRes.SignatureValid {
 		t.Fatalf("DecryptDirectorySafe failed: res=%+v err=%v", dRes, err)
 	}
@@ -256,7 +256,7 @@ func TestDecryptDirectoryUnsignedBypassRegression(t *testing.T) {
 
 	// Unsigned archive MUST be rejected when requireValidSig=true and targetDir must NOT be created.
 	rejectedDir := filepath.Join(tmp, "out-rejected")
-	if _, err := DecryptDirectorySafe(context.Background(), unsignedEnc, rejectedDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}}, true); err == nil {
+	if _, err := DecryptDirectorySafe(context.Background(), unsignedEnc, rejectedDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}, VerifyKeyRing: openpgp.EntityList{ent}}, true); err == nil {
 		t.Fatalf("BUG-001: expected unsigned directory archive to be rejected when requireValidSig=true")
 	}
 	if _, statErr := os.Stat(rejectedDir); !os.IsNotExist(statErr) {
@@ -278,7 +278,7 @@ func TestDecryptDirectoryUnsignedBypassRegression(t *testing.T) {
 		t.Fatalf("EncryptDirectory(signed) failed: %v", err)
 	}
 	signedDir := filepath.Join(tmp, "out-signed")
-	if res, err := DecryptDirectorySafe(context.Background(), signedEnc, signedDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}}, true); err != nil || !res.SignatureValid {
+	if res, err := DecryptDirectorySafe(context.Background(), signedEnc, signedDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}, VerifyKeyRing: openpgp.EntityList{ent}}, true); err != nil || !res.SignatureValid {
 		t.Fatalf("expected validly signed directory archive to succeed, got res=%+v err=%v", res, err)
 	}
 }
@@ -621,7 +621,7 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 		}
 		// File decrypt require=true -> fails & leaves no output
 		reqOut := filepath.Join(tmp, "f2")
-		if _, err := DecryptFileSafe(context.Background(), encFile, reqOut, DecryptOptions{KeyRing: revKR, RequireValidSignature: true}); err == nil {
+		if _, err := DecryptFileSafe(context.Background(), encFile, reqOut, DecryptOptions{KeyRing: revKR, VerifyKeyRing: revKR, RequireValidSignature: true}); err == nil {
 			t.Fatalf("expected file decrypt req=true to fail for revoked subkey")
 		}
 		if _, err := os.Stat(reqOut); !os.IsNotExist(err) {
@@ -630,7 +630,11 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 		// Dir decrypt require=false & true -> BOTH refuse invalid signature on signed archive!
 		for _, req := range []bool{false, true} {
 			dOut := filepath.Join(tmp, "dir-"+map[bool]string{true: "req", false: "opt"}[req])
-			if _, err := DecryptDirectorySafe(context.Background(), encDir, dOut, DecryptOptions{KeyRing: revKR}, req); err == nil {
+			var vkr openpgp.EntityList
+			if req {
+				vkr = revKR
+			}
+			if _, err := DecryptDirectorySafe(context.Background(), encDir, dOut, DecryptOptions{KeyRing: revKR, VerifyKeyRing: vkr}, req); err == nil {
 				t.Fatalf("expected dir decrypt req=%v to refuse revoked subkey signature", req)
 			}
 			if _, err := os.Stat(dOut); !os.IsNotExist(err) {
@@ -673,14 +677,14 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 			t.Fatalf("expected REVOKED clearsign for revoked primary, got %+v err=%v", vClr, err)
 		}
 		tmp := t.TempDir()
-		if _, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "f-req"), DecryptOptions{KeyRing: revKR, RequireValidSignature: true}); err == nil {
+		if _, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "f-req"), DecryptOptions{KeyRing: revKR, VerifyKeyRing: revKR, RequireValidSignature: true}); err == nil {
 			t.Fatalf("expected file decrypt req=true to fail for revoked primary")
 		}
 		resOpt, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "f-opt"), DecryptOptions{KeyRing: revKR, RequireValidSignature: false})
 		if err != nil || resOpt.SignatureValid || !strings.Contains(strings.ToLower(resOpt.SignatureError), "revoked") {
 			t.Fatalf("expected file decrypt req=false to report revoked, got %+v err=%v", resOpt, err)
 		}
-		if _, err := DecryptDirectorySafe(context.Background(), encDir, filepath.Join(tmp, "d"), DecryptOptions{KeyRing: revKR}, true); err == nil {
+		if _, err := DecryptDirectorySafe(context.Background(), encDir, filepath.Join(tmp, "d"), DecryptOptions{KeyRing: revKR, VerifyKeyRing: revKR}, true); err == nil {
 			t.Fatalf("expected dir decrypt to reject revoked primary")
 		}
 	})
@@ -784,7 +788,7 @@ func TestSignatureSemanticsFullMatrix(t *testing.T) {
 		if err != nil || !resF.IsSigned || resF.SignatureValid {
 			t.Fatalf("expected file decrypt with unknown signer to report SignatureValid=false, got %+v err=%v", resF, err)
 		}
-		if _, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "unk-f-req"), DecryptOptions{KeyRing: aliceKR, RequireValidSignature: true}); err == nil {
+		if _, err := DecryptFileSafe(context.Background(), encFile, filepath.Join(tmp, "unk-f-req"), DecryptOptions{KeyRing: aliceKR, VerifyKeyRing: aliceKR, RequireValidSignature: true}); err == nil {
 			t.Fatalf("expected file decrypt req=true with unknown signer to fail")
 		}
 		if _, err := DecryptDirectorySafe(context.Background(), encDir, filepath.Join(tmp, "unk-d"), DecryptOptions{KeyRing: aliceKR}, false); err == nil {
@@ -1258,7 +1262,7 @@ func TestLargeStreamingTailByteTamperNoLeakedFiles(t *testing.T) {
 	outDirParent := filepath.Join(tmp, "dir-out")
 	_ = os.MkdirAll(outDirParent, 0o700)
 	targetDir := filepath.Join(outDirParent, "extracted")
-	if _, err := DecryptDirectorySafe(context.Background(), encDir, targetDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}}, true); err == nil {
+	if _, err := DecryptDirectorySafe(context.Background(), encDir, targetDir, DecryptOptions{KeyRing: openpgp.EntityList{ent}, VerifyKeyRing: openpgp.EntityList{ent}}, true); err == nil {
 		t.Fatalf("expected tail-byte tampered %dMB directory decrypt to fail", sizeMB)
 	}
 	dirEntries, err := os.ReadDir(outDirParent)
@@ -1404,6 +1408,7 @@ func TestCodexDomainBRegressions(t *testing.T) {
 	}
 	if _, _, err := DecryptText(ctx, []byte(unsignedCT), DecryptOptions{
 		KeyRing:               openpgp.EntityList{aliceEnt},
+		VerifyKeyRing:         openpgp.EntityList{bobPub},
 		RequireValidSignature: true,
 	}); err == nil || err.Error() != "decrypted file is unsigned, but valid signature is required" {
 		t.Fatalf("CODEX-B-01 unsigned DecryptText: expected exact unsigned error, got %v", err)

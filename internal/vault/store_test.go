@@ -610,14 +610,14 @@ func TestVaultPolicyV3FieldByFieldTamperingAndHighWaterIntegrity(t *testing.T) {
 			}
 		})
 
-		// Deleted highwater.json: documents local defense-in-depth behavior (allowed as missing file).
-		t.Run("deleted-highwater-allowed-for-legacy-compat", func(t *testing.T) {
+		// Deleted highwater.json MUST fail closed when state.HighWaterRequired is true (PI-P1-03).
+		t.Run("deleted-highwater-fails-closed", func(t *testing.T) {
 			defer restore()
 			if err := os.Remove(store.highWaterPath()); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := store.DecryptPayload(initRes.RootKey); err != nil {
-				t.Fatalf("expected missing highwater.json to be tolerated for legacy compatibility, got %v", err)
+			if _, _, err := store.DecryptPayload(initRes.RootKey); err == nil {
+				t.Fatalf("PI-P1-03: expected missing highwater.json to fail closed when HighWaterRequired is true")
 			}
 		})
 	})

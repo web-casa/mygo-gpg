@@ -17,11 +17,11 @@ import (
 
 const (
 	MinKDFTime    uint32 = 1
-	MaxKDFTime    uint32 = 16
+	MaxKDFTime    uint32 = 6
 	MinKDFMemory  uint32 = 8 * 1024   // 8 MiB
-	MaxKDFMemory  uint32 = 512 * 1024 // 512 MiB
+	MaxKDFMemory  uint32 = 128 * 1024 // 128 MiB
 	MinKDFThreads uint8  = 1
-	MaxKDFThreads uint8  = 16
+	MaxKDFThreads uint8  = 8
 	MinSaltLength int    = 8
 	MaxSaltLength int    = 1024
 )

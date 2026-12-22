@@ -16,6 +16,7 @@ import (
 func (a *App) Render() {
 	c := mui.Current()
 	a.bindContext(c)
+	a.FlushPendingScrub()
 	mui.OnCleanup(func() {
 		a.clip.Cancel()
 		a.ctxMu.Lock()

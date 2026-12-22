@@ -432,8 +432,12 @@ var catalogs = map[Lang]map[string]string{
 		"modal.profile.rename_title":  "重命名保险库配置",
 		"modal.profile.name":          "配置名称",
 		"modal.profile.make_default":  "设为默认启动保险库",
-		"modal.profile.del_title":     "确认删除保险库配置？",
-		"modal.profile.del_msg":       "将永久删除保险库配置「%s」及其本地加密目录，此操作不可撤销。",
+		"modal.profile.del_title":         "确认删除保险库配置？",
+		"modal.profile.del_msg":           "将永久删除保险库配置「%s」及其本地加密目录，此操作不可撤销。",
+		"modal.profile.del_pass_label":    "输入该保险库主密码以确认永久删除",
+		"modal.profile.del_pass_required": "请输入主密码以确认删除已初始化的保险库",
+		"modal.profile.del_highsec_warn":  "此保险库已开启高安全逐次确认模式：点击删除后必须完成硬件设备实时确认。",
+		"modal.profile.del_confirm_hw":    "硬件确认并删除",
 	},
 	LangEN: {
 		// App & Navigation
@@ -806,7 +810,11 @@ var catalogs = map[Lang]map[string]string{
 		"modal.profile.rename_title":  "Rename Vault Profile",
 		"modal.profile.name":          "Profile Name",
 		"modal.profile.make_default":  "Make default profile",
-		"modal.profile.del_title":     "Delete Vault Profile?",
-		"modal.profile.del_msg":       "Permanently delete vault profile %q and its local encrypted files. This cannot be undone.",
+		"modal.profile.del_title":         "Delete Vault Profile?",
+		"modal.profile.del_msg":           "Permanently delete vault profile %q and its local encrypted files. This cannot be undone.",
+		"modal.profile.del_pass_label":    "Master password to confirm permanent deletion",
+		"modal.profile.del_pass_required": "Master password is required to delete an initialized vault",
+		"modal.profile.del_highsec_warn":  "High-Security Per-Op mode is enabled: permanent deletion requires live hardware confirmation.",
+		"modal.profile.del_confirm_hw":    "Confirm with Hardware & Delete",
 	},
 }

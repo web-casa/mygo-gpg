@@ -1047,6 +1047,12 @@ func validateSignerSemantics(entity *openpgp.Entity, pubKey *packet.PublicKey, s
 	if sig.SigExpired(now) {
 		return "EXPIRED", "RPM signature packet has expired"
 	}
+	if err := pgp.ValidatePublicKeyPolicy(entity.PrimaryKey); err != nil {
+		return "FAILED", "signing primary key rejected by algorithm policy: " + err.Error()
+	}
+	if err := pgp.ValidatePublicKeyPolicy(pubKey); err != nil {
+		return "FAILED", "signing key rejected by algorithm policy: " + err.Error()
+	}
 	if entity.Revoked(now) {
 		return "REVOKED", "signing primary key is revoked"
 	}

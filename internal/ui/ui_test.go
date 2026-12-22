@@ -299,7 +299,7 @@ func TestHighSecurityPerOpZeroRAMRootKeyAndAutoLockTimer(t *testing.T) {
 	reg.Register(mockHW)
 
 	a, svc, _ := newTestApp(t, reg, "en-US")
-	if _, err := svc.InitVault(vault.InitOptions{
+	if _, err := svc.InitVault(context.Background(), vault.InitOptions{
 		Username: "secadmin",
 		Password: "Ultra-Strong-Password-2026!",
 	}); err != nil {
@@ -350,7 +350,7 @@ func TestRealAsyncStaleResultDroppedAfterLockAndProfileSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
-	if _, err := svc.InitVault(vault.InitOptions{
+	if _, err := svc.InitVault(context.Background(), vault.InitOptions{
 		Username: "raceuser",
 		Password: "Race-Test-Password-2026!",
 	}); err != nil {
@@ -417,7 +417,7 @@ func TestRealAsyncStaleResultDroppedAfterLockAndProfileSwitch(t *testing.T) {
 
 func TestSingleFileRequireValidSigAndSettingsValidation(t *testing.T) {
 	a, svc, _ := newTestApp(t, nil, "en-US")
-	if _, err := svc.InitVault(vault.InitOptions{
+	if _, err := svc.InitVault(context.Background(), vault.InitOptions{
 		Username: "siguser",
 		Password: "Sig-Test-Password-2026!",
 	}); err != nil {
@@ -477,7 +477,7 @@ func TestSingleFileRequireValidSigAndSettingsValidation(t *testing.T) {
 
 func TestDragAndDropFilesIntoCryptoAndRPMViews(t *testing.T) {
 	a, svc, _ := newTestApp(t, nil, "en-US")
-	if _, err := svc.InitVault(vault.InitOptions{
+	if _, err := svc.InitVault(context.Background(), vault.InitOptions{
 		Username: "dropuser",
 		Password: "Drop-Test-Password-2026!",
 	}); err != nil {
@@ -694,7 +694,7 @@ func TestVisualAndBackupForceRegressions(t *testing.T) {
 
 	// Initialize vault, lock it, and verify locked card secondary buttons are stacked without overflow.
 	a.SetLanguage(i18n.LangEN)
-	if _, err := svc.InitVault(vault.InitOptions{
+	if _, err := svc.InitVault(context.Background(), vault.InitOptions{
 		Username: "uivault",
 		Password: "Strong-UI-Password-2026!",
 	}); err != nil {

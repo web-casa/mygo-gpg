@@ -154,6 +154,14 @@ func (a *App) renderSettingsTab() {
 							})
 							if len(pIdx.Profiles) > 1 {
 								mui.Button(a.tr("common.delete")).Disabled(a.busy).Style(s.Padding(4, 10), s.FontSize(12), stDangerBtn).OnClick(func() {
+									policy, err := a.svc.InspectProfileDeletePolicy(p.ID)
+									if err != nil {
+										a.toastError(err)
+										return
+									}
+									a.alertDeleteProfPass.Set("")
+									a.alertDeleteProfInit.Set(policy.Initialized)
+									a.alertDeleteProfHighSec.Set(policy.HighSecurityPerOp)
 									a.alertDeleteProfID.Set(p.ID)
 									a.alertDeleteProfName.Set(p.Name)
 									a.alertDeleteProfOpen.Set(true)
@@ -351,8 +359,8 @@ func hwKindDisplayName(kind hwunlock.SlotKind) string {
 		return "macOS Touch ID (Secure Enclave)"
 	case hwunlock.SlotKindWindowsHelloPRF:
 		return "Windows Hello (WebAuthn PRF)"
-	case hwunlock.SlotKindWindowsHelloTPM:
-		return "Windows Hello (TPM / DPAPI)"
+	case hwunlock.SlotKindWindowsDPAPI, hwunlock.SlotKindWindowsHelloTPM:
+		return "Windows DPAPI (OS Convenience, non-TPM)"
 	case hwunlock.SlotKindFIDO2HMACSecret:
 		return "FIDO2 / Passkey Security Key (CTAP2 hmac-secret)"
 	case hwunlock.SlotKindLinuxSecretService:

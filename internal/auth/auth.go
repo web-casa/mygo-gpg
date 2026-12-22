@@ -68,8 +68,20 @@ func (g *TOTPReplayGuard) CheckAndMark(scope, secret, code string, now time.Time
 	if g == nil {
 		return true
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.seen == nil {
+		g.seen = make(map[string]time.Time)
+	}
+	return CheckAndMarkMap(g.seen, scope, secret, code, now)
+}
+
+// CheckAndMarkMap purges entries older than the 180-second retention window from seen, checks
+// whether (scope, sha256(secret||0x00||trimmedCode)) was already recorded, and inserts it if not.
+// No raw secrets or TOTP codes are stored in seen.
+func CheckAndMarkMap(seen map[string]time.Time, scope, secret, code string, now time.Time) bool {
 	trimmed := strings.TrimSpace(code)
-	if trimmed == "" {
+	if trimmed == "" || seen == nil {
 		return false
 	}
 	now = now.UTC()
@@ -79,21 +91,16 @@ func (g *TOTPReplayGuard) CheckAndMark(scope, secret, code string, now time.Time
 	_, _ = h.Write([]byte(trimmed))
 	key := scope + ":" + fmt.Sprintf("%x", h.Sum(nil))
 
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.seen == nil {
-		g.seen = make(map[string]time.Time)
-	}
 	cutoff := now.Add(-totpReplayRetention)
-	for k, ts := range g.seen {
+	for k, ts := range seen {
 		if ts.Before(cutoff) {
-			delete(g.seen, k)
+			delete(seen, k)
 		}
 	}
-	if _, exists := g.seen[key]; exists {
+	if _, exists := seen[key]; exists {
 		return false
 	}
-	g.seen[key] = now
+	seen[key] = now
 	return true
 }
 
@@ -156,8 +163,8 @@ func ConsumeRecoveryCode(records []RecoveryCodeRecord, code string) (bool, []Rec
 		var candidate [sha256.Size]byte
 		switch record.Scheme {
 		case "argon2id":
-			if record.Params.Memory > 64*1024 || record.Params.Time > 4 {
-				return false, nil, fmt.Errorf("recovery code KDF parameters exceed safe bounds (memory=%d time=%d)", record.Params.Memory, record.Params.Time)
+			if record.Params.Memory > 64*1024 || record.Params.Time > 4 || record.Params.Threads < 1 || record.Params.Threads > 4 {
+				return false, nil, fmt.Errorf("recovery code KDF parameters exceed safe bounds (memory=%d time=%d threads=%d)", record.Params.Memory, record.Params.Time, record.Params.Threads)
 			}
 			derived, err := crypto.DeriveKey(normalized, salt, record.Params)
 			if err != nil {

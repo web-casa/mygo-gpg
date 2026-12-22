@@ -170,6 +170,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 	}
 
 	// Put a dummy audit log in a fresh export so inner.AuditLogBase64 is non-empty.
+	_ = os.Remove(filepath.Join(v1Dir, "totp_replay.json"))
 	_ = os.WriteFile(s1.AuditPath(), []byte("{\"action\":\"from-backup\"}\n"), 0o600)
 	backupWithAuditPath := filepath.Join(backupDir, "vault-audit.mygogpg")
 	if _, err := Export(ExportOptions{
@@ -184,6 +185,7 @@ func TestExportRestoreAllModesAndReadOnlySymlinkWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	_ = os.Remove(filepath.Join(v2Dir, "totp_replay.json"))
 	rForce, err := Restore(RestoreOptions{
 		BackupPath:     backupWithAuditPath,
 		TargetStore:    s2,
@@ -396,6 +398,7 @@ func TestExportBoundaryConditions(t *testing.T) {
 	}
 
 	// Valid export, then target exists without Overwrite=true -> reject, with Overwrite=true -> succeed.
+	_ = os.Remove(filepath.Join(s.Dir(), "totp_replay.json"))
 	bakPath := filepath.Join(outDir, "target.mygogpg")
 	if _, err := Export(ExportOptions{
 		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
@@ -403,12 +406,14 @@ func TestExportBoundaryConditions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("initial Export failed: %v", err)
 	}
+	_ = os.Remove(filepath.Join(s.Dir(), "totp_replay.json"))
 	if _, err := Export(ExportOptions{
 		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: bakPath, Overwrite: false,
 	}); err == nil {
 		t.Fatal("expected Export over existing file without Overwrite=true to fail")
 	}
+	_ = os.Remove(filepath.Join(s.Dir(), "totp_replay.json"))
 	if _, err := Export(ExportOptions{
 		Store: s, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
 		OfflineRecoveryKey: initRes.OfflineRecoveryKey, OutputPath: bakPath, Overwrite: true,
@@ -577,6 +582,7 @@ func TestRestore3x2x2MatrixAndConsecutiveAuditPreservation(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		if i > 1 {
 			time.Sleep(10 * time.Millisecond)
+			_ = os.Remove(filepath.Join(vcDir, "totp_replay.json"))
 		}
 		res, err := Restore(RestoreOptions{
 			BackupPath:     bakPath,
@@ -598,6 +604,7 @@ func TestRestore3x2x2MatrixAndConsecutiveAuditPreservation(t *testing.T) {
 		}
 	}
 	// One final 4th restore to archive marker #3 as well -> expect 3 distinct pre-restore files!
+	_ = os.Remove(filepath.Join(vcDir, "totp_replay.json"))
 	if _, err := Restore(RestoreOptions{
 		BackupPath:     bakPath,
 		TargetStore:    sc,
@@ -819,6 +826,7 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 	}
 
 	// 6. Export with non-existent audit.log succeeds cleanly.
+	_ = os.Remove(filepath.Join(s1.Dir(), "totp_replay.json"))
 	_ = os.Remove(s1.AuditPath())
 	noAuditPath := filepath.Join(dir, "no-audit.mygogpg")
 	if _, err := Export(ExportOptions{
@@ -830,6 +838,7 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 
 	// 7. Export when audit.log cannot be read (e.g. directory) emits non-fatal warning rather than failing export.
 	if err := os.MkdirAll(s1.AuditPath(), 0o700); err == nil {
+		_ = os.Remove(filepath.Join(s1.Dir(), "totp_replay.json"))
 		warnAuditPath := filepath.Join(dir, "warn-audit.mygogpg")
 		expWarn, err := Export(ExportOptions{
 			Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),
@@ -862,6 +871,7 @@ func TestCorruptBackupFilesRejected(t *testing.T) {
 	if _, err := s1.ReplaceFromRestore(hwState, vp, rk); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(filepath.Join(s1.Dir(), "totp_replay.json"))
 	hwBakPath := filepath.Join(dir, "hw-stripped.mygogpg")
 	expHW, err := Export(ExportOptions{
 		Store: s1, DataRootDir: dataDir, Password: goodPass, TOTPCode: freshTOTP(),

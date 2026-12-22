@@ -41,7 +41,7 @@ func TestCodexC03InitAndRecoverPreserveCredentialsOnConcurrentLockOrSwitch(t *te
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			initRes, initErr = svc.InitVault(vault.InitOptions{
+			initRes, initErr = svc.InitVault(context.Background(), vault.InitOptions{
 				Username: "alice",
 				Password: "StrongMasterPass#2026!",
 			})
@@ -93,7 +93,7 @@ func TestCodexC03InitAndRecoverPreserveCredentialsOnConcurrentLockOrSwitch(t *te
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			initRes, initErr = svc.InitVault(vault.InitOptions{
+			initRes, initErr = svc.InitVault(context.Background(), vault.InitOptions{
 				Username: "alice",
 				Password: "StrongMasterPass#2026!",
 			})
@@ -188,7 +188,7 @@ func TestCodexC03InitAndRecoverPreserveCredentialsOnConcurrentLockOrSwitch(t *te
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			recRes, recErr = svc.RecoverWithOfflineKey(vault.OfflineRecoveryOptions{
+			recRes, recErr = svc.RecoverWithOfflineKey(context.Background(), vault.OfflineRecoveryOptions{
 				OfflineRecoveryKey: initRes.OfflineRecoveryKey,
 				NewPassword:        "RecoveredMaster#2026!",
 				RotateRecoveryKey:  true,
@@ -236,7 +236,7 @@ func TestCodexC03InitAndRecoverPreserveCredentialsOnConcurrentLockOrSwitch(t *te
 		if err := svc.SelectProfile(profA.ID); err != nil {
 			t.Fatal(err)
 		}
-		initRes, err := svc.InitVault(vault.InitOptions{
+		initRes, err := svc.InitVault(context.Background(), vault.InitOptions{
 			Username: "alice",
 			Password: "StrongMasterPass#2026!",
 		})
@@ -253,7 +253,7 @@ func TestCodexC03InitAndRecoverPreserveCredentialsOnConcurrentLockOrSwitch(t *te
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			recRes, recErr = svc.RecoverWithOfflineKey(vault.OfflineRecoveryOptions{
+			recRes, recErr = svc.RecoverWithOfflineKey(context.Background(), vault.OfflineRecoveryOptions{
 				OfflineRecoveryKey: initRes.OfflineRecoveryKey,
 				NewPassword:        "RecoveredMaster#2026!",
 				RotateRecoveryKey:  true,
