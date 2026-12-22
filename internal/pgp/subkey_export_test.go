@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -377,6 +378,9 @@ func TestSubkeyExportSelectionAndIncludeDecrypt(t *testing.T) {
 }
 
 func TestSubkeyExportRealGPGInterop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("MSYS2 gpg on Windows does not accept native Windows GNUPGHOME paths; verified on Linux & macOS")
+	}
 	gpgBin, err := exec.LookPath("gpg")
 	if err != nil {
 		t.Skip("gpg not installed on host")
@@ -402,7 +406,17 @@ func TestSubkeyExportRealGPGInterop(t *testing.T) {
 		t.Fatalf("ExportPrivateKeyWithOptions: %v", err)
 	}
 
-	gpgHome := t.TempDir()
+	// Use a short /tmp path so gpg-agent Unix domain sockets stay well under macOS 104-byte UNIX_PATH_MAX.
+	gpgHome, err := os.MkdirTemp("/tmp", "mgpg-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if gpgconfBin, err := exec.LookPath("gpgconf"); err == nil {
+			_ = exec.Command(gpgconfBin, "--homedir", gpgHome, "--kill", "gpg-agent").Run()
+		}
+		_ = os.RemoveAll(gpgHome)
+	})
 	if err := os.Chmod(gpgHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
