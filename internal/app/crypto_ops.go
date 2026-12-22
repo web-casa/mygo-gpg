@@ -66,6 +66,14 @@ func (s *Service) ImportKeys(ctx context.Context, rawMaterial []byte, source pgp
 	err = s.withSensitiveSession(ctx, "Import OpenPGP keys into vault", func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, _ *vault.VaultPayload) error {
 		newSnap, _, err := store.MutatePayload(rootKey, 0, func(_ *vault.State, payload *vault.VaultPayload) error {
 			for _, rec := range parsed {
+				for _, existing := range payload.Keys {
+					if strings.EqualFold(existing.Fingerprint, rec.Fingerprint) {
+						if err := validateKeyImportNoSecretDowngrade(existing, rec); err != nil {
+							return err
+						}
+						break
+					}
+				}
 				payload.Keys = upsertKeyRecord(payload.Keys, rec)
 				if rec.HasSecret && payload.DefaultSigningKey == "" {
 					payload.DefaultSigningKey = rec.Fingerprint
@@ -134,6 +142,47 @@ func (s *Service) ExportPrivateKey(ctx context.Context, keyQuery, keyPassphrase,
 		return nil
 	})
 	return out, fpr, err
+}
+
+func (s *Service) ExportPrivateKeyWithOptions(ctx context.Context, keyQuery string, opts pgp.ExportPrivateKeyOptions) (*pgp.ExportPrivateKeyResult, error) {
+	effectiveMode := opts.Mode
+	if effectiveMode == "" {
+		if len(opts.SubkeyIDs) > 0 {
+			effectiveMode = pgp.ExportModeSelectedSubkeys
+		} else {
+			effectiveMode = pgp.ExportModeFull
+		}
+	}
+	verb := "Export private key"
+	if effectiveMode != pgp.ExportModeFull {
+		verb = "Export subkeys-only private key"
+	}
+	intent := formatOpIntent(verb, "", "", s.effectiveKeyHint(keyQuery))
+	var res *pgp.ExportPrivateKeyResult
+	err := s.withSensitiveSessionEx(ctx, intent, func(store *vault.Store, _ []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error {
+		rec, err := pgp.FindKeyRecord(payload.Keys, resolveTargetSigningKey(payload, keyQuery), true)
+		if err != nil {
+			return err
+		}
+		r, err := pgp.ExportPrivateKeyWithOptions(*rec, opts)
+		if err != nil {
+			s.auditLog(store, snap.State.Username, "key.export_priv", "error", auditWithIntent(map[string]string{
+				"fingerprint": rec.Fingerprint,
+				"mode":        string(effectiveMode),
+				"error":       err.Error(),
+			}, meta, ""))
+			return err
+		}
+		res = r
+		s.auditLog(store, snap.State.Username, "key.export_priv", "ok", auditWithIntent(map[string]string{
+			"fingerprint":      r.PrimaryFingerprint,
+			"mode":             string(r.Mode),
+			"primary_stripped": strconv.FormatBool(r.PrimaryStripped),
+			"exported_subkeys": joinSubkeyIDs(r.ExportedSubkeys),
+		}, meta, ""))
+		return nil
+	})
+	return res, err
 }
 
 func (s *Service) ExportRevocationCert(ctx context.Context, keyQuery string) (string, string, error) {
@@ -878,6 +927,40 @@ func (s *Service) VerifyAPTRepo(ctx context.Context, repoRoot, suite string, ver
 }
 
 // ---- Helpers ----
+
+// validateKeyImportNoSecretDowngrade rejects importing a record that would discard an existing
+// primary private key or any existing non-dummy secret subkey of the same fingerprint.
+func validateKeyImportNoSecretDowngrade(existing, incoming pgp.StoredKeyRecord) error {
+	if !existing.HasSecret || !incoming.HasSecret {
+		return nil
+	}
+	if !existing.PrimarySecretStripped && incoming.PrimarySecretStripped {
+		return fmt.Errorf("refusing to overwrite full private key %s with a subkeys-only import (would discard primary private key)", existing.Fingerprint)
+	}
+	existingEnt, err := pgp.DecodeRecordPublic(existing)
+	if err != nil {
+		return err
+	}
+	incomingEnt, err := pgp.DecodeRecordPublic(incoming)
+	if err != nil {
+		return err
+	}
+	incomingSecrets := make(map[string]bool, len(incomingEnt.Subkeys))
+	for _, sk := range incomingEnt.Subkeys {
+		if sk.PrivateKey != nil && !sk.PrivateKey.Dummy() {
+			incomingSecrets[strings.ToUpper(pgp.FingerprintHex(sk.PublicKey))] = true
+		}
+	}
+	for _, sk := range existingEnt.Subkeys {
+		if sk.PrivateKey != nil && !sk.PrivateKey.Dummy() {
+			fpr := strings.ToUpper(pgp.FingerprintHex(sk.PublicKey))
+			if !incomingSecrets[fpr] {
+				return fmt.Errorf("refusing to overwrite secret key %s with an import missing existing secret subkey %s", existing.Fingerprint, fpr)
+			}
+		}
+	}
+	return nil
+}
 
 func upsertKeyRecord(list []pgp.StoredKeyRecord, rec pgp.StoredKeyRecord) []pgp.StoredKeyRecord {
 	out := make([]pgp.StoredKeyRecord, len(list))

@@ -25,7 +25,7 @@ import (
 func (rc *rootContext) newCICmd() *cobra.Command {
 	ciCmd := &cobra.Command{
 		Use:   "ci",
-		Short: "Headless CI mode (vault-free pure Go signing/verifying/encrypt/decrypt via 0600 key/passphrase files or env)",
+		Short: "Headless CI mode (vault-free pure Go signing/verifying/encrypt/decrypt via 0600 key/passphrase files or env including MYGO_GPG_CI_KEY_B64)",
 	}
 
 	// ci rpm-sign
@@ -61,7 +61,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				})
 			},
 		}
-		rpmSign.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_GPG_CI_KEY_FILE)")
+		rpmSign.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_GPG_CI_KEY_FILE / MYGO_GPG_CI_KEY_B64)")
 		rpmSign.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file (or MYGO_GPG_CI_PASSPHRASE_FILE / MYGO_GPG_CI_PASSPHRASE)")
 		rpmSign.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		rpmSign.Flags().StringVarP(&outPath, "output", "o", "", "Optional output path (single file)")
@@ -130,7 +130,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				})
 			},
 		}
-		repomdSign.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file")
+		repomdSign.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_GPG_CI_KEY_FILE / MYGO_GPG_CI_KEY_B64)")
 		repomdSign.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file")
 		repomdSign.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		repomdSign.Flags().StringVarP(&outPath, "output", "o", "", "Output signature path")
@@ -219,7 +219,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				})
 			},
 		}
-		aptBuild.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file")
+		aptBuild.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_GPG_CI_KEY_FILE / MYGO_GPG_CI_KEY_B64)")
 		aptBuild.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file")
 		aptBuild.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		aptBuild.Flags().StringVar(&layout, "layout", string(apt.LayoutStandard), "standard or flat")
@@ -308,7 +308,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				})
 			},
 		}
-		signCmd.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file")
+		signCmd.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_GPG_CI_KEY_FILE / MYGO_GPG_CI_KEY_B64)")
 		signCmd.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file")
 		signCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		signCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output signature path")
@@ -402,8 +402,8 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 			},
 		}
 		encCmd.Flags().StringArrayVar(&pubKeyFiles, "pubkey", nil, "Recipient public key file (.asc or .gpg, repeatable)")
-		encCmd.Flags().BoolVar(&signOut, "sign", false, "Sign encrypted payload using --key-file or MYGO_GPG_CI_KEY_FILE")
-		encCmd.Flags().StringVar(&keyFile, "key-file", "", "Optional 0600 signing key file (or MYGO_GPG_CI_KEY_FILE)")
+		encCmd.Flags().BoolVar(&signOut, "sign", false, "Sign encrypted payload using --key-file, MYGO_GPG_CI_KEY_FILE, or MYGO_GPG_CI_KEY_B64")
+		encCmd.Flags().StringVar(&keyFile, "key-file", "", "Optional 0600 signing key file (or MYGO_GPG_CI_KEY_FILE / MYGO_GPG_CI_KEY_B64)")
 		encCmd.Flags().StringVar(&passFile, "passphrase-file", "", "Optional 0600 passphrase file")
 		encCmd.Flags().StringVar(&subkeyID, "subkey", "", "Optional signing subkey ID")
 		encCmd.Flags().StringVarP(&outPath, "output", "o", "", "Output encrypted file path")
@@ -456,7 +456,7 @@ func (rc *rootContext) newCICmd() *cobra.Command {
 				})
 			},
 		}
-		decCmd.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file")
+		decCmd.Flags().StringVar(&keyFile, "key-file", "", "0600 private key file (or MYGO_GPG_CI_KEY_FILE / MYGO_GPG_CI_KEY_B64)")
 		decCmd.Flags().StringVar(&passFile, "passphrase-file", "", "0600 passphrase file")
 		decCmd.Flags().StringArrayVar(&pubKeyFiles, "pubkey", nil, "Optional signer public key file(s) for verification (fail-closed unless --allow-unverified-sig is set)")
 		decCmd.Flags().BoolVar(&requireValidSig, "require-valid-sig", false, "Require a valid signature (requires --pubkey)")

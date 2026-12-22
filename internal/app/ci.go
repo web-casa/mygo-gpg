@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 const (
 	EnvCIKeyFile        = "MYGO_GPG_CI_KEY_FILE"
+	EnvCIKeyB64         = "MYGO_GPG_CI_KEY_B64"
 	EnvCIPassphraseFile = "MYGO_GPG_CI_PASSPHRASE_FILE"
 	EnvCIPassphrase     = "MYGO_GPG_CI_PASSPHRASE"
 
@@ -55,18 +57,55 @@ func ReadRestrictedSecretFile(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+// loadCIKeyBytes resolves Headless CI private key material in strict precedence order:
+//  1. Explicit keyFile parameter (0600 restricted file)
+//  2. MYGO_GPG_CI_KEY_FILE environment variable (0600 restricted file)
+//  3. MYGO_GPG_CI_KEY_B64 environment variable (Base64-encoded armored/binary key in memory)
+func loadCIKeyBytes(keyFile string) ([]byte, error) {
+	keyFile = strings.TrimSpace(keyFile)
+	if keyFile != "" {
+		data, err := ReadRestrictedSecretFile(keyFile, maxCIKeyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("read CI key file: %w", err)
+		}
+		return data, nil
+	}
+	if envFile := strings.TrimSpace(os.Getenv(EnvCIKeyFile)); envFile != "" {
+		data, err := ReadRestrictedSecretFile(envFile, maxCIKeyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("read CI key file: %w", err)
+		}
+		return data, nil
+	}
+	if envB64 := strings.TrimSpace(os.Getenv(EnvCIKeyB64)); envB64 != "" {
+		maxEncoded := base64.StdEncoding.EncodedLen(maxCIKeyBytes) + 64
+		if len(envB64) > maxEncoded {
+			return nil, fmt.Errorf("%s exceeds maximum allowed size (%d bytes)", EnvCIKeyB64, maxEncoded)
+		}
+		compact := strings.NewReplacer("\r", "", "\n", "").Replace(envB64)
+		decoded, err := base64.StdEncoding.DecodeString(compact)
+		if err != nil {
+			return nil, fmt.Errorf("decode %s: %w", EnvCIKeyB64, err)
+		}
+		if len(decoded) == 0 {
+			crypto.ZeroBytes(decoded)
+			return nil, fmt.Errorf("%s decoded to empty key material", EnvCIKeyB64)
+		}
+		if len(decoded) > maxCIKeyBytes {
+			crypto.ZeroBytes(decoded)
+			return nil, fmt.Errorf("%s decoded key exceeds maximum allowed size (%d bytes)", EnvCIKeyB64, maxCIKeyBytes)
+		}
+		return decoded, nil
+	}
+	return nil, fmt.Errorf("CI private key is required (--key-file, %s, or %s)", EnvCIKeyFile, EnvCIKeyB64)
+}
+
 // LoadCISigningKey loads a signing key for Headless CI mode without touching any local Vault.
 // Passphrase is read strictly from a 0600 passphrase file or controlled environment variable — never CLI flags.
 func LoadCISigningKey(keyFile, passphraseFile, subkeyQuery string) (*CISigningMaterial, error) {
-	if strings.TrimSpace(keyFile) == "" {
-		keyFile = strings.TrimSpace(os.Getenv(EnvCIKeyFile))
-	}
-	if keyFile == "" {
-		return nil, fmt.Errorf("CI signing key file is required (--key-file or %s)", EnvCIKeyFile)
-	}
-	keyBytes, err := ReadRestrictedSecretFile(keyFile, maxCIKeyBytes)
+	keyBytes, err := loadCIKeyBytes(keyFile)
 	if err != nil {
-		return nil, fmt.Errorf("read CI key file: %w", err)
+		return nil, err
 	}
 	defer crypto.ZeroBytes(keyBytes)
 	passphrase, err := ResolveCIPassphrase(passphraseFile)
@@ -88,15 +127,9 @@ func LoadCISigningKey(keyFile, passphraseFile, subkeyQuery string) (*CISigningMa
 	}, nil
 }
 
-// LoadCIDecryptKeyRing loads one or more restricted key files for Headless CI decryption.
+// LoadCIDecryptKeyRing loads one or more restricted key files (or MYGO_GPG_CI_KEY_B64) for Headless CI decryption.
 func LoadCIDecryptKeyRing(keyFile, passphraseFile string) (openpgp.EntityList, error) {
-	if strings.TrimSpace(keyFile) == "" {
-		keyFile = strings.TrimSpace(os.Getenv(EnvCIKeyFile))
-	}
-	if keyFile == "" {
-		return nil, fmt.Errorf("CI private key file is required (--key-file or %s)", EnvCIKeyFile)
-	}
-	keyBytes, err := ReadRestrictedSecretFile(keyFile, maxCIKeyBytes)
+	keyBytes, err := loadCIKeyBytes(keyFile)
 	if err != nil {
 		return nil, err
 	}

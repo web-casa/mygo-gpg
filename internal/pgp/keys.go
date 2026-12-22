@@ -101,35 +101,37 @@ type GenerateOptions struct {
 }
 
 type StoredKeyRecord struct {
-	Fingerprint         string    `json:"fingerprint"`
-	HasSecret           bool      `json:"has_secret"`
-	PassphraseProtected bool      `json:"passphrase_protected"`
-	Source              KeySource `json:"source"`
-	Trusted             bool      `json:"trusted"`
-	ArmoredMaterial     string    `json:"armored_material"`
-	RevocationCert      string    `json:"revocation_cert,omitempty"`
-	AddedAt             time.Time `json:"added_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	Fingerprint           string    `json:"fingerprint"`
+	HasSecret             bool      `json:"has_secret"`
+	PrimarySecretStripped bool      `json:"primary_secret_stripped,omitempty"`
+	PassphraseProtected   bool      `json:"passphrase_protected"`
+	Source                KeySource `json:"source"`
+	Trusted               bool      `json:"trusted"`
+	ArmoredMaterial       string    `json:"armored_material"`
+	RevocationCert        string    `json:"revocation_cert,omitempty"`
+	AddedAt               time.Time `json:"added_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 type KeySummary struct {
-	Fingerprint         string          `json:"fingerprint"`
-	KeyID               string          `json:"key_id"`
-	KeyVersion          int             `json:"key_version,omitempty"`
-	PostQuantum         bool            `json:"post_quantum,omitempty"`
-	UserID              string          `json:"user_id"`
-	Algorithm           string          `json:"algorithm"`
-	Status              string          `json:"status"` // active, expired, revoked
-	HasSecret           bool            `json:"has_secret"`
-	PassphraseProtected bool            `json:"passphrase_protected"`
-	HasRevocationCert   bool            `json:"has_revocation_cert"`
-	Source              KeySource       `json:"source"`
-	Trusted             bool            `json:"trusted"`
-	CreatedAt           time.Time       `json:"created_at"`
-	ExpiresAt           *time.Time      `json:"expires_at,omitempty"`
-	ExpiringSoon        bool            `json:"expiring_soon"`
-	Capabilities        string          `json:"capabilities"`
-	Subkeys             []SubkeySummary `json:"subkeys"`
+	Fingerprint           string          `json:"fingerprint"`
+	KeyID                 string          `json:"key_id"`
+	KeyVersion            int             `json:"key_version,omitempty"`
+	PostQuantum           bool            `json:"post_quantum,omitempty"`
+	UserID                string          `json:"user_id"`
+	Algorithm             string          `json:"algorithm"`
+	Status                string          `json:"status"` // active, expired, revoked
+	HasSecret             bool            `json:"has_secret"`
+	PrimarySecretStripped bool            `json:"primary_secret_stripped,omitempty"`
+	PassphraseProtected   bool            `json:"passphrase_protected"`
+	HasRevocationCert     bool            `json:"has_revocation_cert"`
+	Source                KeySource       `json:"source"`
+	Trusted               bool            `json:"trusted"`
+	CreatedAt             time.Time       `json:"created_at"`
+	ExpiresAt             *time.Time      `json:"expires_at,omitempty"`
+	ExpiringSoon          bool            `json:"expiring_soon"`
+	Capabilities          string          `json:"capabilities"`
+	Subkeys               []SubkeySummary `json:"subkeys"`
 }
 
 type SubkeySummary struct {
@@ -338,6 +340,9 @@ func GenerateRevocationCertificate(entity *openpgp.Entity, reason packet.ReasonF
 	if entity == nil || entity.PrivateKey == nil {
 		return "", errors.New("primary private key is required to generate revocation certificate")
 	}
+	if entity.PrivateKey.Dummy() {
+		return "", ErrPrimarySecretStripped
+	}
 	if entity.PrivateKey.Encrypted {
 		return "", errors.New("primary private key must be unlocked before generating revocation certificate")
 	}
@@ -383,9 +388,15 @@ func GenerateRevocationCertificate(entity *openpgp.Entity, reason packet.ReasonF
 
 // RotateSigningSubkey appends a fresh signing subkey with 0x19 back-signature.
 func RotateSigningSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time.Duration, passphrase string) (*StoredKeyRecord, *KeySummary, error) {
+	if rec.PrimarySecretStripped {
+		return nil, nil, ErrPrimarySecretStripped
+	}
 	entity, err := DecodeRecord(rec, passphrase)
 	if err != nil {
 		return nil, nil, err
+	}
+	if entity.PrivateKey != nil && entity.PrivateKey.Dummy() {
+		return nil, nil, ErrPrimarySecretStripped
 	}
 	if !rec.HasSecret || entity.PrivateKey == nil {
 		return nil, nil, errors.New("cannot rotate subkey without primary private key")
@@ -413,9 +424,15 @@ func RotateSigningSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time.Du
 // RotateEncryptionSubkey appends a fresh encryption subkey while preserving older encryption subkeys
 // so historical ciphertexts remain decryptable.
 func RotateEncryptionSubkey(rec StoredKeyRecord, preset KeyPreset, lifetime time.Duration, passphrase string) (*StoredKeyRecord, *KeySummary, error) {
+	if rec.PrimarySecretStripped {
+		return nil, nil, ErrPrimarySecretStripped
+	}
 	entity, err := DecodeRecord(rec, passphrase)
 	if err != nil {
 		return nil, nil, err
+	}
+	if entity.PrivateKey != nil && entity.PrivateKey.Dummy() {
+		return nil, nil, ErrPrimarySecretStripped
 	}
 	if !rec.HasSecret || entity.PrivateKey == nil {
 		return nil, nil, errors.New("cannot rotate subkey without primary private key")
@@ -462,9 +479,15 @@ func RevokeSubkey(rec StoredKeyRecord, subkeyQuery, reasonInput, description, pa
 	if err != nil {
 		return nil, nil, err
 	}
+	if rec.PrimarySecretStripped {
+		return nil, nil, ErrPrimarySecretStripped
+	}
 	entity, err := DecodeRecord(rec, passphrase)
 	if err != nil {
 		return nil, nil, err
+	}
+	if entity.PrivateKey != nil && entity.PrivateKey.Dummy() {
+		return nil, nil, ErrPrimarySecretStripped
 	}
 	if !rec.HasSecret || entity.PrivateKey == nil {
 		return nil, nil, errors.New("cannot revoke subkey without primary private key")
@@ -525,11 +548,20 @@ func ParseKeyMaterial(data []byte, source KeySource, trusted bool) ([]StoredKeyR
 	now := time.Now().UTC()
 	out := make([]StoredKeyRecord, 0, len(entities))
 	for _, entity := range entities {
-		hasSecret := entity.PrivateKey != nil
-		protected := hasSecret && entity.PrivateKey.Encrypted
+		primaryHasSecret := entity.PrivateKey != nil && !entity.PrivateKey.Dummy()
+		primaryStripped := entity.PrivateKey != nil && entity.PrivateKey.Dummy()
+		hasSubkeySecret := false
+		for _, sk := range entity.Subkeys {
+			if sk.PrivateKey != nil && !sk.PrivateKey.Dummy() {
+				hasSubkeySecret = true
+				break
+			}
+		}
+		hasSecret := primaryHasSecret || hasSubkeySecret
+		protected := primaryHasSecret && entity.PrivateKey.Encrypted
 		if hasSecret && !protected {
 			for _, sk := range entity.Subkeys {
-				if sk.PrivateKey != nil && sk.PrivateKey.Encrypted {
+				if sk.PrivateKey != nil && !sk.PrivateKey.Dummy() && sk.PrivateKey.Encrypted {
 					protected = true
 					break
 				}
@@ -540,14 +572,15 @@ func ParseKeyMaterial(data []byte, source KeySource, trusted bool) ([]StoredKeyR
 			return nil, err
 		}
 		out = append(out, StoredKeyRecord{
-			Fingerprint:         FingerprintHex(entity.PrimaryKey),
-			HasSecret:           hasSecret,
-			PassphraseProtected: protected,
-			Source:              source,
-			Trusted:             trusted,
-			ArmoredMaterial:     armored,
-			AddedAt:             now,
-			UpdatedAt:           now,
+			Fingerprint:           FingerprintHex(entity.PrimaryKey),
+			HasSecret:             hasSecret,
+			PrimarySecretStripped: primaryStripped,
+			PassphraseProtected:   protected,
+			Source:                source,
+			Trusted:               trusted,
+			ArmoredMaterial:       armored,
+			AddedAt:               now,
+			UpdatedAt:             now,
 		})
 	}
 	return out, nil
@@ -603,27 +636,16 @@ func ExportPublicKey(rec StoredKeyRecord, armored bool) ([]byte, error) {
 // ExportPrivateKey exports a managed private key. By default exportPassphrase is mandatory so private
 // keys never leave the vault unencrypted unless allowUnencryptedDangerous is explicitly set.
 func ExportPrivateKey(rec StoredKeyRecord, unlockPassphrase, exportPassphrase string, allowUnencryptedDangerous bool) ([]byte, error) {
-	if !rec.HasSecret {
-		return nil, errors.New("selected key has no secret material")
-	}
-	if exportPassphrase == "" && !allowUnencryptedDangerous {
-		return nil, errors.New("export passphrase is required when exporting private keys")
-	}
-	entity, err := DecodeRecord(rec, unlockPassphrase)
+	res, err := ExportPrivateKeyWithOptions(rec, ExportPrivateKeyOptions{
+		UnlockPassphrase:          unlockPassphrase,
+		ExportPassphrase:          exportPassphrase,
+		Mode:                      ExportModeFull,
+		AllowUnencryptedDangerous: allowUnencryptedDangerous,
+	})
 	if err != nil {
 		return nil, err
 	}
-	if exportPassphrase != "" {
-		cfg := secretProtectionConfig(entity.PrimaryKey, time.Now().UTC().Truncate(time.Second))
-		if err := entity.EncryptPrivateKeys([]byte(exportPassphrase), cfg); err != nil {
-			return nil, fmt.Errorf("encrypt exported private key: %w", err)
-		}
-	}
-	armored, err := SerializeEntityArmored(entity, true)
-	if err != nil {
-		return nil, err
-	}
-	return []byte(armored), nil
+	return res.Armored, nil
 }
 
 // DecodeRecordPublic parses rec into an openpgp.Entity without decrypting protected private keys.
@@ -645,10 +667,10 @@ func DecodeRecord(rec StoredKeyRecord, passphrase string) (*openpgp.Entity, erro
 		return nil, err
 	}
 	if rec.HasSecret {
-		needsDecrypt := (entity.PrivateKey != nil && entity.PrivateKey.Encrypted)
+		needsDecrypt := entity.PrivateKey != nil && !entity.PrivateKey.Dummy() && entity.PrivateKey.Encrypted
 		if !needsDecrypt {
 			for _, sk := range entity.Subkeys {
-				if sk.PrivateKey != nil && sk.PrivateKey.Encrypted {
+				if sk.PrivateKey != nil && !sk.PrivateKey.Dummy() && sk.PrivateKey.Encrypted {
 					needsDecrypt = true
 					break
 				}
@@ -723,7 +745,7 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 			return nil, nil, StoredKeyRecord{}, err
 		}
 		sk := entity.Subkeys[idx]
-		if sk.PrivateKey == nil {
+		if sk.PrivateKey == nil || sk.PrivateKey.Dummy() {
 			return nil, nil, StoredKeyRecord{}, fmt.Errorf("subkey %s has no private key material", FingerprintHex(sk.PublicKey))
 		}
 		if sk.Revoked(now) || subkeyExpired(sk, now) {
@@ -741,7 +763,7 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 		}
 		var candidates []indexedSubkey
 		for i, sk := range entity.Subkeys {
-			if sk.PrivateKey == nil || sk.Revoked(now) || subkeyExpired(sk, now) {
+			if sk.PrivateKey == nil || sk.PrivateKey.Dummy() || sk.Revoked(now) || subkeyExpired(sk, now) {
 				continue
 			}
 			if sk.Sig != nil && sk.Sig.FlagSign {
@@ -758,7 +780,7 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 				return candidates[i].idx > candidates[j].idx
 			})
 			selectedPriv = candidates[0].sk.PrivateKey
-		} else if entity.PrivateKey != nil {
+		} else if entity.PrivateKey != nil && !entity.PrivateKey.Dummy() {
 			// Fallback to primary key only if it itself has signing capability.
 			selfSig, _ := entity.PrimarySelfSignature()
 			if selfSig != nil && selfSig.FlagSign {
@@ -767,6 +789,9 @@ func SelectSigningKey(records []StoredKeyRecord, keyQuery, subkeyQuery, passphra
 		}
 	}
 	if selectedPriv == nil {
+		if entity.PrivateKey != nil && entity.PrivateKey.Dummy() {
+			return nil, nil, StoredKeyRecord{}, fmt.Errorf("%w: no active signing subkey found on %s", ErrPrimarySecretStripped, rec.Fingerprint)
+		}
 		return nil, nil, StoredKeyRecord{}, fmt.Errorf("no active signing key/subkey found on %s", rec.Fingerprint)
 	}
 	if err := ValidatePublicKeyPolicy(&selectedPriv.PublicKey); err != nil {
@@ -917,28 +942,29 @@ func SummarizeEntity(entity *openpgp.Entity, rec StoredKeyRecord, now time.Time,
 			ExpiresAt:    skExp,
 			ExpiringSoon: skSoon,
 			Capabilities: skCaps,
-			HasSecret:    sk.PrivateKey != nil,
+			HasSecret:    sk.PrivateKey != nil && !sk.PrivateKey.Dummy(),
 		})
 	}
 
 	return KeySummary{
-		Fingerprint:         FingerprintHex(entity.PrimaryKey),
-		KeyID:               KeyIDHex(entity.PrimaryKey),
-		KeyVersion:          entity.PrimaryKey.Version,
-		PostQuantum:         isPQ,
-		UserID:              uid,
-		Algorithm:           AlgoName(entity.PrimaryKey.PubKeyAlgo),
-		Status:              status,
-		HasSecret:           rec.HasSecret,
-		PassphraseProtected: rec.PassphraseProtected,
-		HasRevocationCert:   rec.RevocationCert != "",
-		Source:              rec.Source,
-		Trusted:             rec.Trusted,
-		CreatedAt:           entity.PrimaryKey.CreationTime.UTC(),
-		ExpiresAt:           expiresAt,
-		ExpiringSoon:        expiringSoon,
-		Capabilities:        caps,
-		Subkeys:             subkeys,
+		Fingerprint:           FingerprintHex(entity.PrimaryKey),
+		KeyID:                 KeyIDHex(entity.PrimaryKey),
+		KeyVersion:            entity.PrimaryKey.Version,
+		PostQuantum:           isPQ,
+		UserID:                uid,
+		Algorithm:             AlgoName(entity.PrimaryKey.PubKeyAlgo),
+		Status:                status,
+		HasSecret:             rec.HasSecret,
+		PrimarySecretStripped: rec.PrimarySecretStripped || (entity.PrivateKey != nil && entity.PrivateKey.Dummy()),
+		PassphraseProtected:   rec.PassphraseProtected,
+		HasRevocationCert:     rec.RevocationCert != "",
+		Source:                rec.Source,
+		Trusted:               rec.Trusted,
+		CreatedAt:             entity.PrimaryKey.CreationTime.UTC(),
+		ExpiresAt:             expiresAt,
+		ExpiringSoon:          expiringSoon,
+		Capabilities:          caps,
+		Subkeys:               subkeys,
 	}
 }
 

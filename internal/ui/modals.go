@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/web-casa/mygo-gpg/internal/app"
 	"github.com/web-casa/mygo-gpg/internal/auth"
 	"github.com/web-casa/mygo-gpg/internal/backup"
+	"github.com/web-casa/mygo-gpg/internal/crypto"
 	"github.com/web-casa/mygo-gpg/internal/fsutil"
 	"github.com/web-casa/mygo-gpg/internal/hwunlock"
 	"github.com/web-casa/mygo-gpg/internal/i18n"
@@ -43,6 +45,7 @@ func (a *App) renderModals() {
 	a.renderImportKeyModal()
 	a.renderWKDLookupModal()
 	a.renderExportPrivateKeyModal()
+	a.renderExportGitHubModal()
 	a.renderRotateSubkeyModal()
 	a.renderRevokeSubkeyModal()
 	a.renderRemoveHWSlotModal()
@@ -455,8 +458,10 @@ func (a *App) renderWKDLookupModal() {
 
 func (a *App) renderExportPrivateKeyModal() {
 	mui.Dialog(a.modalExportPrivOpen, func(panel mui.Element) {
-		panel.Label(a.tr("modal.export_priv.title")).Style(s.Width(480), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr("modal.export_priv.title")).Style(s.Width(500), s.MaxWidth(560), s.MaxHeight(520), s.Padding(20), s.Gap(12), s.Radius(14))
 
+		subkeysOnly := mui.NewSignal(false)
+		includeDecrypt := mui.NewSignal(false)
 		keyPass := mui.NewSignal("")
 		pass1 := mui.NewSignal("")
 		pass2 := mui.NewSignal("")
@@ -468,33 +473,43 @@ func (a *App) renderExportPrivateKeyModal() {
 			pass2.Set("")
 		})
 
-		mui.Text(a.tr("modal.export_priv.title")).Style(stTitleLG)
-		mui.Text(a.tr("modal.export_priv.desc")).Style(stMuted)
-		mui.Show(func() bool { return formErr.Get() != "" }, func() {
-			mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
-		})
-		uiFormField(a.tr("modal.export_priv.key_pass"), func() {
-			mui.TextInput(keyPass).Password(true).Label(a.tr("modal.export_priv.key_pass")).Style(s.Width(s.Fill))
-		})
-		uiFormField(a.tr("modal.export_priv.pass"), func() {
-			mui.TextInput(pass1).Password(true).Label(a.tr("modal.export_priv.pass")).Style(s.Width(s.Fill))
-		})
-		uiFormField(a.tr("modal.export_priv.pass2"), func() {
-			mui.TextInput(pass2).Password(true).Label(a.tr("modal.export_priv.pass2")).Style(s.Width(s.Fill))
-		})
-		uiFormField(a.tr("modal.export_priv.out_path"), func() {
-			mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
-				mui.TextInput(outPath).Label(a.tr("modal.export_priv.out_path")).Style(s.Grow(1))
-				mui.Button(a.tr("common.browse")).OnClick(func() {
-					a.saveFileDialog(mygo.SaveDialogOptions{
-						Title:       a.t("modal.export_priv.out_path"),
-						DefaultPath: "private-key.asc",
-						Filters:     []mygo.FileFilter{{Name: "Armored Private Key", Extensions: []string{"asc"}}},
-					}, func(p string) { outPath.Set(p) })
+		mui.Text(a.tr("modal.export_priv.title")).Style(stTitleLG, s.NoShrink(true))
+		mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(380), s.Width(s.Fill)).Children(func() {
+			mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+				mui.Text(a.tr("modal.export_priv.desc")).Style(stMuted)
+				mui.Show(func() bool { return formErr.Get() != "" }, func() {
+					mui.Row().Style(stBannerDanger).Children(func() { mui.Text(formErr).Style(s.FontSize(12)) })
+				})
+				uiCheckboxRow(subkeysOnly, a.tr("modal.export_priv.subkeys_only"))
+				mui.Show(subkeysOnly, func() {
+					mui.Column().Style(s.Padding(0, 0, 0, 24), s.Width(s.Fill)).Children(func() {
+						uiCheckboxRow(includeDecrypt, a.tr("modal.export_priv.include_decrypt"))
+					})
+				})
+				uiFormField(a.tr("modal.export_priv.key_pass"), func() {
+					mui.TextInput(keyPass).Password(true).Label(a.tr("modal.export_priv.key_pass")).Style(s.Width(s.Fill))
+				})
+				uiFormField(a.tr("modal.export_priv.pass"), func() {
+					mui.TextInput(pass1).Password(true).Label(a.tr("modal.export_priv.pass")).Style(s.Width(s.Fill))
+				})
+				uiFormField(a.tr("modal.export_priv.pass2"), func() {
+					mui.TextInput(pass2).Password(true).Label(a.tr("modal.export_priv.pass2")).Style(s.Width(s.Fill))
+				})
+				uiFormField(a.tr("modal.export_priv.out_path"), func() {
+					mui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+						mui.TextInput(outPath).Label(a.tr("modal.export_priv.out_path")).Style(s.Grow(1))
+						mui.Button(a.tr("common.browse")).OnClick(func() {
+							a.saveFileDialog(mygo.SaveDialogOptions{
+								Title:       a.t("modal.export_priv.out_path"),
+								DefaultPath: "private-key.asc",
+								Filters:     []mygo.FileFilter{{Name: "Armored Private Key", Extensions: []string{"asc"}}},
+							}, func(p string) { outPath.Set(p) })
+						})
+					})
 				})
 			})
 		})
-		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalExportPrivOpen.Set(false) })
 			mui.PrimaryButton(a.tr("modal.export_priv.submit")).Disabled(a.busy).OnClick(func() {
 				if pass1.Peek() == "" || pass1.Peek() != pass2.Peek() {
@@ -509,12 +524,23 @@ func (a *App) renderExportPrivateKeyModal() {
 				fpr := a.selectedKeyFpr.Peek()
 				kp := keyPass.Peek()
 				ep := pass1.Peek()
+				mode := pgp.ExportModeFull
+				incDec := false
+				if subkeysOnly.Peek() {
+					mode = pgp.ExportModeSigningSubkeysOnly
+					incDec = includeDecrypt.Peek()
+				}
 				a.runAsync("modal.export_priv.submit", func(ctx context.Context, post func(func())) error {
-					data, _, err := a.svc.ExportPrivateKey(ctx, fpr, kp, ep, false)
+					res, err := a.svc.ExportPrivateKeyWithOptions(ctx, fpr, pgp.ExportPrivateKeyOptions{
+						UnlockPassphrase: kp,
+						ExportPassphrase: ep,
+						Mode:             mode,
+						IncludeDecrypt:   incDec,
+					})
 					if err != nil {
 						return err
 					}
-					if _, err := fsutil.WriteFileAtomic(dest, data, 0o600); err != nil {
+					if _, err := fsutil.WriteFileAtomic(dest, res.Armored, 0o600); err != nil {
 						return err
 					}
 					post(func() {
@@ -532,6 +558,508 @@ func (a *App) renderExportPrivateKeyModal() {
 					}
 				})
 			})
+		})
+	})
+}
+
+func ghChipButton[L mui.StringValue](label L, active bool, onClick func()) {
+	btnStyle := s.Of(s.FontSize(12), s.Padding(5, 10), s.Radius(7))
+	if active {
+		btnStyle = s.Of(btnStyle, s.Background(colorAccentBg), s.TextColor(colorAccentFg), s.BorderWidth(1), s.BorderColor(s.Palette.Accent))
+	}
+	mui.Button(label).Style(btnStyle).OnClick(onClick)
+}
+
+func parseSubkeyIDList(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
+	})
+	var out []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (a *App) renderExportGitHubModal() {
+	mui.Dialog(a.modalExportGitHubOpen, func(panel mui.Element) {
+		panel.Label(a.tr("modal.export_github.title")).Style(s.Width(600), s.MaxWidth(640), s.MaxHeight(520), s.Padding(20), s.Gap(12), s.Radius(14))
+
+		mui.OnCleanup(func() {
+			a.clearExportGitHubSecrets()
+		})
+
+		mui.Dynamic(func() {
+			res := a.modalExportGitHubResult.Get()
+			if res != nil {
+				a.renderExportGitHubResultView(res)
+				return
+			}
+			a.renderExportGitHubConfigView()
+		})
+	})
+}
+
+func (a *App) renderExportGitHubConfigView() {
+	k := a.selectedKey()
+	curScope := a.ghExportScope.Get()
+	curTpl := a.ghExportTemplate.Get()
+	curDelivery := a.ghExportDelivery.Get()
+	autoPass := a.ghExportAutoPass.Get()
+
+	// Pinned Header
+	mui.Column().Style(s.Gap(4), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+		mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			mui.Icon(lucide.ShieldCheck()).Style(stIcon18, s.TextColor(s.Palette.Accent))
+			mui.Text(a.tr("modal.export_github.title")).Style(stTitleLG)
+		})
+		mui.Text(a.tr("modal.export_github.desc")).Style(stMuted)
+	})
+
+	// Pinned Error Banner (always visible without scrolling)
+	if errMsg := a.ghExportFormErr.Get(); errMsg != "" {
+		mui.Row().Style(stBannerDanger, s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+			mui.Text(errMsg).Style(s.FontSize(12), s.Grow(1))
+		})
+	}
+
+	// Scrollable Body
+	mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(360), s.Width(s.Fill)).Children(func() {
+		mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+			// Inline amber warning when v6/PQC key is paired with legacy templates.
+			if k != nil && isKeyV6OrPQC(*k) && (curTpl == string(app.GitHubTemplateRPMSign) || curTpl == string(app.GitHubTemplateAPTRepo) || curTpl == string(app.GitHubTemplateGPGCompat)) {
+				mui.Row().Style(stBannerWarning, s.Width(s.Fill)).Children(func() {
+					mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+					mui.Text(a.tr("modal.export_github.v6_warn")).Style(s.FontSize(12), s.Grow(1))
+				})
+			}
+
+			// Scope selector
+			uiFormField(a.tr("modal.export_github.scope.label"), func() {
+				mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+					ghChipButton(a.tr("modal.export_github.scope.signing"), curScope == "signing", func() {
+						a.ghExportScope.Set("signing")
+						if a.ghExportTemplate.Peek() == string(app.GitHubTemplateCIDecrypt) {
+							a.ghExportTemplate.Set(string(app.GitHubTemplateFileSign))
+						}
+					})
+					if curTpl == string(app.GitHubTemplateCIDecrypt) {
+						ghChipButton(a.tr("modal.export_github.scope.decrypt"), curScope == "decrypt", func() {
+							a.ghExportScope.Set("decrypt")
+						})
+					}
+					ghChipButton(a.tr("modal.export_github.scope.signing_decrypt"), curScope == "signing_decrypt", func() {
+						a.ghExportScope.Set("signing_decrypt")
+					})
+					ghChipButton(a.tr("modal.export_github.scope.selected"), curScope == "selected", func() {
+						a.ghExportScope.Set("selected")
+					})
+				})
+			})
+
+			if curScope == "selected" {
+				mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+					var activeSubs []pgp.SubkeySummary
+					if k != nil {
+						for _, sk := range k.Subkeys {
+							if sk.HasSecret && sk.Status == "active" {
+								activeSubs = append(activeSubs, sk)
+							}
+						}
+					}
+					if len(activeSubs) > 0 {
+						selectedRaw := a.ghExportSubkeyID.Get()
+						selectedList := parseSubkeyIDList(selectedRaw)
+						mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+							for _, item := range activeSubs {
+								sub := item
+								isSelected := false
+								for _, id := range selectedList {
+									if strings.EqualFold(id, sub.Fingerprint) || strings.EqualFold(id, sub.KeyID) {
+										isSelected = true
+										break
+									}
+								}
+								chipLabel := fmt.Sprintf("%s (%s)", subkeyDisplayID(sub), sub.Capabilities)
+								ghChipButton(chipLabel, isSelected, func() {
+									cur := parseSubkeyIDList(a.ghExportSubkeyID.Peek())
+									var next []string
+									found := false
+									for _, id := range cur {
+										if strings.EqualFold(id, sub.Fingerprint) || strings.EqualFold(id, sub.KeyID) {
+											found = true
+											continue
+										}
+										next = append(next, id)
+									}
+									if !found {
+										next = append(next, sub.Fingerprint)
+									}
+									a.ghExportSubkeyID.Set(strings.Join(next, ","))
+								})
+							}
+						})
+					} else {
+						mui.Text(a.tr("modal.export_github.subkey_none")).Style(stSmall)
+					}
+					uiFormField(a.tr("modal.export_github.subkey_input"), func() {
+						mui.TextInput(a.ghExportSubkeyID).
+							Placeholder("FINGERPRINT / KEYID").
+							Label(a.tr("modal.export_github.subkey_input")).
+							Style(s.Width(s.Fill))
+					})
+				})
+			}
+
+			// Template selector
+			uiFormField(a.tr("modal.export_github.template.label"), func() {
+				mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+					tpls := []struct {
+						id  string
+						key string
+					}{
+						{string(app.GitHubTemplateFileSign), "modal.export_github.template.file_sign"},
+						{string(app.GitHubTemplateRPMSign), "modal.export_github.template.rpm_sign"},
+						{string(app.GitHubTemplateAPTRepo), "modal.export_github.template.apt_repo"},
+						{string(app.GitHubTemplateCIDecrypt), "modal.export_github.template.ci_decrypt"},
+						{string(app.GitHubTemplateGPGCompat), "modal.export_github.template.gpg_compat"},
+					}
+					for _, tp := range tpls {
+						tID := tp.id
+						ghChipButton(a.tr(tp.key), curTpl == tID, func() {
+							a.ghExportTemplate.Set(tID)
+							if tID == string(app.GitHubTemplateCIDecrypt) {
+								if a.ghExportScope.Peek() == "signing" {
+									a.ghExportScope.Set("decrypt")
+								}
+							} else if a.ghExportScope.Peek() == "decrypt" {
+								a.ghExportScope.Set("signing")
+							}
+						})
+					}
+				})
+			})
+
+			// Delivery mode selector
+			uiFormField(a.tr("modal.export_github.delivery.label"), func() {
+				mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+					ghChipButton(a.tr("modal.export_github.delivery.env_b64"), curDelivery == string(app.GitHubDeliveryEnvB64), func() {
+						a.ghExportDelivery.Set(string(app.GitHubDeliveryEnvB64))
+					})
+					ghChipButton(a.tr("modal.export_github.delivery.file_0600"), curDelivery == string(app.GitHubDeliveryFile0600), func() {
+						a.ghExportDelivery.Set(string(app.GitHubDeliveryFile0600))
+					})
+				})
+			})
+
+			// Optional GitHub repo slug
+			uiFormField(a.tr("modal.export_github.repo_slug"), func() {
+				mui.TextInput(a.ghExportRepoSlug).
+					Placeholder("owner/repo").
+					Label(a.tr("modal.export_github.repo_slug")).
+					Style(s.Width(s.Fill))
+			})
+
+			// Auto-generate passphrase checkbox (default true)
+			uiCheckboxRow(a.ghExportAutoPass, a.tr("modal.export_github.auto_pass"))
+			if !autoPass {
+				mui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+					uiFormField(a.tr("modal.export_github.custom_pass"), func() {
+						mui.TextInput(a.ghExportCustomPass1).
+							Password(true).
+							Label(a.tr("modal.export_github.custom_pass")).
+							Style(s.Width(s.Fill))
+					})
+					uiFormField(a.tr("modal.export_github.custom_pass2"), func() {
+						mui.TextInput(a.ghExportCustomPass2).
+							Password(true).
+							Label(a.tr("modal.export_github.custom_pass2")).
+							Style(s.Width(s.Fill))
+					})
+				})
+			}
+
+			// Key unlock passphrase (shown when key is passphrase-protected)
+			if k != nil && k.PassphraseProtected {
+				uiFormField(a.tr("modal.export_github.key_pass"), func() {
+					mui.TextInput(a.ghExportKeyPass).
+						Password(true).
+						Label(a.tr("modal.export_github.key_pass")).
+						Style(s.Width(s.Fill))
+				})
+			}
+		})
+	})
+
+	// Pinned Footer
+	mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+		mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() {
+			a.clearExportGitHubSecrets()
+			a.modalExportGitHubOpen.Set(false)
+		})
+		mui.PrimaryButton(a.tr("modal.export_github.submit")).Disabled(a.busy).OnClick(func() {
+			scope := a.ghExportScope.Peek()
+			auto := a.ghExportAutoPass.Peek()
+			customPass := ""
+			if !auto {
+				p1 := a.ghExportCustomPass1.Peek()
+				p2 := a.ghExportCustomPass2.Peek()
+				if p1 == "" {
+					a.ghExportFormErr.Set(a.t("modal.export_github.pass_required"))
+					return
+				}
+				if strings.TrimSpace(p1) == "" || len(p1) < 12 {
+					a.ghExportFormErr.Set(a.t("modal.export_github.err_pass_short"))
+					return
+				}
+				if p1 != p2 {
+					a.ghExportFormErr.Set(a.t("modal.export_github.pass_mismatch"))
+					return
+				}
+				customPass = p1
+			}
+			var subkeyIDs []string
+			if scope == "selected" {
+				subkeyIDs = parseSubkeyIDList(a.ghExportSubkeyID.Peek())
+				if len(subkeyIDs) == 0 {
+					a.ghExportFormErr.Set(a.t("modal.export_github.subkey_required"))
+					return
+				}
+			}
+			a.ghExportFormErr.Set("")
+			req := app.ExportForGitHubRequest{
+				KeyQuery:               a.selectedKeyFpr.Peek(),
+				KeyPassphrase:          a.ghExportKeyPass.Peek(),
+				CustomExportPassphrase: customPass,
+				SubkeyIDs:              subkeyIDs,
+				IncludeDecrypt:         scope == "signing_decrypt",
+				Template:               app.GitHubWorkflowTemplate(a.ghExportTemplate.Peek()),
+				DeliveryMode:           app.GitHubSecretDeliveryMode(a.ghExportDelivery.Peek()),
+				RepoSlug:               strings.TrimSpace(a.ghExportRepoSlug.Peek()),
+			}
+			a.runAsync("modal.export_github.submit", func(ctx context.Context, post func(func())) error {
+				expRes, err := a.svc.ExportForGitHub(ctx, req)
+				if err != nil {
+					return err
+				}
+				post(func() {
+					if prev := a.modalExportGitHubResult.Peek(); prev != nil && prev != expRes {
+						prev.Zeroize()
+					}
+					a.ghExportKeyPass.Set("")
+					a.ghExportCustomPass1.Set("")
+					a.ghExportCustomPass2.Set("")
+					a.ghExportShowSecret.Set(false)
+					a.ghExportSnippetTab.Set("yaml")
+					a.modalExportGitHubResult.Set(expRes)
+					a.modalExportGitHubOpen.Set(true)
+				})
+				return nil
+			}, func(err error) {
+				if err != nil {
+					a.ghExportFormErr.Set(err.Error())
+					a.toastError(err)
+				}
+			})
+		})
+	})
+}
+
+func maskSecretValue(val string, show bool) string {
+	if show {
+		if len(val) > 96 {
+			return val[:96] + "…"
+		}
+		return val
+	}
+	return "••••••••••••"
+}
+
+func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
+	show := a.ghExportShowSecret.Get()
+	tab := a.ghExportSnippetTab.Get()
+	lang := a.lang.Get()
+
+	// Pinned Header
+	mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+		mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Grow(1), s.MinWidth(0)).Children(func() {
+			mui.Icon(lucide.ShieldCheck()).Style(stIcon18, s.TextColor(colorSuccessFg))
+			mui.Text(a.tr("modal.export_github.result_title")).Style(stTitleLG)
+		})
+		toggleKey := "modal.export_github.show_secret"
+		if show {
+			toggleKey = "modal.export_github.hide_secret"
+		}
+		mui.Button(a.tr(toggleKey)).Style(s.FontSize(12), s.Padding(5, 10)).OnClick(func() {
+			a.ghExportShowSecret.Set(!a.ghExportShowSecret.Peek())
+		})
+	})
+
+	// Scrollable Body
+	mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(370), s.Width(s.Fill)).Children(func() {
+		mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+			// Security badge row
+			mui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				if res.PrimaryStripped {
+					uiPill(a.tr("modal.export_github.badge_stripped"), toneSuccess)
+				}
+				if res.KeyVersion == 6 {
+					uiPill("v6", toneAccent)
+				} else {
+					uiPill("v4", toneMuted)
+				}
+				if res.PostQuantum {
+					uiPill(a.tr("keys.badge.pqc"), toneAccent)
+				}
+				for _, sk := range res.ExportedSubkeys {
+					uiPill(fmt.Sprintf("%s (%s)", subkeyDisplayID(sk), sk.Capabilities), toneMuted)
+				}
+			})
+
+			// Warnings callout
+			if len(res.Warnings) > 0 {
+				mui.Column().Style(stBannerWarning, s.Direction(s.Vertical), s.Align(s.Start), s.Gap(4), s.Width(s.Fill)).Children(func() {
+					for _, w := range res.Warnings {
+						mui.Text(w).Style(s.FontSize(12))
+					}
+				})
+			}
+
+			// Secret 1: Base64 stripped private key
+			mui.Column().Style(stSubCard, s.Width(s.Fill)).Children(func() {
+				mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill)).Children(func() {
+					mui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						mui.Text(res.KeySecretName).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Semibold))
+						uiPill(i18n.Tf(lang, "modal.export_github.len_chars", len(res.KeySecretValue)), toneMuted)
+					})
+					mui.Button(a.tr("modal.export_github.copy_key_secret")).
+						Style(s.FontSize(12), s.Padding(4, 10)).
+						OnClick(func() { a.CopyConcealed(res.KeySecretValue) })
+				})
+				mui.Text(maskSecretValue(res.KeySecretValue, show)).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+			})
+
+			// Secret 2: Export passphrase
+			mui.Column().Style(stSubCard, s.Width(s.Fill)).Children(func() {
+				mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill)).Children(func() {
+					mui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						mui.Text(res.PassphraseSecretName).Style(s.Font("monospace"), s.FontSize(12), s.FontWeight(s.Semibold))
+						if res.PassphraseAutoGenerated {
+							uiPill(a.tr("modal.export_github.pass_auto_badge"), toneSuccess)
+						} else {
+							uiPill(a.tr("modal.export_github.pass_custom_badge"), toneWarning)
+						}
+					})
+					mui.Button(a.tr("modal.export_github.copy_pass_secret")).
+						Style(s.FontSize(12), s.Padding(4, 10)).
+						OnClick(func() { a.CopyConcealed(res.PassphraseSecretValue) })
+				})
+				mui.Text(maskSecretValue(res.PassphraseSecretValue, show)).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+			})
+
+			// Non-secret variables
+			uiFormField(a.tr("modal.export_github.vars_title"), func() {
+				mui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+					mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+						mui.Text(fmt.Sprintf("%s=%s", res.FingerprintVarName, res.PrimaryFingerprint)).
+							Style(stMonoBlock, s.Grow(1), s.FontSize(11)).Selectable()
+						mui.Button(a.tr("common.copy")).
+							Style(s.FontSize(11), s.Padding(4, 8)).
+							OnClick(func() { a.CopyConcealed(res.PrimaryFingerprint) })
+					})
+					if res.SubkeyIDValue != "" {
+						mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+							mui.Text(fmt.Sprintf("%s=%s", res.SubkeyVarName, res.SubkeyIDValue)).
+								Style(stMonoBlock, s.Grow(1), s.FontSize(11)).Selectable()
+							mui.Button(a.tr("common.copy")).
+								Style(s.FontSize(11), s.Padding(4, 8)).
+								OnClick(func() { a.CopyConcealed(res.SubkeyIDValue) })
+						})
+					}
+				})
+			})
+
+			// Snippet preview section with tab toggle
+			uiFormField(a.tr("modal.export_github.snippet.label"), func() {
+				mui.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+					mui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill)).Children(func() {
+						mui.Row().Style(s.Gap(6)).Children(func() {
+							ghChipButton(a.tr("modal.export_github.tab.yaml"), tab != "gh", func() {
+								a.ghExportSnippetTab.Set("yaml")
+							})
+							ghChipButton(a.tr("modal.export_github.tab.gh"), tab == "gh", func() {
+								a.ghExportSnippetTab.Set("gh")
+							})
+						})
+						mui.Row().Style(s.Gap(6)).Children(func() {
+							if tab == "gh" {
+								mui.Button(a.tr("modal.export_github.copy_gh")).
+									Style(s.FontSize(11), s.Padding(4, 8)).
+									OnClick(func() { a.CopyConcealed(res.GHCLIScript) })
+							} else {
+								mui.Button(a.tr("modal.export_github.copy_yaml")).
+									Style(s.FontSize(11), s.Padding(4, 8)).
+									OnClick(func() { a.CopyConcealed(res.WorkflowYAML) })
+							}
+							mui.Button(a.tr("modal.export_github.save_env")).
+								Style(s.FontSize(11), s.Padding(4, 8)).
+								OnClick(func() { a.saveGitHubEnvFile(res.EnvFileBytes, res.EnvFileContent) })
+						})
+					})
+					snippet := res.WorkflowYAML
+					if tab == "gh" {
+						snippet = res.GHCLIScript
+					}
+					mui.Text(snippet).Style(stMonoBlock, s.Width(s.Fill), s.FontSize(11)).Selectable()
+				})
+			})
+		})
+	})
+
+	// Pinned Footer
+	mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+		mui.Button(a.tr("modal.export_github.reconfigure")).OnClick(func() {
+			if prev := a.modalExportGitHubResult.Peek(); prev != nil {
+				prev.Zeroize()
+			}
+			a.ghExportShowSecret.Set(false)
+			a.modalExportGitHubResult.Set(nil)
+		})
+		mui.PrimaryButton(a.tr("modal.export_github.done_clear")).OnClick(func() {
+			a.clearExportGitHubSecrets()
+			a.modalExportGitHubOpen.Set(false)
+		})
+	})
+}
+
+func (a *App) saveGitHubEnvFile(raw []byte, fallback string) {
+	if a.hooks.SaveDialog == nil {
+		a.toastInfo(a.t("common.no_dialog_support"))
+		return
+	}
+	var data []byte
+	if len(raw) > 0 {
+		data = slices.Clone(raw)
+	} else {
+		data = []byte(fallback)
+	}
+	a.saveFileDialog(mygo.SaveDialogOptions{
+		Title:       a.t("modal.export_github.save_env"),
+		DefaultPath: "mygo-gpg-ci.env",
+		Filters:     []mygo.FileFilter{{Name: "Environment File", Extensions: []string{"env"}}},
+	}, func(dest string) {
+		a.runAsync("modal.export_github.save_env", func(_ context.Context, _ func(func())) error {
+			defer crypto.ZeroBytes(data)
+			_, err := fsutil.WriteFileAtomic(dest, data, 0o600)
+			return err
+		}, func(err error) {
+			if err != nil {
+				a.toastError(err)
+				return
+			}
+			a.toastInfo(a.tf("modal.export_github.env_saved", dest))
 		})
 	})
 }
@@ -874,6 +1402,10 @@ func (a *App) renderRecoveryOutputModal() {
 	mui.Dialog(a.modalRecoveryOutOpen, func(panel mui.Element) {
 		panel.Label(a.tr("modal.init.recovery_codes")).Style(s.Width(500), s.MaxHeight(520), s.Padding(22), s.Gap(12), s.Radius(14))
 
+		mui.OnCleanup(func() {
+			a.clearRecoveryOutputSecrets()
+		})
+
 		mui.Text(a.tr("modal.init.done_title")).Style(stTitleLG, s.NoShrink(true))
 		mui.ScrollView().Style(s.MaxHeight(480), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 			mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
@@ -923,11 +1455,7 @@ func (a *App) renderRecoveryOutputModal() {
 		})
 		mui.Row().Style(s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 			mui.PrimaryButton(a.tr("common.done")).OnClick(func() {
-				a.recoveryOutTOTPSecret.Set("")
-				a.recoveryOutTOTPURL.Set("")
-				a.recoveryOutTOTPBitmap.Set(nil)
-				a.recoveryOutCodes.Set(nil)
-				a.recoveryOutOffline.Set("")
+				a.clearRecoveryOutputSecrets()
 				a.modalRecoveryOutOpen.Set(false)
 			})
 		})

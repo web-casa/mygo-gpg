@@ -223,15 +223,21 @@ func (a *App) renderSettingsTab() {
 					}
 					mui.Row().Style(stSubCard, s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						mui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
-							mui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+							mui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
 								mui.Text(hwKindDisplayName(c.Kind)).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 								uiPill(a.tr(tierKey), tierTone)
 								if c.Available {
 									uiPill(a.tr("common.active"), toneSuccess)
+								} else {
+									uiPill(a.tr("settings.hw.unavailable"), toneWarning)
 								}
 							})
 							if c.Reason != "" {
-								mui.Text(c.Reason).Style(stSmall)
+								if !c.Available {
+									mui.Text(c.Reason).Style(s.FontSize(12), s.TextColor(colorWarningFg))
+								} else {
+									mui.Text(c.Reason).Style(stSmall)
+								}
 							}
 						})
 						if c.Available {

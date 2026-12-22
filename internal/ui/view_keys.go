@@ -110,6 +110,9 @@ func (a *App) renderKeysView() {
 									} else {
 										uiPill(a.tr("common.public_key"), toneMuted)
 									}
+									if k.PrimarySecretStripped {
+										uiPill(a.tr("keys.badge.subkeys_only"), toneWarning)
+									}
 									if k.Trusted {
 										uiPill(a.tr("common.trusted"), toneSuccess)
 									} else {
@@ -200,6 +203,9 @@ func (a *App) renderKeyDetail(k pgp.KeySummary) {
 						uiPill(a.tr("common.secret_key"), toneAccent)
 					} else {
 						uiPill(a.tr("common.public_key"), toneMuted)
+					}
+					if k.PrimarySecretStripped {
+						uiPill(a.tr("keys.badge.subkeys_only"), toneWarning)
 					}
 					if k.Trusted {
 						uiPill(a.tr("common.trusted"), toneSuccess)
@@ -302,6 +308,9 @@ func (a *App) renderKeyDetail(k pgp.KeySummary) {
 				mui.Button(a.tr("keys.btn.export_priv")).
 					Disabled(func() bool { return !unlocked || a.busy.Get() }).
 					OnClick(func() { a.modalExportPrivOpen.Set(true) })
+				mui.PrimaryButton(a.tr("keys.btn.export_github")).
+					Disabled(func() bool { return !unlocked || a.busy.Get() }).
+					OnClick(func() { a.openExportGitHubModal() })
 			}
 			if k.HasRevocationCert {
 				mui.Button(a.tr("keys.btn.export_rev")).
@@ -327,15 +336,21 @@ func (a *App) renderKeyDetail(k pgp.KeySummary) {
 				mui.Row().Style(s.Gap(8)).Children(func() {
 					mui.Button(a.tr("keys.btn.rotate_sign")).
 						Style(s.FontSize(12), s.Padding(5, 10)).
-						Disabled(func() bool { return !unlocked || a.busy.Get() }).
+						Disabled(func() bool { return !unlocked || a.busy.Get() || k.PrimarySecretStripped }).
 						OnClick(func() { a.modalRotateSubMode.Set("sign") })
 					mui.Button(a.tr("keys.btn.rotate_enc")).
 						Style(s.FontSize(12), s.Padding(5, 10)).
-						Disabled(func() bool { return !unlocked || a.busy.Get() }).
+						Disabled(func() bool { return !unlocked || a.busy.Get() || k.PrimarySecretStripped }).
 						OnClick(func() { a.modalRotateSubMode.Set("encrypt") })
 				})
 			}
 		})
+		if k.PrimarySecretStripped {
+			mui.Row().Style(stBannerWarning, s.Width(s.Fill)).Children(func() {
+				mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+				mui.Text(a.tr("keys.subkeys.offline_primary_note")).Style(s.FontSize(12), s.Grow(1))
+			})
+		}
 
 		if len(k.Subkeys) == 0 {
 			mui.Text(a.tr("keys.subkeys.empty")).Style(stMuted)
@@ -385,7 +400,7 @@ func (a *App) renderKeyDetail(k pgp.KeySummary) {
 					if k.HasSecret && sub.Status != "revoked" {
 						mui.Button(a.tr("keys.btn.revoke_subkey")).
 							Style(s.FontSize(11), s.Padding(4, 10), stDangerBtn).
-							Disabled(func() bool { return !unlocked || a.busy.Get() }).
+							Disabled(func() bool { return !unlocked || a.busy.Get() || k.PrimarySecretStripped }).
 							OnClick(func() {
 								a.modalRevokeSubFpr.Set(sub.Fingerprint)
 							})

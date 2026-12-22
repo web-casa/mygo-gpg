@@ -320,6 +320,12 @@ func (a *App) renderUnlockedDashboard() {
 				return "0"
 			}).Style(stTitleXL)
 			mui.Text(a.tr("settings.hw.tier_hardware")).Style(stSmall)
+			mui.Button(a.tr("overview.dash.hardware_setup")).
+				Style(s.Padding(4, 8), s.FontSize(11)).
+				OnClick(func() {
+					a.auditTab.Set(1)
+					a.route.Set("audit")
+				})
 		}).Style(s.Grow(1), s.Width(0))
 	})
 

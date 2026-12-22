@@ -191,8 +191,22 @@ type App struct {
 	modalImportKeyOpen   *mui.Signal[bool]
 	modalWKDOpen         *mui.Signal[bool]
 	wkdResult            *mui.Signal[*pgp.LookupResult]
-	modalExportPrivOpen  *mui.Signal[bool]
-	modalRotateSubMode   *mui.Signal[string] // "", "sign", "encrypt"
+	modalExportPrivOpen     *mui.Signal[bool]
+	modalExportGitHubOpen   *mui.Signal[bool]
+	modalExportGitHubResult *mui.Signal[*app.ExportForGitHubResult]
+	ghExportScope           *mui.Signal[string] // "signing", "decrypt", "signing_decrypt", "selected"
+	ghExportSubkeyID        *mui.Signal[string]
+	ghExportTemplate        *mui.Signal[string] // "file-sign", "rpm-sign", "apt-repo", "ci-decrypt", "gpg-compat"
+	ghExportDelivery        *mui.Signal[string] // "env-b64", "file-0600"
+	ghExportAutoPass        *mui.Signal[bool]
+	ghExportCustomPass1     *mui.Signal[string]
+	ghExportCustomPass2     *mui.Signal[string]
+	ghExportKeyPass         *mui.Signal[string]
+	ghExportRepoSlug        *mui.Signal[string]
+	ghExportShowSecret      *mui.Signal[bool]
+	ghExportSnippetTab      *mui.Signal[string] // "yaml", "gh"
+	ghExportFormErr         *mui.Signal[string]
+	modalRotateSubMode      *mui.Signal[string] // "", "sign", "encrypt"
 	modalRevokeSubFpr    *mui.Signal[string]
 	modalRemoveHWSlotID  *mui.Signal[string]
 	modalFIDO2PINOpen    *mui.Signal[bool]
@@ -337,8 +351,22 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		modalImportKeyOpen:   mui.NewSignal(false),
 		modalWKDOpen:         mui.NewSignal(false),
 		wkdResult:            mui.NewSignal[*pgp.LookupResult](nil),
-		modalExportPrivOpen:  mui.NewSignal(false),
-		modalRotateSubMode:   mui.NewSignal(""),
+		modalExportPrivOpen:     mui.NewSignal(false),
+		modalExportGitHubOpen:   mui.NewSignal(false),
+		modalExportGitHubResult: mui.NewSignal[*app.ExportForGitHubResult](nil),
+		ghExportScope:           mui.NewSignal("signing"),
+		ghExportSubkeyID:        mui.NewSignal(""),
+		ghExportTemplate:        mui.NewSignal(string(app.GitHubTemplateFileSign)),
+		ghExportDelivery:        mui.NewSignal(string(app.GitHubDeliveryEnvB64)),
+		ghExportAutoPass:        mui.NewSignal(true),
+		ghExportCustomPass1:     mui.NewSignal(""),
+		ghExportCustomPass2:     mui.NewSignal(""),
+		ghExportKeyPass:         mui.NewSignal(""),
+		ghExportRepoSlug:        mui.NewSignal(""),
+		ghExportShowSecret:      mui.NewSignal(false),
+		ghExportSnippetTab:      mui.NewSignal("yaml"),
+		ghExportFormErr:         mui.NewSignal(""),
+		modalRotateSubMode:      mui.NewSignal(""),
 		modalRevokeSubFpr:    mui.NewSignal(""),
 		modalRemoveHWSlotID:  mui.NewSignal(""),
 		modalFIDO2PINOpen:    mui.NewSignal(false),
@@ -749,6 +777,8 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 	a.modalImportKeyOpen.Set(false)
 	a.modalWKDOpen.Set(false)
 	a.modalExportPrivOpen.Set(false)
+	a.modalExportGitHubOpen.Set(false)
+	a.clearExportGitHubSecrets()
 	a.modalRotateSubMode.Set("")
 	a.modalRevokeSubFpr.Set("")
 	a.modalRemoveHWSlotID.Set("")
@@ -803,12 +833,44 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 		a.migrateResult.Set(nil)
 		a.migrateQRBitmap.Set(nil)
 		a.modalRecoveryOutOpen.Set(false)
-		a.recoveryOutTOTPSecret.Set("")
-		a.recoveryOutTOTPURL.Set("")
-		a.recoveryOutTOTPBitmap.Set(nil)
-		a.recoveryOutCodes.Set(nil)
-		a.recoveryOutOffline.Set("")
+		a.clearRecoveryOutputSecrets()
 	}
+}
+
+// clearRecoveryOutputSecrets clears one-time recovery secrets and QR bitmap from UI signals.
+func (a *App) clearRecoveryOutputSecrets() {
+	a.recoveryOutTOTPSecret.Set("")
+	a.recoveryOutTOTPURL.Set("")
+	a.recoveryOutTOTPBitmap.Set(nil)
+	a.recoveryOutCodes.Set(nil)
+	a.recoveryOutOffline.Set("")
+}
+
+// clearExportGitHubSecrets overwrites owned mutable secret byte buffers (KeyArmoredBytes,
+// EnvFileBytes) in place via Zeroize() and drops Go string references / passphrase drafts
+// for GC reclamation.
+func (a *App) clearExportGitHubSecrets() {
+	if prev := a.modalExportGitHubResult.Peek(); prev != nil {
+		prev.Zeroize()
+	}
+	a.modalExportGitHubResult.Set(nil)
+	a.ghExportShowSecret.Set(false)
+	a.ghExportCustomPass1.Set("")
+	a.ghExportCustomPass2.Set("")
+	a.ghExportKeyPass.Set("")
+	a.ghExportFormErr.Set("")
+	a.ghExportAutoPass.Set(true)
+	a.ghExportSubkeyID.Set("")
+}
+
+// openExportGitHubModal resets transient secret state and opens the GitHub Secrets export dialog.
+func (a *App) openExportGitHubModal() {
+	a.clearExportGitHubSecrets()
+	a.ghExportScope.Set("signing")
+	a.ghExportTemplate.Set(string(app.GitHubTemplateFileSign))
+	a.ghExportDelivery.Set(string(app.GitHubDeliveryEnvB64))
+	a.ghExportSnippetTab.Set("yaml")
+	a.modalExportGitHubOpen.Set(true)
 }
 
 // LockNow immediately invalidates in-flight async work, locks the vault, zeros RAM rootKey,

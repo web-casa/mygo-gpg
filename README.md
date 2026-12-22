@@ -22,6 +22,7 @@
     - **Windows Hello (WebAuthn PRF)** & **Windows FIDO2** — `webauthn.dll` `hmac-secret` (`TrustTierHardware`), plus DPAPI convenience fallback (`TrustTierOSConvenience`).
     - **Linux FIDO2 / Passkey** — Pure Go CTAP2 `hmac-secret` over `/dev/hidraw*` (`TrustTierHardware`), plus Secret Service D-Bus (`TrustTierOSConvenience`).
   - **Pure Go RPM v4 & RPM v6 Signing** (RPM v4 RSA `SIG_RSA+SIG_PGP`, Ed25519 `SIG_DSA+SIG_GPG`; RPM v6 `RPMSIGTAG_OPENPGP` tag 278, SHA3-256/SHA-512/SHA-256; plus `repomd.xml.asc`) and **Pure Go DEB/APT Repository Signing** (Standard `dists/` & Flat layouts, `InRelease` + `Release.gpg` + `repo.asc`/`repo.gpg`), cross-verified against real Debian `rpm`, `rpmsign`, `dpkg-deb`, `gpgv`, and `apt-get`.
+  - **Least-Privilege GitHub Secrets / CI Export (`--subkeys-only`)**: Export signing subkey(s) with an offline GNU Dummy Primary Key stub (`S2K mode 101`, compatible with both `mygo-gpg-cli ci` and GnuPG `sec#` / `ssb` workflows across OpenPGP v4 and v6/PQC), auto-generated 32-character high-entropy passphrase, SHA-pinned Node 24 GitHub Actions YAML templates, `gh secret set` safe stdin upload scripts, and direct zero-temp-file `MYGO_GPG_CI_KEY_B64` consumption in headless CI mode.
   - **Single-File `.mygogpg` Backup/Restore** (3 modes) & **Safe Whitelist Migration from legacy `gpgtools` `.gpgvault`** (dropping untrusted `*.conf` files).
 
 ---
@@ -126,8 +127,18 @@ mygo-gpg-cli apt verify-repo --suite stable ./apt-repo
 mygo-gpg-cli backup export vault.mygogpg
 mygo-gpg-cli backup restore --force vault.mygogpg
 
-# Stateless CI mode (no vault / TOTP prompts; reads key & passphrase from restricted files or env)
-mygo-gpg-cli ci sign --key-file key.asc --passphrase-file pass.txt -o file.asc file.bin
+# Export least-privilege signing subkey only (strips offline primary secret key via GNU dummy S2K)
+mygo-gpg-cli key export-priv <fpr> --subkeys-only -o ci-subkey.asc
+mygo-gpg-cli key export-priv <fpr> --subkeys-only --base64 -o ci-subkey.b64
+
+# Generate GitHub Actions Secrets bundle (0600 .env + SHA-pinned workflow YAML + gh secret set script)
+mygo-gpg-cli key export-github <fpr> --template rpm-sign --delivery env-b64 -o mygo-gpg-ci.env
+mygo-gpg-cli key export-github <fpr> --template file-sign --format yaml -o workflow.yml --secrets-out mygo-gpg-ci.env
+
+# Stateless CI mode (no vault / TOTP prompts; reads key from --key-file, MYGO_GPG_CI_KEY_FILE, or MYGO_GPG_CI_KEY_B64)
+mygo-gpg-cli ci sign --key-file key.asc --passphrase-file pass.txt --armor -o file.asc file.bin
+MYGO_GPG_CI_KEY_B64=... MYGO_GPG_CI_PASSPHRASE=... mygo-gpg-cli --non-interactive ci rpm-sign -o pkg-signed.rpm pkg.rpm
+MYGO_GPG_CI_KEY_B64=... MYGO_GPG_CI_PASSPHRASE=... mygo-gpg-cli --non-interactive ci apt-build --suite stable --component main ./apt-repo
 # Non-interactive JSON decrypt; supplying --pubkey fails closed unless --allow-unverified-sig is set
 mygo-gpg-cli --non-interactive --json ci decrypt --key-file key.asc --pubkey signer.asc -o out.bin payload.gpg
 ```
