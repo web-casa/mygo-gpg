@@ -354,6 +354,7 @@ func (a *App) renderImportKeyModal() {
 				fp := strings.TrimSpace(filePath.Peek())
 				txt := rawText.Peek()
 				tr := trust.Peek()
+				emptyErr := a.t("modal.import_key.err_empty")
 				a.runAsync("modal.import.submit", func(ctx context.Context, post func(func())) error {
 					var data []byte
 					if fp != "" {
@@ -366,7 +367,7 @@ func (a *App) renderImportKeyModal() {
 						data = []byte(txt)
 					}
 					if len(strings.TrimSpace(string(data))) == 0 {
-						return errors.New("paste key material or select a key file")
+						return errors.New(emptyErr)
 					}
 					imported, err := a.svc.ImportKeys(ctx, data, pgp.SourceImported, tr)
 					if err != nil {
@@ -533,7 +534,7 @@ func (a *App) renderExportPrivateKeyModal() {
 				}
 				dest := strings.TrimSpace(outPath.Peek())
 				if dest == "" {
-					formErr.Set("output path is required")
+					formErr.Set(a.t("modal.export_key.err_output_required"))
 					return
 				}
 				fpr := a.selectedKeyFpr.Peek()
@@ -622,6 +623,7 @@ func (a *App) renderExportGitHubConfigView() {
 	curScope := a.ghExportScope.Get()
 	curTpl := a.ghExportTemplate.Get()
 	curDelivery := a.ghExportDelivery.Get()
+	curEncoding := a.ghExportEncoding.Get()
 	autoPass := a.ghExportAutoPass.Get()
 
 	// Pinned Header
@@ -757,11 +759,27 @@ func (a *App) renderExportGitHubConfigView() {
 				})
 			})
 
+			// Key encoding selector
+			uiFormField(a.tr("modal.export_github.encoding.label"), func() {
+				mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+					ghChipButton(a.tr("modal.export_github.encoding.armor"), curEncoding != string(app.GitHubEncodingBase64), func() {
+						a.ghExportEncoding.Set(string(app.GitHubEncodingArmor))
+					})
+					ghChipButton(a.tr("modal.export_github.encoding.base64"), curEncoding == string(app.GitHubEncodingBase64), func() {
+						a.ghExportEncoding.Set(string(app.GitHubEncodingBase64))
+					})
+				})
+			})
+
 			// Delivery mode selector
+			envLabelKey := "modal.export_github.delivery.env_armor"
+			if curEncoding == string(app.GitHubEncodingBase64) {
+				envLabelKey = "modal.export_github.delivery.env_b64"
+			}
 			uiFormField(a.tr("modal.export_github.delivery.label"), func() {
 				mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
-					ghChipButton(a.tr("modal.export_github.delivery.env_b64"), curDelivery == string(app.GitHubDeliveryEnvB64), func() {
-						a.ghExportDelivery.Set(string(app.GitHubDeliveryEnvB64))
+					ghChipButton(a.tr(envLabelKey), curDelivery == string(app.GitHubDeliveryEnv) || curDelivery == string(app.GitHubDeliveryEnvB64), func() {
+						a.ghExportDelivery.Set(string(app.GitHubDeliveryEnv))
 					})
 					ghChipButton(a.tr("modal.export_github.delivery.file_0600"), curDelivery == string(app.GitHubDeliveryFile0600), func() {
 						a.ghExportDelivery.Set(string(app.GitHubDeliveryFile0600))
@@ -852,6 +870,7 @@ func (a *App) renderExportGitHubConfigView() {
 				IncludeDecrypt:         scope == "signing_decrypt",
 				Template:               app.GitHubWorkflowTemplate(a.ghExportTemplate.Peek()),
 				DeliveryMode:           app.GitHubSecretDeliveryMode(a.ghExportDelivery.Peek()),
+				KeyEncoding:            app.GitHubKeyEncoding(a.ghExportEncoding.Peek()),
 				RepoSlug:               strings.TrimSpace(a.ghExportRepoSlug.Peek()),
 			}
 			a.runAsync("modal.export_github.submit", func(ctx context.Context, post func(func())) error {
@@ -868,6 +887,7 @@ func (a *App) renderExportGitHubConfigView() {
 					a.ghExportCustomPass2.Set("")
 					a.ghExportShowSecret.Set(false)
 					a.ghExportSnippetTab.Set("yaml")
+					a.ghExportEncoding.Set(string(expRes.KeyEncoding))
 					a.modalExportGitHubResult.Set(expRes)
 					a.modalExportGitHubOpen.Set(true)
 				})
@@ -896,6 +916,35 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 	show := a.ghExportShowSecret.Get()
 	tab := a.ghExportSnippetTab.Get()
 	lang := a.lang.Get()
+	enc := res.KeyEncoding
+	if enc == "" {
+		enc = app.GitHubEncodingArmor
+	}
+	isArmor := enc == app.GitHubEncodingArmor
+
+	switchEncoding := func(target app.GitHubKeyEncoding) {
+		cur := a.modalExportGitHubResult.Peek()
+		if cur == nil {
+			return
+		}
+		curEnc := cur.KeyEncoding
+		if curEnc == "" {
+			curEnc = app.GitHubEncodingArmor
+		}
+		if curEnc == target {
+			return
+		}
+		nextRes, err := cur.WithEncoding(target)
+		if err != nil {
+			a.ghExportFormErr.Set(err.Error())
+			a.toastError(err)
+			return
+		}
+		a.ghExportFormErr.Set("")
+		a.ghExportEncoding.Set(string(target))
+		a.modalExportGitHubResult.Set(nextRes)
+		cur.Zeroize()
+	}
 
 	// Pinned Header
 	mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
@@ -912,13 +961,35 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 		})
 	})
 
+	// Pinned Error Banner (e.g. if instant encoding switch fails)
+	if errMsg := a.ghExportFormErr.Get(); errMsg != "" {
+		mui.Row().Style(stBannerDanger, s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+			mui.Text(errMsg).Style(s.FontSize(12), s.Grow(1))
+		})
+	}
+
 	// Scrollable Body
 	mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(370), s.Width(s.Fill)).Children(func() {
 		mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 8, 0, 0)).Children(func() {
+			// Instant one-click encoding toggle bar (re-packages without re-exporting / re-prompting)
+			mui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				ghChipButton(a.tr("modal.export_github.encoding.toggle_armor"), isArmor, func() {
+					switchEncoding(app.GitHubEncodingArmor)
+				})
+				ghChipButton(a.tr("modal.export_github.encoding.toggle_base64"), !isArmor, func() {
+					switchEncoding(app.GitHubEncodingBase64)
+				})
+			})
+
 			// Security badge row
 			mui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 				if res.PrimaryStripped {
 					uiPill(a.tr("modal.export_github.badge_stripped"), toneSuccess)
+				}
+				if isArmor {
+					uiPill(a.tr("modal.export_github.encoding.badge_armor"), toneAccent)
+				} else {
+					uiPill(a.tr("modal.export_github.encoding.badge_base64"), toneMuted)
 				}
 				if res.KeyVersion == 6 {
 					uiPill("v6", toneAccent)
@@ -942,7 +1013,7 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 				})
 			}
 
-			// Secret 1: Base64 stripped private key
+			// Secret 1: Stripped private key (raw ASCII Armor or Base64)
 			mui.Column().Style(stSubCard, s.Width(s.Fill)).Children(func() {
 				mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill)).Children(func() {
 					mui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
@@ -953,7 +1024,18 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 						Style(s.FontSize(12), s.Padding(4, 10)).
 						OnClick(func() { a.CopyConcealed(res.KeySecretValue) })
 				})
-				mui.Text(maskSecretValue(res.KeySecretValue, show)).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+				hintKey := "modal.export_github.encoding.hint_armor"
+				if !isArmor {
+					hintKey = "modal.export_github.encoding.hint_base64"
+				}
+				mui.Text(a.tr(hintKey)).Style(stSmall)
+				keyTruncated := show && len(res.KeySecretValue) > 96
+				keyPreview := mui.Text(maskSecretValue(res.KeySecretValue, show)).Style(stMonoBlock, s.Width(s.Fill))
+				if keyTruncated {
+					mui.Text(a.tr("modal.export_github.preview_truncated")).Style(stSmall)
+				} else {
+					keyPreview.Selectable()
+				}
 			})
 
 			// Secret 2: Export passphrase
@@ -971,7 +1053,13 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 						Style(s.FontSize(12), s.Padding(4, 10)).
 						OnClick(func() { a.CopyConcealed(res.PassphraseSecretValue) })
 				})
-				mui.Text(maskSecretValue(res.PassphraseSecretValue, show)).Style(stMonoBlock, s.Width(s.Fill)).Selectable()
+				passTruncated := show && len(res.PassphraseSecretValue) > 96
+				passPreview := mui.Text(maskSecretValue(res.PassphraseSecretValue, show)).Style(stMonoBlock, s.Width(s.Fill))
+				if passTruncated {
+					mui.Text(a.tr("modal.export_github.preview_truncated")).Style(stSmall)
+				} else {
+					passPreview.Selectable()
+				}
 			})
 
 			// Non-secret variables
@@ -1008,7 +1096,7 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 								a.ghExportSnippetTab.Set("gh")
 							})
 						})
-						mui.Row().Style(s.Gap(6)).Children(func() {
+						mui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
 							if tab == "gh" {
 								mui.Button(a.tr("modal.export_github.copy_gh")).
 									Style(s.FontSize(11), s.Padding(4, 8)).
@@ -1017,6 +1105,11 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 								mui.Button(a.tr("modal.export_github.copy_yaml")).
 									Style(s.FontSize(11), s.Padding(4, 8)).
 									OnClick(func() { a.CopyConcealed(res.WorkflowYAML) })
+							}
+							if isArmor {
+								mui.Button(a.tr("modal.export_github.save_asc")).
+									Style(s.FontSize(11), s.Padding(4, 8)).
+									OnClick(func() { a.saveGitHubAscFile() })
 							}
 							mui.Button(a.tr("modal.export_github.save_env")).
 								Style(s.FontSize(11), s.Padding(4, 8)).
@@ -1039,6 +1132,7 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 			if prev := a.modalExportGitHubResult.Peek(); prev != nil {
 				prev.Zeroize()
 			}
+			a.ghExportFormErr.Set("")
 			a.ghExportShowSecret.Set(false)
 			a.modalExportGitHubResult.Set(nil)
 		})
@@ -1046,6 +1140,50 @@ func (a *App) renderExportGitHubResultView(res *app.ExportForGitHubResult) {
 			a.clearExportGitHubSecrets()
 			a.modalExportGitHubOpen.Set(false)
 		})
+	})
+}
+
+func (a *App) saveGitHubAscFile() {
+	if a.hooks.SaveDialog == nil {
+		a.toastInfo(a.t("common.no_dialog_support"))
+		return
+	}
+	a.saveFileDialog(mygo.SaveDialogOptions{
+		Title:       a.t("modal.export_github.save_asc"),
+		DefaultPath: "mygo-gpg-ci.asc",
+		Filters:     []mygo.FileFilter{{Name: "OpenPGP Armored Key", Extensions: []string{"asc"}}},
+	}, func(dest string) {
+		var data []byte
+		if cur := a.modalExportGitHubResult.Peek(); cur != nil {
+			if len(cur.KeyArmoredBytes) > 0 {
+				data = slices.Clone(cur.KeyArmoredBytes)
+			} else if cur.KeyArmored != "" {
+				data = []byte(cur.KeyArmored)
+			}
+		}
+		if len(data) == 0 {
+			return
+		}
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				crypto.ZeroBytes(data)
+			}
+		}()
+		handedOff = a.runAsync("modal.export_github.save_asc", func(_ context.Context, _ func(func())) error {
+			defer crypto.ZeroBytes(data)
+			_, err := fsutil.WriteFileAtomic(dest, data, 0o600)
+			return err
+		}, func(err error) {
+			if err != nil {
+				a.toastError(err)
+				return
+			}
+			a.toastInfo(a.tf("modal.export_github.asc_saved", dest))
+		})
+		if !handedOff {
+			a.toastInfo(a.t("toolbar.busy"))
+		}
 	})
 }
 
@@ -1190,8 +1328,8 @@ func (a *App) renderRotateSubkeyModal() {
 		mui.SelectNamed(preset, presetOpts, func(v string) string {
 			return i18n.T(a.lang.Get(), presetLabelKey(v))
 		}).Label(a.tr("modal.genkey.preset")).Style(s.Width(s.Fill))
-		uiFormField(a.tr("pkg.apt.valid_days"), func() {
-			mui.TextInput(days).Label(a.tr("pkg.apt.valid_days")).Style(s.Width(s.Fill))
+		uiFormField(a.tr("modal.rot_sub.expire_days"), func() {
+			mui.TextInput(days).Label(a.tr("modal.rot_sub.expire_days")).Style(s.Width(s.Fill))
 		})
 		uiFormField(a.tr("crypto.key_pass"), func() {
 			mui.TextInput(keyPass).Password(true).Label(a.tr("crypto.key_pass")).Style(s.Width(s.Fill))
@@ -1199,7 +1337,7 @@ func (a *App) renderRotateSubkeyModal() {
 		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
 			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalRotateSubMode.Set("") })
 			mui.PrimaryButton(a.tr("modal.rot_sub.submit")).Disabled(a.busy).OnClick(func() {
-				d, err := a.parseIntInRange(days.Peek(), "pkg.apt.valid_days", 1, 3650)
+				d, err := a.parseIntInRange(days.Peek(), "modal.rot_sub.expire_days", 1, 3650)
 				if err != nil {
 					formErr.Set(err.Error())
 					return
@@ -1302,7 +1440,7 @@ func (a *App) renderRemoveHWSlotModal() {
 				comp := compromised.Peek()
 				pw := curPass.Peek()
 				if comp && pw == "" {
-					formErr.Set("current master password is required for compromise rootKey rotation")
+					formErr.Set(a.t("modal.rotate_root.err_password_required"))
 					return
 				}
 				formErr.Set("")

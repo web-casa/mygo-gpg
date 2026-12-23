@@ -18,6 +18,7 @@ import (
 
 const (
 	EnvCIKeyFile        = "MYGO_GPG_CI_KEY_FILE"
+	EnvCIKey            = "MYGO_GPG_CI_KEY"
 	EnvCIKeyB64         = "MYGO_GPG_CI_KEY_B64"
 	EnvCIPassphraseFile = "MYGO_GPG_CI_PASSPHRASE_FILE"
 	EnvCIPassphrase     = "MYGO_GPG_CI_PASSPHRASE"
@@ -60,7 +61,8 @@ func ReadRestrictedSecretFile(path string, maxBytes int64) ([]byte, error) {
 // loadCIKeyBytes resolves Headless CI private key material in strict precedence order:
 //  1. Explicit keyFile parameter (0600 restricted file)
 //  2. MYGO_GPG_CI_KEY_FILE environment variable (0600 restricted file)
-//  3. MYGO_GPG_CI_KEY_B64 environment variable (Base64-encoded armored/binary key in memory)
+//  3. MYGO_GPG_CI_KEY environment variable (raw ASCII-armored OpenPGP key in memory)
+//  4. MYGO_GPG_CI_KEY_B64 environment variable (Base64-encoded armored/binary key in memory)
 func loadCIKeyBytes(keyFile string) ([]byte, error) {
 	keyFile = strings.TrimSpace(keyFile)
 	if keyFile != "" {
@@ -76,6 +78,14 @@ func loadCIKeyBytes(keyFile string) ([]byte, error) {
 			return nil, fmt.Errorf("read CI key file: %w", err)
 		}
 		return data, nil
+	}
+	if envRaw := strings.TrimSpace(os.Getenv(EnvCIKey)); envRaw != "" {
+		if len(envRaw) > maxCIKeyBytes {
+			return nil, fmt.Errorf("%s exceeds maximum allowed size (%d bytes)", EnvCIKey, maxCIKeyBytes)
+		}
+		buf := make([]byte, len(envRaw))
+		copy(buf, envRaw)
+		return buf, nil
 	}
 	if envB64 := strings.TrimSpace(os.Getenv(EnvCIKeyB64)); envB64 != "" {
 		maxEncoded := base64.StdEncoding.EncodedLen(maxCIKeyBytes) + 64
@@ -97,7 +107,7 @@ func loadCIKeyBytes(keyFile string) ([]byte, error) {
 		}
 		return decoded, nil
 	}
-	return nil, fmt.Errorf("CI private key is required (--key-file, %s, or %s)", EnvCIKeyFile, EnvCIKeyB64)
+	return nil, fmt.Errorf("CI private key is required (--key-file, %s, %s, or %s)", EnvCIKeyFile, EnvCIKey, EnvCIKeyB64)
 }
 
 // LoadCISigningKey loads a signing key for Headless CI mode without touching any local Vault.
@@ -127,7 +137,7 @@ func LoadCISigningKey(keyFile, passphraseFile, subkeyQuery string) (*CISigningMa
 	}, nil
 }
 
-// LoadCIDecryptKeyRing loads one or more restricted key files (or MYGO_GPG_CI_KEY_B64) for Headless CI decryption.
+// LoadCIDecryptKeyRing loads one or more restricted key files (or MYGO_GPG_CI_KEY / MYGO_GPG_CI_KEY_B64) for Headless CI decryption.
 func LoadCIDecryptKeyRing(keyFile, passphraseFile string) (openpgp.EntityList, error) {
 	keyBytes, err := loadCIKeyBytes(keyFile)
 	if err != nil {

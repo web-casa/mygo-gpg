@@ -324,7 +324,7 @@ func TestAll16ModalsValidationCleanupAndHappyPaths(t *testing.T) {
 		t.Fatalf("submit ExportPrivateKey without path: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("output path is required") {
+	if !tt.HasText(i18n.T(i18n.LangEN, "modal.export_key.err_output_required")) {
 		t.Fatalf("expected missing output path error, texts=%v", tt.Texts())
 	}
 	outPriv := filepath.Join(t.TempDir(), "priv.asc")
@@ -344,7 +344,7 @@ func TestAll16ModalsValidationCleanupAndHappyPaths(t *testing.T) {
 	// 6. RotateSubkey modal: invalid days error -> happy path sign & encrypt rotation -> cancel.
 	a.modalRotateSubMode.Set("sign")
 	tt.Frame()
-	_ = tt.Click("Valid-Until Days")
+	_ = tt.Click(i18n.T(i18n.LangEN, "modal.rot_sub.expire_days"))
 	tt.Key(mui.Cmd, mui.KeyA)
 	tt.Type("0")
 	if err := tt.Click("Rotate Subkey"); err != nil {
@@ -413,7 +413,7 @@ func TestAll16ModalsValidationCleanupAndHappyPaths(t *testing.T) {
 		t.Fatalf("submit RemoveHWSlot without password: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("current master password is required for compromise rootKey rotation") {
+	if !tt.HasText(i18n.T(i18n.LangEN, "modal.rotate_root.err_password_required")) {
 		t.Fatalf("expected compromise password required error, texts=%v", tt.Texts())
 	}
 	_ = tt.Click("Cancel")

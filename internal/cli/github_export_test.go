@@ -118,18 +118,48 @@ func parseEnvFile(t *testing.T, path string) map[string]string {
 		t.Fatalf("read env file %s: %v", path, err)
 	}
 	out := make(map[string]string)
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	lines := strings.Split(string(raw), "\n")
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSuffix(lines[i], "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			t.Fatalf("malformed env line: %q", line)
 		}
-		if strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'") && len(v) >= 2 {
-			v = v[1 : len(v)-1]
-			v = strings.ReplaceAll(v, `'\''`, `'`)
+		if strings.HasPrefix(v, "'") {
+			rest := v[1:]
+			var val strings.Builder
+			closed := false
+			for {
+				if idx := strings.IndexByte(rest, '\''); idx >= 0 {
+					val.WriteString(rest[:idx])
+					after := rest[idx+1:]
+					if strings.HasPrefix(after, `\''`) {
+						val.WriteByte('\'')
+						rest = after[3:]
+						continue
+					}
+					if after != "" {
+						t.Fatalf("unexpected trailing characters after closing quote for %s: %q", k, after)
+					}
+					closed = true
+					break
+				}
+				val.WriteString(rest)
+				i++
+				if i >= len(lines) {
+					t.Fatalf("unterminated single-quoted value for %s", k)
+				}
+				val.WriteByte('\n')
+				rest = strings.TrimSuffix(lines[i], "\r")
+			}
+			if !closed {
+				t.Fatalf("unterminated single-quoted value for %s", k)
+			}
+			v = val.String()
 		}
 		out[k] = v
 	}
@@ -304,6 +334,146 @@ func TestCLIExportPrivSubkeysOnlyAndBase64(t *testing.T) {
 	}
 }
 
+func TestCLIGitHubExportEndToEndArmorRoundTrip(t *testing.T) {
+	f := newCLIExportTestFixture(t)
+	keySum := f.generateKey(t, "CI Armor Bot", "ci-armor@example.com", pgp.PresetEd25519, true)
+
+	pubPath := filepath.Join(f.workDir, "ci-armor.pub.asc")
+	if stdout, stderr, err := f.execWithRecovery(t, "key", "export-pub", keySum.Fingerprint, "-o", pubPath); err != nil {
+		t.Fatalf("export-pub failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+
+	// Default encoding (no --encoding flag) must be raw multi-line ASCII Armor via MYGO_GPG_CI_KEY.
+	signEnvPath := filepath.Join(f.workDir, "ci-armor-sign.env")
+	stdout, stderr, err := f.execWithRecovery(
+		t, "--json", "key", "export-github", keySum.Fingerprint,
+		"--template", "rpm-sign", "--delivery", "env", "--repo", "web-casa/mygo-gpg",
+		"--format", "env", "-o", signEnvPath,
+	)
+	if err != nil {
+		t.Fatalf("export-github default armor failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	assertMode0600(t, signEnvPath)
+
+	signEnv := parseEnvFile(t, signEnvPath)
+	keyArmor := signEnv[app.EnvCIKey]
+	keyPass := signEnv[app.EnvCIPassphrase]
+	if keyArmor == "" || keyPass == "" {
+		t.Fatalf("missing armor CI secret vars in %s: %+v", signEnvPath, signEnv)
+	}
+	if _, hasB64 := signEnv[app.EnvCIKeyB64]; hasB64 {
+		t.Fatalf("did not expect %s in default armor export env file", app.EnvCIKeyB64)
+	}
+	if !strings.Contains(keyArmor, "BEGIN PGP PRIVATE KEY BLOCK") || !strings.Contains(keyArmor, "\n") {
+		t.Fatalf("expected raw multi-line ASCII Armor in %s, got: %q", app.EnvCIKey, keyArmor)
+	}
+	if strings.Contains(stdout, "BEGIN PGP PRIVATE KEY BLOCK") || strings.Contains(stdout, keyPass) {
+		t.Fatalf("export-github -o ci.env --json leaked armor secrets to stdout: %s", stdout)
+	}
+	var env jsonEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
+		t.Fatalf("unexpected JSON: %s", stdout)
+	}
+	m := env.Data.(map[string]any)
+	if m["key_encoding"] != "armor" || m["key_secret_name"] != app.EnvCIKey || m["delivery_mode"] != "env" || m["secrets_redacted"] != true {
+		t.Fatalf("unexpected default armor JSON metadata: %+v", m)
+	}
+	if wf, _ := m["workflow_yaml"].(string); strings.Contains(wf, "base64 -d") {
+		t.Fatalf("default armor workflow YAML must not contain base64 -d:\n%s", wf)
+	}
+
+	// Feed raw multi-line ASCII Armor via MYGO_GPG_CI_KEY ONLY (no key files on disk, no B64).
+	t.Setenv(app.EnvCIKeyFile, "")
+	t.Setenv(app.EnvCIKeyB64, "")
+	t.Setenv(app.EnvCIPassphraseFile, "")
+	t.Setenv(app.EnvCIKey, keyArmor)
+	t.Setenv(app.EnvCIPassphrase, keyPass)
+
+	// 1. ci sign + verify
+	sampleFile := filepath.Join(f.workDir, "release.tar.gz")
+	sigFile := filepath.Join(f.workDir, "release.tar.gz.asc")
+	_ = os.WriteFile(sampleFile, []byte("mygo-gpg v0.4.2 armor artifact"), 0o644)
+	var out, errOut bytes.Buffer
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "sign", "-o", sigFile, sampleFile}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci sign via MYGO_GPG_CI_KEY failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "verify", "--pubkey", pubPath, sampleFile, sigFile}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci verify failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+
+	// 2. ci rpm-sign + rpm-verify
+	rpmIn := filepath.Join(f.workDir, "armor-demo.rpm")
+	rpmOut := filepath.Join(f.workDir, "armor-demo-signed.rpm")
+	_ = os.WriteFile(rpmIn, buildCLITestRPMv6(t, "armor-demo", []byte("rpm payload bytes")), 0o644)
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "rpm-sign", "-o", rpmOut, rpmIn}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci rpm-sign via MYGO_GPG_CI_KEY failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "rpm-verify", "--pubkey", pubPath, rpmOut}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci rpm-verify failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+
+	// 3. ci apt-build + apt-verify
+	aptRoot := filepath.Join(f.workDir, "apt-armor")
+	if err := os.MkdirAll(aptRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aptRoot, "armor-deb_1.0.0_amd64.deb"), buildCLITestDeb(t, "armor-deb", "1.0.0", "amd64"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "apt-build", "--suite", "stable", "--component", "main", aptRoot}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci apt-build via MYGO_GPG_CI_KEY failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "apt-verify", "--pubkey", pubPath, aptRoot}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci apt-verify failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+
+	// 4. ci encrypt implicit signing via MYGO_GPG_CI_KEY (NO --sign, NO --key-file)
+	plainFile := filepath.Join(f.workDir, "armor-secret.txt")
+	encFile := filepath.Join(f.workDir, "armor-secret.gpg")
+	decFile := filepath.Join(f.workDir, "armor-secret.dec.txt")
+	_ = os.WriteFile(plainFile, []byte("top-secret armor CI artifact"), 0o644)
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "encrypt", "--pubkey", pubPath, "-o", encFile, plainFile}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci encrypt implicit sign via MYGO_GPG_CI_KEY failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+
+	// 5. ci-decrypt (default armor) -> decrypt + require valid signature!
+	decEnvPath := filepath.Join(f.workDir, "ci-armor-decrypt.env")
+	stdout, stderr, err = f.execWithRecovery(
+		t, "--json", "key", "export-github", keySum.Fingerprint,
+		"--template", "ci-decrypt", "--format", "env", "-o", decEnvPath,
+	)
+	if err != nil {
+		t.Fatalf("export-github ci-decrypt armor failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	assertMode0600(t, decEnvPath)
+
+	decEnv := parseEnvFile(t, decEnvPath)
+	t.Setenv(app.EnvCIKey, decEnv[app.EnvCIKey])
+	t.Setenv(app.EnvCIPassphrase, decEnv[app.EnvCIPassphrase])
+
+	out.Reset()
+	errOut.Reset()
+	if err := Execute([]string{"--non-interactive", "--json", "ci", "decrypt", "--pubkey", pubPath, "--require-valid-sig", "-o", decFile, encFile}, &out, &errOut, f.reg); err != nil {
+		t.Fatalf("ci decrypt via MYGO_GPG_CI_KEY (verifying implicit MYGO_GPG_CI_KEY signature) failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
+	}
+	gotDec, _ := os.ReadFile(decFile)
+	if string(gotDec) != "top-secret armor CI artifact" {
+		t.Fatalf("decrypted content mismatch: %q", string(gotDec))
+	}
+}
+
 func TestCLIGitHubExportEndToEndEnvB64RoundTrip(t *testing.T) {
 	f := newCLIExportTestFixture(t)
 	keySum := f.generateKey(t, "CI Bot", "ci-bot@example.com", pgp.PresetEd25519, true)
@@ -314,11 +484,11 @@ func TestCLIGitHubExportEndToEndEnvB64RoundTrip(t *testing.T) {
 		t.Fatalf("export-pub failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
 	}
 
-	// Export signing subkey package to ci.env with --json -> stdout must remain redacted!
+	// Export signing subkey package with explicit --encoding base64 to ci.env with --json -> stdout must remain redacted!
 	signEnvPath := filepath.Join(f.workDir, "ci-sign.env")
 	stdout, stderr, err := f.execWithRecovery(
 		t, "--json", "key", "export-github", keySum.Fingerprint,
-		"--template", "rpm-sign", "--delivery", "env-b64", "--repo", "web-casa/mygo-gpg",
+		"--template", "rpm-sign", "--delivery", "env-b64", "--encoding", "base64", "--repo", "web-casa/mygo-gpg",
 		"--format", "env", "-o", signEnvPath,
 	)
 	if err != nil {
@@ -339,12 +509,14 @@ func TestCLIGitHubExportEndToEndEnvB64RoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
 		t.Fatalf("unexpected JSON: %s", stdout)
 	}
-	if env.Data.(map[string]any)["secrets_redacted"] != true {
-		t.Fatalf("expected secrets_redacted=true when -o is set without --show-secrets, got %+v", env.Data)
+	m := env.Data.(map[string]any)
+	if m["secrets_redacted"] != true || m["key_encoding"] != "base64" || m["key_secret_name"] != app.EnvCIKeyB64 {
+		t.Fatalf("expected secrets_redacted=true and key_encoding=base64 when -o is set without --show-secrets, got %+v", m)
 	}
 
 	// Set env vars with ZERO private key files on disk and run ci sign + ci rpm-sign!
 	t.Setenv(app.EnvCIKeyFile, "")
+	t.Setenv(app.EnvCIKey, "")
 	t.Setenv(app.EnvCIPassphraseFile, "")
 	t.Setenv(app.EnvCIKeyB64, keyB64)
 	t.Setenv(app.EnvCIPassphrase, keyPass)
@@ -377,7 +549,7 @@ func TestCLIGitHubExportEndToEndEnvB64RoundTrip(t *testing.T) {
 		t.Fatalf("ci rpm-verify failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errOut.String())
 	}
 
-	// Encrypt a file to the public key, export --template ci-decrypt, and decrypt via env vars only!
+	// Encrypt a file to the public key, export --template ci-decrypt --encoding base64, and decrypt via env vars only!
 	plainFile := filepath.Join(f.workDir, "secret-payload.txt")
 	encFile := filepath.Join(f.workDir, "secret-payload.gpg")
 	decFile := filepath.Join(f.workDir, "secret-payload.dec.txt")
@@ -392,7 +564,7 @@ func TestCLIGitHubExportEndToEndEnvB64RoundTrip(t *testing.T) {
 	decEnvPath := filepath.Join(f.workDir, "ci-decrypt.env")
 	stdout, stderr, err = f.execWithRecovery(
 		t, "--json", "key", "export-github", keySum.Fingerprint,
-		"--template", "ci-decrypt", "--format", "env", "-o", decEnvPath,
+		"--template", "ci-decrypt", "--encoding", "base64", "--format", "env", "-o", decEnvPath,
 	)
 	if err != nil {
 		t.Fatalf("export-github ci-decrypt failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
@@ -441,8 +613,8 @@ func TestCLIGitHubExportSecretRedactionAndFormats(t *testing.T) {
 		t.Fatalf("unexpected JSON: %s", stdout)
 	}
 	m := env.Data.(map[string]any)
-	if m["secrets_redacted"] != true || m["output"] != summaryEnvPath {
-		t.Fatalf("expected secrets_redacted=true and output=%s, got %+v", summaryEnvPath, m)
+	if m["secrets_redacted"] != true || m["output"] != summaryEnvPath || m["key_encoding"] != "armor" || m["key_secret_name"] != app.EnvCIKey {
+		t.Fatalf("expected secrets_redacted=true, key_encoding=armor, output=%s, got %+v", summaryEnvPath, m)
 	}
 	for _, k := range []string{"key_secret_value", "passphrase_secret_value", "env_file_content"} {
 		if _, exists := m[k]; exists {
@@ -474,12 +646,30 @@ func TestCLIGitHubExportSecretRedactionAndFormats(t *testing.T) {
 		t.Fatalf("unexpected error envelope: %s", outBuf.String())
 	}
 
-	// 4. Unknown --format fails closed.
+	// 4. Unknown --format, --encoding, and --delivery fail closed.
 	outBuf.Reset()
 	errBuf.Reset()
 	err = Execute([]string{"--data-dir", f.dataDir, "--json", "key", "export-github", "--format", "bogus"}, &outBuf, &errBuf, f.reg)
 	if !errors.As(err, &silent) || silent.ExitCode != 1 {
 		t.Fatalf("expected SilentExitError(1) for invalid --format, got %v", err)
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	err = Execute([]string{"--data-dir", f.dataDir, "--json", "key", "export-github", "--encoding", "invalid", "--show-secrets"}, &outBuf, &errBuf, f.reg)
+	if !errors.As(err, &silent) || silent.ExitCode != 1 {
+		t.Fatalf("expected SilentExitError(1) for invalid --encoding, got %v", err)
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &env); err != nil || env.OK || !strings.Contains(env.Error, "--encoding") {
+		t.Fatalf("unexpected invalid --encoding error envelope: %s", outBuf.String())
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	err = Execute([]string{"--data-dir", f.dataDir, "--json", "key", "export-github", "--delivery", "invalid", "--show-secrets"}, &outBuf, &errBuf, f.reg)
+	if !errors.As(err, &silent) || silent.ExitCode != 1 {
+		t.Fatalf("expected SilentExitError(1) for invalid --delivery, got %v", err)
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &env); err != nil || env.OK || !strings.Contains(env.Error, "--delivery") {
+		t.Fatalf("unexpected invalid --delivery error envelope: %s", outBuf.String())
 	}
 
 	// 5. Mutually exclusive --custom-passphrase and --export-passphrase-file.
@@ -503,6 +693,40 @@ func TestCLIGitHubExportSecretRedactionAndFormats(t *testing.T) {
 	err = Execute([]string{"--data-dir", f.dataDir, "--json", "key", "export-github", keySum.Fingerprint, "--format", "yaml", "-o", yamlPath, "--secrets-out", yamlPath}, &outBuf, &errBuf, f.reg)
 	if !errors.As(err, &silent) || silent.ExitCode != 1 {
 		t.Fatalf("expected SilentExitError(1) when --secrets-out equals --output for yaml, got %v", err)
+	}
+
+	// 6a. --format yaml|gh-script --show-secrets (human output, no --json, no --secrets-out) fails closed.
+	for _, fmtName := range []string{"yaml", "gh-script"} {
+		outBuf.Reset()
+		errBuf.Reset()
+		err = Execute([]string{"--data-dir", f.dataDir, "key", "export-github", keySum.Fingerprint, "--format", fmtName, "--show-secrets"}, &outBuf, &errBuf, f.reg)
+		if !errors.As(err, &silent) || silent.ExitCode != 1 {
+			t.Fatalf("expected SilentExitError(1) for human --format %s --show-secrets, got %v", fmtName, err)
+		}
+		if !strings.Contains(errBuf.String(), "does not print secret values") {
+			t.Fatalf("expected clear error for human --format %s --show-secrets, got stderr=%q stdout=%q", fmtName, errBuf.String(), outBuf.String())
+		}
+	}
+	// --format yaml --json --show-secrets succeeds and returns secrets.
+	stdout, stderr, err = f.execWithRecovery(t, "--json", "key", "export-github", keySum.Fingerprint, "--format", "yaml", "--show-secrets")
+	if err != nil {
+		t.Fatalf("export-github --format yaml --json --show-secrets failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
+		t.Fatalf("unexpected JSON: %s", stdout)
+	}
+	if env.Data.(map[string]any)["key_secret_value"] == "" || env.Data.(map[string]any)["passphrase_secret_value"] == "" {
+		t.Fatalf("expected secrets in --format yaml --json --show-secrets: %+v", env.Data)
+	}
+	// --subkey <id> --include-decrypt fails closed.
+	outBuf.Reset()
+	errBuf.Reset()
+	err = Execute([]string{"--data-dir", f.dataDir, "--json", "key", "export-github", keySum.Fingerprint, "--subkey", keySum.Fingerprint, "--include-decrypt", "--show-secrets"}, &outBuf, &errBuf, f.reg)
+	if !errors.As(err, &silent) || silent.ExitCode != 1 {
+		t.Fatalf("expected SilentExitError(1) for --subkey + --include-decrypt, got %v", err)
+	}
+	if err := json.Unmarshal(outBuf.Bytes(), &env); err != nil || env.OK || !strings.Contains(env.Error, "--include-decrypt cannot be combined with --subkey") {
+		t.Fatalf("unexpected --subkey + --include-decrypt error envelope: %s", outBuf.String())
 	}
 
 	// 6b. --format yaml -o wf.yml --secrets-out ci.env writes 0644 and 0600 cleanly.
@@ -536,11 +760,11 @@ func TestCLIGitHubExportSecretRedactionAndFormats(t *testing.T) {
 	assertMode0600(t, ghScriptPath)
 	assertMode0600(t, ghSecretsPath)
 	ghBytes, _ := os.ReadFile(ghScriptPath)
-	if !strings.Contains(string(ghBytes), "gh secret set MYGO_GPG_CI_KEY_B64 -R web-casa/mygo-gpg") {
+	if !strings.Contains(string(ghBytes), "gh secret set MYGO_GPG_CI_KEY -R web-casa/mygo-gpg") {
 		t.Fatalf("unexpected gh script: %s", string(ghBytes))
 	}
 
-	// 7. Human summary with --secrets-out and without --show-secrets masks secret values.
+	// 7. Human summary with --secrets-out and without --show-secrets masks secret values and shows Encoding.
 	humanSecretsPath := filepath.Join(f.workDir, "human-ci.env")
 	stdout, stderr, err = f.execWithRecovery(t, "key", "export-github", keySum.Fingerprint, "--export-passphrase-file", f.pwFile, "--secrets-out", humanSecretsPath)
 	if err != nil {
@@ -550,8 +774,111 @@ func TestCLIGitHubExportSecretRedactionAndFormats(t *testing.T) {
 	if !strings.Contains(stdout, "<redacted,") || strings.Contains(stdout, "StrongMasterPass#2026!") {
 		t.Fatalf("expected redacted human summary without passphrase leak, got:\n%s", stdout)
 	}
+	if !strings.Contains(stdout, "Encoding:            armor (raw ASCII Armor, no Base64)") {
+		t.Fatalf("expected armor Encoding line in human summary, got:\n%s", stdout)
+	}
 	if !strings.Contains(stdout, humanSecretsPath) {
 		t.Fatalf("expected human summary to mention %s, got:\n%s", humanSecretsPath, stdout)
+	}
+}
+
+func TestCLIGitHubExportEncodingVariantsAndCompat(t *testing.T) {
+	f := newCLIExportTestFixture(t)
+	keySum := f.generateKey(t, "Encoding Test", "enc@example.com", pgp.PresetEd25519, true)
+
+	// 1. Default (no --delivery, no --encoding) -> delivery_mode=env, key_encoding=armor, MYGO_GPG_CI_KEY.
+	defaultEnvPath := filepath.Join(f.workDir, "summary-default.env")
+	stdout, stderr, err := f.execWithRecovery(t, "--json", "key", "export-github", keySum.Fingerprint, "-o", defaultEnvPath)
+	if err != nil {
+		t.Fatalf("export-github default failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	assertMode0600(t, defaultEnvPath)
+	var env jsonEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
+		t.Fatalf("unexpected JSON: %s", stdout)
+	}
+	m := env.Data.(map[string]any)
+	if m["secrets_redacted"] != true || m["key_encoding"] != "armor" || m["key_secret_name"] != app.EnvCIKey || m["delivery_mode"] != "env" {
+		t.Fatalf("expected default env/armor redacted metadata, got %+v", m)
+	}
+
+	// 1b. Legacy --delivery env-b64 without --encoding infers base64 and MYGO_GPG_CI_KEY_B64.
+	legacyEnvPath := filepath.Join(f.workDir, "summary-legacy-b64.env")
+	stdout, stderr, err = f.execWithRecovery(t, "--json", "key", "export-github", keySum.Fingerprint, "--delivery", "env-b64", "-o", legacyEnvPath)
+	if err != nil {
+		t.Fatalf("export-github legacy --delivery env-b64 failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	assertMode0600(t, legacyEnvPath)
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
+		t.Fatalf("unexpected JSON: %s", stdout)
+	}
+	m = env.Data.(map[string]any)
+	if m["secrets_redacted"] != true || m["key_encoding"] != "base64" || m["key_secret_name"] != app.EnvCIKeyB64 || m["delivery_mode"] != "env-b64" {
+		t.Fatalf("expected legacy env-b64/base64 metadata, got %+v", m)
+	}
+
+	// 1c. --encoding base64 --delivery env --json -o ci.env sets key_encoding=base64 and stays redacted.
+	b64EnvPath := filepath.Join(f.workDir, "summary-b64.env")
+	stdout, stderr, err = f.execWithRecovery(t, "--json", "key", "export-github", keySum.Fingerprint, "--encoding", "base64", "--delivery", "env", "-o", b64EnvPath)
+	if err != nil {
+		t.Fatalf("export-github --encoding base64 --json -o failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	assertMode0600(t, b64EnvPath)
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
+		t.Fatalf("unexpected JSON: %s", stdout)
+	}
+	m = env.Data.(map[string]any)
+	if m["secrets_redacted"] != true || m["key_encoding"] != "base64" || m["key_secret_name"] != app.EnvCIKeyB64 || m["delivery_mode"] != "env-b64" {
+		t.Fatalf("expected base64 redacted metadata, got %+v", m)
+	}
+	for _, k := range []string{"key_secret_value", "passphrase_secret_value", "env_file_content"} {
+		if _, exists := m[k]; exists {
+			t.Fatalf("secret field %q must be omitted without --show-secrets", k)
+		}
+	}
+
+	// 2. Human summary with --encoding base64 shows base64 Encoding line.
+	humanB64SecretsPath := filepath.Join(f.workDir, "human-b64-ci.env")
+	stdout, stderr, err = f.execWithRecovery(t, "key", "export-github", keySum.Fingerprint, "--encoding", "base64", "--export-passphrase-file", f.pwFile, "--secrets-out", humanB64SecretsPath)
+	if err != nil {
+		t.Fatalf("export-github base64 summary failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	assertMode0600(t, humanB64SecretsPath)
+	if !strings.Contains(stdout, "Encoding:            base64 (single-line)") {
+		t.Fatalf("expected base64 Encoding line in human summary, got:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "MYGO_GPG_CI_KEY_B64=<redacted,") {
+		t.Fatalf("expected redacted MYGO_GPG_CI_KEY_B64 in base64 human summary, got:\n%s", stdout)
+	}
+
+	// 3. gpg-compat template uses GPG_PRIVATE_KEY (armor) by default and GPG_PRIVATE_KEY_B64 with --encoding base64.
+	compatArmorEnv := filepath.Join(f.workDir, "compat-armor.env")
+	stdout, stderr, err = f.execWithRecovery(t, "--json", "key", "export-github", keySum.Fingerprint, "--template", "gpg-compat", "--secrets-out", compatArmorEnv)
+	if err != nil {
+		t.Fatalf("export-github gpg-compat armor failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
+		t.Fatalf("unexpected JSON: %s", stdout)
+	}
+	m = env.Data.(map[string]any)
+	if m["key_secret_name"] != "GPG_PRIVATE_KEY" || m["key_encoding"] != "armor" {
+		t.Fatalf("expected GPG_PRIVATE_KEY/armor for gpg-compat default, got %+v", m)
+	}
+	if wf, _ := m["workflow_yaml"].(string); strings.Contains(wf, "base64 -d") {
+		t.Fatalf("expected no base64 -d in gpg-compat armor YAML:\n%s", wf)
+	}
+
+	compatB64Env := filepath.Join(f.workDir, "compat-b64.env")
+	stdout, stderr, err = f.execWithRecovery(t, "--json", "key", "export-github", keySum.Fingerprint, "--template", "gpg-compat", "--encoding", "base64", "--secrets-out", compatB64Env)
+	if err != nil {
+		t.Fatalf("export-github gpg-compat base64 failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil || !env.OK {
+		t.Fatalf("unexpected JSON: %s", stdout)
+	}
+	m = env.Data.(map[string]any)
+	if m["key_secret_name"] != "GPG_PRIVATE_KEY_B64" || m["key_encoding"] != "base64" {
+		t.Fatalf("expected GPG_PRIVATE_KEY_B64/base64 for gpg-compat base64, got %+v", m)
 	}
 }
 
@@ -633,6 +960,7 @@ func TestCLIGitHubExportGeneratedWorkflowCommandsExecute(t *testing.T) {
 
 	templates := []string{"rpm-sign", "apt-repo", "file-sign", "ci-decrypt"}
 	deliveries := []string{"env-b64", "file-0600"}
+	encodings := []string{"armor", "base64"}
 
 	var out, errOut bytes.Buffer
 	for _, tmpl := range templates {
@@ -655,81 +983,100 @@ func TestCLIGitHubExportGeneratedWorkflowCommandsExecute(t *testing.T) {
 		}
 
 		for _, deliv := range deliveries {
-			t.Run(tmpl+"/"+deliv, func(t *testing.T) {
-				if deliv == "file-0600" && runtime.GOOS == "windows" {
-					t.Skip("0600 file permission check differs on windows")
-				}
-				wfPath := filepath.Join(f.workDir, tmpl+"-"+deliv+".yml")
-				envPath := filepath.Join(f.workDir, tmpl+"-"+deliv+".env")
-				stdout, stderr, err := f.execWithRecovery(
-					t, "key", "export-github", keySum.Fingerprint,
-					"--template", tmpl, "--delivery", deliv,
-					"--format", "yaml", "-o", wfPath, "--secrets-out", envPath,
-				)
-				if err != nil {
-					t.Fatalf("export-github(%s,%s) failed: %v\nstdout=%s\nstderr=%s", tmpl, deliv, err, stdout, stderr)
-				}
-				wfBytes, err := os.ReadFile(wfPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				envMap := parseEnvFile(t, envPath)
-				rawArgs := extractMygoCLICommandArgs(t, string(wfBytes))
-
-				keyFile := filepath.Join(t.TempDir(), "ci.key")
-				t.Setenv(app.EnvCIKeyFile, "")
-				t.Setenv(app.EnvCIPassphraseFile, "")
-				t.Setenv(app.EnvCIPassphrase, envMap[app.EnvCIPassphrase])
-				if deliv == "file-0600" {
-					t.Setenv(app.EnvCIKeyB64, "")
-					decoded, err := base64.StdEncoding.DecodeString(envMap[app.EnvCIKeyB64])
+			for _, enc := range encodings {
+				t.Run(tmpl+"/"+deliv+"/"+enc, func(t *testing.T) {
+					if deliv == "file-0600" && runtime.GOOS == "windows" {
+						t.Skip("0600 file permission check differs on windows")
+					}
+					wfPath := filepath.Join(f.workDir, tmpl+"-"+deliv+"-"+enc+".yml")
+					envPath := filepath.Join(f.workDir, tmpl+"-"+deliv+"-"+enc+".env")
+					args := []string{
+						"key", "export-github", keySum.Fingerprint,
+						"--template", tmpl, "--delivery", deliv, "--encoding", enc,
+						"--format", "yaml", "-o", wfPath, "--secrets-out", envPath,
+					}
+					stdout, stderr, err := f.execWithRecovery(t, args...)
+					if err != nil {
+						t.Fatalf("export-github(%s,%s,%s) failed: %v\nstdout=%s\nstderr=%s", tmpl, deliv, enc, err, stdout, stderr)
+					}
+					wfBytes, err := os.ReadFile(wfPath)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := os.WriteFile(keyFile, decoded, 0o600); err != nil {
-						t.Fatal(err)
+					wfStr := string(wfBytes)
+					if enc == "armor" && strings.Contains(wfStr, "base64 -d") {
+						t.Fatalf("armor workflow YAML must not contain base64 -d:\n%s", wfStr)
 					}
-					for i, a := range rawArgs {
-						if a == `"${KEY_FILE}"` {
-							rawArgs[i] = keyFile
+					if enc == "base64" && deliv == "file-0600" && !strings.Contains(wfStr, "base64 -d") {
+						t.Fatalf("base64 file-0600 workflow YAML expected base64 -d:\n%s", wfStr)
+					}
+					envMap := parseEnvFile(t, envPath)
+					rawArgs := extractMygoCLICommandArgs(t, wfStr)
+
+					keyFile := filepath.Join(t.TempDir(), "ci.key")
+					t.Setenv(app.EnvCIKeyFile, "")
+					t.Setenv(app.EnvCIKey, "")
+					t.Setenv(app.EnvCIKeyB64, "")
+					t.Setenv(app.EnvCIPassphraseFile, "")
+					t.Setenv(app.EnvCIPassphrase, envMap[app.EnvCIPassphrase])
+					if deliv == "file-0600" {
+						var keyBytes []byte
+						if enc == "base64" {
+							decoded, err := base64.StdEncoding.DecodeString(envMap[app.EnvCIKeyB64])
+							if err != nil {
+								t.Fatal(err)
+							}
+							keyBytes = decoded
+						} else {
+							keyBytes = []byte(envMap[app.EnvCIKey])
+						}
+						if err := os.WriteFile(keyFile, keyBytes, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						for i, a := range rawArgs {
+							if a == `"${KEY_FILE}"` {
+								rawArgs[i] = keyFile
+							}
+						}
+					} else if enc == "base64" {
+						t.Setenv(app.EnvCIKeyB64, envMap[app.EnvCIKeyB64])
+					} else {
+						t.Setenv(app.EnvCIKey, envMap[app.EnvCIKey])
+					}
+
+					// Clean previous outputs for idempotent verification.
+					_ = os.Remove(filepath.Join(runDir, "dist", "pkg-signed.rpm"))
+					_ = os.Remove(filepath.Join(runDir, "dist", "artifact.tar.gz.asc"))
+					_ = os.Remove(filepath.Join(runDir, "secrets.dec"))
+
+					execArgs := append([]string{"--non-interactive"}, rawArgs...)
+					out.Reset()
+					errOut.Reset()
+					if err := Execute(execArgs, &out, &errOut, f.reg); err != nil {
+						t.Fatalf("generated command %v failed: %v\nstdout=%s\nstderr=%s", execArgs, err, out.String(), errOut.String())
+					}
+
+					switch tmpl {
+					case "rpm-sign":
+						if _, err := os.Stat(filepath.Join(runDir, "dist", "pkg-signed.rpm")); err != nil {
+							t.Fatalf("expected signed RPM output: %v", err)
+						}
+					case "apt-repo":
+						if _, err := os.Stat(filepath.Join(runDir, "dist", "apt", "dists", "stable", "InRelease")); err != nil {
+							t.Fatalf("expected APT InRelease output: %v", err)
+						}
+					case "file-sign":
+						if _, err := os.Stat(filepath.Join(runDir, "dist", "artifact.tar.gz.asc")); err != nil {
+							t.Fatalf("expected detached signature output: %v", err)
+						}
+					case "ci-decrypt":
+						got, err := os.ReadFile(filepath.Join(runDir, "secrets.dec"))
+						if err != nil || string(got) != "ci secret plaintext" {
+							t.Fatalf("unexpected decrypted output: err=%v got=%q", err, string(got))
 						}
 					}
-				} else {
-					t.Setenv(app.EnvCIKeyB64, envMap[app.EnvCIKeyB64])
-				}
-
-				// Clean previous outputs for idempotent verification.
-				_ = os.Remove(filepath.Join(runDir, "dist", "pkg-signed.rpm"))
-				_ = os.Remove(filepath.Join(runDir, "dist", "artifact.tar.gz.asc"))
-				_ = os.Remove(filepath.Join(runDir, "secrets.dec"))
-
-				execArgs := append([]string{"--non-interactive"}, rawArgs...)
-				out.Reset()
-				errOut.Reset()
-				if err := Execute(execArgs, &out, &errOut, f.reg); err != nil {
-					t.Fatalf("generated command %v failed: %v\nstdout=%s\nstderr=%s", execArgs, err, out.String(), errOut.String())
-				}
-
-				switch tmpl {
-				case "rpm-sign":
-					if _, err := os.Stat(filepath.Join(runDir, "dist", "pkg-signed.rpm")); err != nil {
-						t.Fatalf("expected signed RPM output: %v", err)
-					}
-				case "apt-repo":
-					if _, err := os.Stat(filepath.Join(runDir, "dist", "apt", "dists", "stable", "InRelease")); err != nil {
-						t.Fatalf("expected APT InRelease output: %v", err)
-					}
-				case "file-sign":
-					if _, err := os.Stat(filepath.Join(runDir, "dist", "artifact.tar.gz.asc")); err != nil {
-						t.Fatalf("expected detached signature output: %v", err)
-					}
-				case "ci-decrypt":
-					got, err := os.ReadFile(filepath.Join(runDir, "secrets.dec"))
-					if err != nil || string(got) != "ci secret plaintext" {
-						t.Fatalf("unexpected decrypted output: err=%v got=%q", err, string(got))
-					}
-				}
-			})
+				})
+			}
 		}
 	}
 }

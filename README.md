@@ -22,7 +22,7 @@
     - **Windows Hello (WebAuthn PRF)** & **Windows FIDO2** — `webauthn.dll` `hmac-secret` (`TrustTierHardware`), plus DPAPI convenience fallback (`TrustTierOSConvenience`).
     - **Linux FIDO2 / Passkey** — Pure Go CTAP2 `hmac-secret` over `/dev/hidraw*` (`TrustTierHardware`), plus Secret Service D-Bus (`TrustTierOSConvenience`).
   - **Pure Go RPM v4 & RPM v6 Signing** (RPM v4 RSA `SIG_RSA+SIG_PGP`, Ed25519 `SIG_DSA+SIG_GPG`; RPM v6 `RPMSIGTAG_OPENPGP` tag 278, SHA3-256/SHA-512/SHA-256; plus `repomd.xml.asc`) and **Pure Go DEB/APT Repository Signing** (Standard `dists/` & Flat layouts, `InRelease` + `Release.gpg` + `repo.asc`/`repo.gpg`), cross-verified against real Debian `rpm`, `rpmsign`, `dpkg-deb`, `gpgv`, and `apt-get`.
-  - **Least-Privilege GitHub Secrets / CI Export (`--subkeys-only`)**: Export signing subkey(s) with an offline GNU Dummy Primary Key stub (`S2K mode 101`, compatible with both `mygo-gpg-cli ci` and GnuPG `sec#` / `ssb` workflows across OpenPGP v4 and v6/PQC), auto-generated 32-character high-entropy passphrase, SHA-pinned Node 24 GitHub Actions YAML templates, `gh secret set` safe stdin upload scripts, and direct zero-temp-file `MYGO_GPG_CI_KEY_B64` consumption in headless CI mode.
+  - **Least-Privilege GitHub Secrets / CI Export (`--subkeys-only`)**: Export signing subkey(s) with an offline GNU Dummy Primary Key stub (`S2K mode 101`, compatible with both `mygo-gpg-cli ci` and GnuPG `sec#` / `ssb` workflows across OpenPGP v4 and v6/PQC), auto-generated 32-character high-entropy passphrase, **raw ASCII Armor (`armor`, default — no Base64) or single-line Base64 (`base64`)** selectable on both the Desktop UI (with instant Step-2 toggle and `.asc` 0600 export without re-prompting Touch ID) and CLI (`--encoding armor|base64`), SHA-pinned Node 24 GitHub Actions YAML templates, `gh secret set` safe stdin upload scripts, and direct zero-temp-file `MYGO_GPG_CI_KEY` / `MYGO_GPG_CI_KEY_B64` consumption in headless CI mode.
   - **Single-File `.mygogpg` (`Envelope v2`) Backup/Restore & Flexible Any-1-of-4 Recovery**:
     - **Local Vault Any-1-of-4 Recovery**: Recover or reset credentials using any enrolled `TrustTierHardware` Passkey (Touch ID / Windows Hello PRF / FIDO2 — passwordless Master Password reset with automatic `KeyEpoch++` rotation or TOTP-only reset preserving existing credentials), `Master Password + One-Time Recovery Code` (instant TOTP reset; gated by live hardware when `HighSecurityPerOp` is active), `Master Password + TOTP`, or the 256-bit `Offline Recovery Key`. Governed by an AEAD-authenticated (`policy-v5`) **"Allow Hardware Passkey Emergency Recovery"** toggle (enabled by default; hardware convenience tiers like DPAPI/Secret Service are strictly excluded).
     - **Simplified Backup Export & 4-Mode Restore**: Export `.mygogpg` backups (`Envelope v2`) by authenticating with any one method (Hardware Passkey, `Master Password + TOTP/Recovery Code`, or `Offline Recovery Key`) — automatically embedding password, offline-recovery, and `TrustTierHardware` Passkey recovery slots (same-machine Touch ID/Windows Hello, cross-machine FIDO2; 100% backward-compatible with `v1` backups). Includes read-only `backup inspect` metadata preview & safe whitelist migration from legacy `gpgtools` `.gpgvault` (dropping untrusted `*.conf` files).
@@ -140,12 +140,15 @@ mygo-gpg-cli key export-priv <fpr> --subkeys-only -o ci-subkey.asc
 mygo-gpg-cli key export-priv <fpr> --subkeys-only --base64 -o ci-subkey.b64
 
 # Generate GitHub Actions Secrets bundle (0600 .env + SHA-pinned workflow YAML + gh secret set script)
-mygo-gpg-cli key export-github <fpr> --template rpm-sign --delivery env-b64 -o mygo-gpg-ci.env
+# Default: raw multi-line ASCII Armor (no Base64, MYGO_GPG_CI_KEY / GPG_PRIVATE_KEY)
+mygo-gpg-cli key export-github <fpr> --template rpm-sign -o mygo-gpg-ci.env
 mygo-gpg-cli key export-github <fpr> --template file-sign --format yaml -o workflow.yml --secrets-out mygo-gpg-ci.env
+# Optional: single-line Base64 encoding (MYGO_GPG_CI_KEY_B64 / GPG_PRIVATE_KEY_B64; also inferred by legacy --delivery env-b64)
+mygo-gpg-cli key export-github <fpr> --template rpm-sign --encoding base64 -o mygo-gpg-ci.env
 
-# Stateless CI mode (no vault / TOTP prompts; reads key from --key-file, MYGO_GPG_CI_KEY_FILE, or MYGO_GPG_CI_KEY_B64)
+# Stateless CI mode (no vault / TOTP prompts; key precedence: --key-file > MYGO_GPG_CI_KEY_FILE > MYGO_GPG_CI_KEY > MYGO_GPG_CI_KEY_B64)
 mygo-gpg-cli ci sign --key-file key.asc --passphrase-file pass.txt --armor -o file.asc file.bin
-MYGO_GPG_CI_KEY_B64=... MYGO_GPG_CI_PASSPHRASE=... mygo-gpg-cli --non-interactive ci rpm-sign -o pkg-signed.rpm pkg.rpm
+MYGO_GPG_CI_KEY="$(cat ci-subkey.asc)" MYGO_GPG_CI_PASSPHRASE=... mygo-gpg-cli --non-interactive ci rpm-sign -o pkg-signed.rpm pkg.rpm
 MYGO_GPG_CI_KEY_B64=... MYGO_GPG_CI_PASSPHRASE=... mygo-gpg-cli --non-interactive ci apt-build --suite stable --component main ./apt-repo
 # Non-interactive JSON decrypt; supplying --pubkey fails closed unless --allow-unverified-sig is set
 mygo-gpg-cli --non-interactive --json ci decrypt --key-file key.asc --pubkey signer.asc -o out.bin payload.gpg

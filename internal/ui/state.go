@@ -222,7 +222,8 @@ type App struct {
 	ghExportScope           *mui.Signal[string] // "signing", "decrypt", "signing_decrypt", "selected"
 	ghExportSubkeyID        *mui.Signal[string]
 	ghExportTemplate        *mui.Signal[string] // "file-sign", "rpm-sign", "apt-repo", "ci-decrypt", "gpg-compat"
-	ghExportDelivery        *mui.Signal[string] // "env-b64", "file-0600"
+	ghExportDelivery        *mui.Signal[string] // "env", "file-0600"
+	ghExportEncoding        *mui.Signal[string] // "armor", "base64"
 	ghExportAutoPass        *mui.Signal[bool]
 	ghExportCustomPass1     *mui.Signal[string]
 	ghExportCustomPass2     *mui.Signal[string]
@@ -410,7 +411,8 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		ghExportScope:           mui.NewSignal("signing"),
 		ghExportSubkeyID:        mui.NewSignal(""),
 		ghExportTemplate:        mui.NewSignal(string(app.GitHubTemplateFileSign)),
-		ghExportDelivery:        mui.NewSignal(string(app.GitHubDeliveryEnvB64)),
+		ghExportDelivery:        mui.NewSignal(string(app.GitHubDeliveryEnv)),
+		ghExportEncoding:        mui.NewSignal(string(app.GitHubEncodingArmor)),
 		ghExportAutoPass:        mui.NewSignal(true),
 		ghExportCustomPass1:     mui.NewSignal(""),
 		ghExportCustomPass2:     mui.NewSignal(""),
@@ -1081,6 +1083,7 @@ func (a *App) clearExportGitHubSecrets() {
 	a.ghExportFormErr.Set("")
 	a.ghExportAutoPass.Set(true)
 	a.ghExportSubkeyID.Set("")
+	a.ghExportEncoding.Set(string(app.GitHubEncodingArmor))
 }
 
 // openExportGitHubModal resets transient secret state and opens the GitHub Secrets export dialog.
@@ -1088,7 +1091,8 @@ func (a *App) openExportGitHubModal() {
 	a.clearExportGitHubSecrets()
 	a.ghExportScope.Set("signing")
 	a.ghExportTemplate.Set(string(app.GitHubTemplateFileSign))
-	a.ghExportDelivery.Set(string(app.GitHubDeliveryEnvB64))
+	a.ghExportDelivery.Set(string(app.GitHubDeliveryEnv))
+	a.ghExportEncoding.Set(string(app.GitHubEncodingArmor))
 	a.ghExportSnippetTab.Set("yaml")
 	a.modalExportGitHubOpen.Set(true)
 }
@@ -1100,6 +1104,9 @@ func (a *App) LockNow() {
 	a.pendingScrub.Store(false)
 	a.invalidateInFlightOps()
 	a.svc.Lock()
+	if a.hasUnackedOneTimeCredentials() {
+		a.pendingCredentialsLostWarn.Set(true)
+	}
 	a.scrubSensitiveUIState(false)
 	a.RefreshAll()
 	a.route.Set("overview")
