@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -237,6 +238,18 @@ func (s *Service) CreateProfile(name, icon, color string, makeDefault bool) (*va
 }
 
 func (s *Service) RenameProfile(idOrName, newName, icon, color string) (*vault.VaultProfile, error) {
+	oldName := ""
+	account := ""
+	if existing, err := s.profiles.Resolve(idOrName); err == nil && existing != nil {
+		oldName = existing.Name
+		if vdir, err := s.profiles.VaultDir(existing.ID); err == nil {
+			if st, err := vault.NewStore(existing.ID, vdir); err == nil && st.Initialized() {
+				if snap, err := st.ReadSnapshot(); err == nil {
+					account = snap.State.Username
+				}
+			}
+		}
+	}
 	prof, err := s.profiles.Rename(idOrName, newName, icon, color)
 	if err != nil {
 		return nil, err
@@ -247,6 +260,13 @@ func (s *Service) RenameProfile(idOrName, newName, icon, color string) (*vault.V
 		s.activeProfile = &cp
 	}
 	s.mu.Unlock()
+	_ = audit.New(filepath.Join(s.profiles.DataDir(), "profiles-audit.log")).Append(
+		prof.ID, account, "profile.rename", "ok",
+		map[string]string{
+			"old_name": oldName,
+			"new_name": prof.Name,
+		},
+	)
 	return prof, nil
 }
 
@@ -255,15 +275,38 @@ func (s *Service) SetDefaultProfile(idOrName string) (*vault.VaultProfile, error
 }
 
 type DeleteProfileAuth struct {
-	Password       string
-	UseHardware    bool
-	HardwareSlotID string
+	Password           string
+	UseHardware        bool
+	HardwareSlotID     string
+	ConfirmCorruptName string
 }
 
 type ProfileDeletePolicy struct {
-	Initialized       bool `json:"initialized"`
-	HighSecurityPerOp bool `json:"high_security_per_op"`
-	HasHardwareSlots  bool `json:"has_hardware_slots"`
+	ProfileID         string `json:"profile_id"`
+	ProfileName       string `json:"profile_name"`
+	Initialized       bool   `json:"initialized"`
+	HighSecurityPerOp bool   `json:"high_security_per_op"`
+	HasHardwareSlots  bool   `json:"has_hardware_slots"`
+	Corrupted         bool   `json:"corrupted,omitempty"`
+	CorruptReason     string `json:"corrupt_reason,omitempty"`
+	IsLastProfile     bool   `json:"is_last_profile"`
+}
+
+func hasCorruptVaultArtifacts(vdir string) bool {
+	if _, err := os.Lstat(filepath.Join(vdir, "CURRENT")); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if _, err := os.Lstat(filepath.Join(vdir, "highwater.json")); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	entries, err := os.ReadDir(filepath.Join(vdir, "generations"))
+	if err == nil && len(entries) > 0 {
+		return true
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	return false
 }
 
 func (s *Service) InspectProfileDeletePolicy(idOrName string) (*ProfileDeletePolicy, error) {
@@ -271,6 +314,11 @@ func (s *Service) InspectProfileDeletePolicy(idOrName string) (*ProfileDeletePol
 	if err != nil {
 		return nil, err
 	}
+	idx, err := s.profiles.List()
+	if err != nil {
+		return nil, err
+	}
+	isLast := len(idx.Profiles) <= 1
 	vdir, err := s.profiles.VaultDir(prof.ID)
 	if err != nil {
 		return nil, err
@@ -279,18 +327,71 @@ func (s *Service) InspectProfileDeletePolicy(idOrName string) (*ProfileDeletePol
 	if err != nil {
 		return nil, err
 	}
-	if !targetStore.Initialized() {
-		return &ProfileDeletePolicy{Initialized: false}, nil
+	if err := targetStore.CheckNotDeleted(); err != nil {
+		return nil, err
+	}
+	if !targetStore.Initialized() && !hasCorruptVaultArtifacts(vdir) {
+		return &ProfileDeletePolicy{
+			ProfileID:     prof.ID,
+			ProfileName:   prof.Name,
+			Initialized:   false,
+			IsLastProfile: isLast,
+		}, nil
 	}
 	snap, err := targetStore.ReadSnapshot()
 	if err != nil {
-		return nil, err
+		if errors.Is(err, vault.ErrVaultDeleted) {
+			return nil, err
+		}
+		return &ProfileDeletePolicy{
+			ProfileID:     prof.ID,
+			ProfileName:   prof.Name,
+			Initialized:   true,
+			Corrupted:     true,
+			CorruptReason: err.Error(),
+			IsLastProfile: isLast,
+		}, nil
 	}
 	return &ProfileDeletePolicy{
+		ProfileID:         prof.ID,
+		ProfileName:       prof.Name,
 		Initialized:       true,
 		HighSecurityPerOp: snap.State.Settings.HighSecurityPerOp,
 		HasHardwareSlots:  len(snap.State.HardwareSlots) > 0,
+		IsLastProfile:     isLast,
 	}, nil
+}
+
+func (s *Service) selectProfileIfUnchanged(expectedGen uint64, id string) {
+	prof, err := s.profiles.Resolve(id)
+	if err != nil {
+		return
+	}
+	vdir, err := s.profiles.VaultDir(prof.ID)
+	if err != nil {
+		return
+	}
+	store, err := vault.NewStore(prof.ID, vdir)
+	if err != nil {
+		return
+	}
+	snap, snapErr := store.ReadSnapshot()
+	installed := false
+	s.mu.Lock()
+	if s.sessionGen == expectedGen && s.activeProfile == nil {
+		cp := *prof
+		s.activeProfile = &cp
+		s.activeStore = store
+		if snapErr == nil {
+			idxCopy := snap.Index
+			s.index = &idxCopy
+		}
+		installed = true
+	}
+	s.mu.Unlock()
+	if installed {
+		s.sweepStaleIntentSnapshots()
+	}
 }
 
 func (s *Service) DeleteProfile(ctx context.Context, idOrName string, authOpts DeleteProfileAuth) (*vault.VaultProfile, error) {
@@ -306,111 +407,212 @@ func (s *Service) DeleteProfile(ctx context.Context, idOrName string, authOpts D
 	if err != nil {
 		return nil, err
 	}
+	if err := targetStore.CheckNotDeleted(); err != nil {
+		return nil, err
+	}
 
-	initialized := targetStore.Initialized()
+	initialized := targetStore.Initialized() || hasCorruptVaultArtifacts(vdir)
+	authMode := "uninitialized"
+	authProfileName := prof.Name
+	var authCommitSeq uint64
+	var authKeyEpoch uint64
+	var authHighSec bool
 	account := ""
 	highSec := false
+	corrupted := false
+	corruptReason := ""
+	delIntent := ""
+	delIntentDisplay := ""
+	var hwSlotsToCleanup []hwunlock.HardwareSlot
 	if initialized {
-		snap, err := targetStore.ReadSnapshot()
-		if err != nil {
-			return nil, err
-		}
-		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		account = snap.State.Username
-		highSec = snap.State.Settings.HighSecurityPerOp
-		delIntent := formatOpIntent("Delete vault profile", prof.Name, "", "")
-		delIntentDisplay := "session_cached"
-		if highSec {
-			if !authOpts.UseHardware && strings.TrimSpace(authOpts.HardwareSlotID) == "" {
-				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwunlock.ErrHighSecTierRequired.Error()})
-				return nil, hwunlock.ErrHighSecTierRequired
+		snap, snapErr := targetStore.ReadSnapshot()
+		if snapErr != nil {
+			if errors.Is(snapErr, vault.ErrVaultDeleted) {
+				return nil, snapErr
 			}
-			tok := s.beginIntent(delIntent)
-			hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, delIntent, true)
-			s.endIntent(tok)
-			if hwErr != nil {
-				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwErr.Error()})
-				return nil, hwErr
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			if hwRes.UsedHardwareSlot != nil {
-				delIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
-			} else {
-				delIntentDisplay = s.intentDisplayForKind("", false)
+			// Corrupted vault path: ONLY permitted when ReadSnapshot genuinely failed.
+			confirm := strings.TrimSpace(authOpts.ConfirmCorruptName)
+			if confirm == "" || confirm != prof.Name {
+				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{
+					"name":           prof.Name,
+					"corrupted":      "true",
+					"corrupt_reason": snapErr.Error(),
+					"error":          "corrupt vault deletion confirmation name mismatch",
+				})
+				return nil, fmt.Errorf("vault profile %q is corrupted (%w); confirm deletion by providing the exact profile name %q", prof.Name, snapErr, prof.Name)
 			}
-			crypto.ZeroBytes(hwRes.RootKey)
-			hwRes.RootKey = nil
-			hwRes.Payload = nil
-		} else if authOpts.UseHardware {
-			tok := s.beginIntent(delIntent)
-			hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, delIntent, false)
-			s.endIntent(tok)
-			if hwErr != nil {
-				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwErr.Error()})
-				return nil, hwErr
-			}
-			if hwRes.UsedHardwareSlot != nil {
-				delIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
-			} else {
-				delIntentDisplay = s.intentDisplayForKind("", false)
-			}
-			crypto.ZeroBytes(hwRes.RootKey)
-			hwRes.RootKey = nil
-			hwRes.Payload = nil
+			authMode = "corrupted"
+			corrupted = true
+			corruptReason = snapErr.Error()
 		} else {
-			if authOpts.Password == "" {
-				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": "master password required"})
-				return nil, fmt.Errorf("master password is required to delete initialized vault: %w", vault.ErrInvalidCredentials)
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			aad := crypto.BuildAAD("mygogpg", "v1", "slot", prof.ID, "password", strconv.FormatUint(snap.State.KeyEpoch, 10))
-			rk, uErr := crypto.UnwrapKeyWithAAD(authOpts.Password, snap.State.PasswordSlot, aad)
-			if uErr != nil {
-				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": vault.ErrInvalidCredentials.Error()})
-				return nil, vault.ErrInvalidCredentials
+			authMode = "healthy"
+			authCommitSeq = snap.Pointer.CommitSeq
+			authKeyEpoch = snap.State.KeyEpoch
+			authHighSec = snap.State.Settings.HighSecurityPerOp
+			account = snap.State.Username
+			highSec = snap.State.Settings.HighSecurityPerOp
+			delIntent = formatOpIntent("Delete vault profile", prof.Name, "", "")
+			delIntentDisplay = "session_cached"
+			hwRequested := authOpts.UseHardware || strings.TrimSpace(authOpts.HardwareSlotID) != ""
+			// SECURITY CRITICAL: Never allow ConfirmCorruptName to bypass auth on a healthy vault.
+			if highSec {
+				if !hwRequested {
+					s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwunlock.ErrHighSecTierRequired.Error()})
+					return nil, hwunlock.ErrHighSecTierRequired
+				}
+				tok := s.beginIntent(delIntent)
+				hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, delIntent, true)
+				s.endIntent(tok)
+				if hwErr != nil {
+					s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwErr.Error()})
+					return nil, hwErr
+				}
+				if hwRes.UsedHardwareSlot != nil {
+					delIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
+				} else {
+					delIntentDisplay = s.intentDisplayForKind("", false)
+				}
+				crypto.ZeroBytes(hwRes.RootKey)
+				hwRes.RootKey = nil
+				hwRes.Payload = nil
+			} else if hwRequested {
+				tok := s.beginIntent(delIntent)
+				hwRes, hwErr := targetStore.UnlockWithHardware(ctx, s.hwRegistry, authOpts.HardwareSlotID, delIntent, false)
+				s.endIntent(tok)
+				if hwErr != nil {
+					s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "intent": delIntent, "error": hwErr.Error()})
+					return nil, hwErr
+				}
+				if hwRes.UsedHardwareSlot != nil {
+					delIntentDisplay = s.intentDisplayForKind(hwRes.UsedHardwareSlot.Kind, true)
+				} else {
+					delIntentDisplay = s.intentDisplayForKind("", false)
+				}
+				crypto.ZeroBytes(hwRes.RootKey)
+				hwRes.RootKey = nil
+				hwRes.Payload = nil
+			} else {
+				if authOpts.Password == "" {
+					s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": "master password required"})
+					return nil, fmt.Errorf("master password is required to delete initialized vault: %w", vault.ErrInvalidCredentials)
+				}
+				aad := crypto.BuildAAD("mygogpg", "v1", "slot", prof.ID, "password", strconv.FormatUint(snap.State.KeyEpoch, 10))
+				rk, uErr := crypto.UnwrapKeyWithAAD(authOpts.Password, snap.State.PasswordSlot, aad)
+				if uErr != nil {
+					s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": vault.ErrInvalidCredentials.Error()})
+					return nil, vault.ErrInvalidCredentials
+				}
+				_, _, decErr := targetStore.DecryptPayload(rk)
+				crypto.ZeroBytes(rk)
+				if decErr != nil {
+					s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": decErr.Error()})
+					return nil, decErr
+				}
 			}
-			_, _, decErr := targetStore.DecryptPayload(rk)
-			crypto.ZeroBytes(rk)
-			if decErr != nil {
-				s.auditLog(targetStore, account, "profile.delete", "error", map[string]string{"name": prof.Name, "error": decErr.Error()})
-				return nil, decErr
-			}
+			hwSlotsToCleanup = snap.State.HardwareSlots
 		}
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if len(snap.State.HardwareSlots) > 0 {
-			_ = vault.CleanupHardwareSlots(ctx, s.hwRegistry, snap.State.HardwareSlots)
-		}
-		_ = audit.New(filepath.Join(s.profiles.DataDir(), "profiles-audit.log")).Append(
-			prof.ID, account, "profile.delete", "ok",
-			map[string]string{
-				"name":           prof.Name,
-				"initialized":    fmt.Sprintf("%t", initialized),
-				"high_sec":       fmt.Sprintf("%t", highSec),
-				"intent":         delIntent,
-				"intent_display": delIntentDisplay,
-			},
-		)
-	} else {
-		_ = audit.New(filepath.Join(s.profiles.DataDir(), "profiles-audit.log")).Append(
-			prof.ID, account, "profile.delete", "ok",
-			map[string]string{
-				"name":        prof.Name,
-				"initialized": "false",
-				"high_sec":    "false",
-			},
-		)
 	}
 
 	s.mu.Lock()
-	if s.activeProfile != nil && s.activeProfile.ID == prof.ID {
+	wasActive := s.activeProfile != nil && s.activeProfile.ID == prof.ID
+	var delGen uint64
+	if wasActive {
 		s.lockLocked()
 		s.activeProfile = nil
 		s.activeStore = nil
+		delGen = s.sessionGen
 	}
 	s.mu.Unlock()
-	return s.profiles.Delete(prof.ID)
+
+	removed, delErr := s.profiles.DeleteChecked(prof.ID, func(target vault.VaultProfile, lockedVDir string) error {
+		switch authMode {
+		case "uninitialized":
+			if targetStore.Initialized() || hasCorruptVaultArtifacts(lockedVDir) {
+				return fmt.Errorf("vault was initialized concurrently during deletion; please retry: %w", vault.ErrConflict)
+			}
+		case "corrupted":
+			if target.Name != authProfileName {
+				return fmt.Errorf("vault state changed during deletion; please retry: %w", vault.ErrConflict)
+			}
+			if _, rErr := targetStore.ReadSnapshotAlreadyLocked(); rErr == nil || errors.Is(rErr, vault.ErrVaultDeleted) {
+				return fmt.Errorf("vault state changed during deletion; please retry: %w", vault.ErrConflict)
+			}
+		case "healthy":
+			latest, rErr := targetStore.ReadSnapshotAlreadyLocked()
+			if rErr != nil {
+				return fmt.Errorf("vault state or security policy changed during deletion; please retry: %w", vault.ErrConflict)
+			}
+			if latest.Pointer.CommitSeq != authCommitSeq ||
+				latest.State.KeyEpoch != authKeyEpoch ||
+				latest.State.Settings.HighSecurityPerOp != authHighSec {
+				return fmt.Errorf("vault state or security policy changed during deletion; please retry: %w", vault.ErrConflict)
+			}
+		}
+		return nil
+	})
+	if removed != nil {
+		var hwCleanupWarnings []string
+		if len(hwSlotsToCleanup) > 0 {
+			hwCleanupWarnings = vault.CleanupHardwareSlots(ctx, s.hwRegistry, hwSlotsToCleanup)
+		}
+		details := map[string]string{
+			"name":        prof.Name,
+			"initialized": fmt.Sprintf("%t", initialized),
+			"high_sec":    fmt.Sprintf("%t", highSec),
+		}
+		if corrupted {
+			details["corrupted"] = "true"
+			details["corrupt_reason"] = corruptReason
+		} else if initialized {
+			details["intent"] = delIntent
+			details["intent_display"] = delIntentDisplay
+		}
+		if delErr != nil {
+			details["cleanup_warning"] = delErr.Error()
+		}
+		if len(hwCleanupWarnings) > 0 {
+			details["hw_cleanup_warning"] = strings.Join(hwCleanupWarnings, "; ")
+		}
+		_ = audit.New(filepath.Join(s.profiles.DataDir(), "profiles-audit.log")).Append(
+			prof.ID, account, "profile.delete", "ok", details,
+		)
+	} else if delErr != nil {
+		errDetails := map[string]string{
+			"name":        prof.Name,
+			"initialized": fmt.Sprintf("%t", initialized),
+			"high_sec":    fmt.Sprintf("%t", highSec),
+			"error":       delErr.Error(),
+		}
+		if corrupted {
+			errDetails["corrupted"] = "true"
+			errDetails["corrupt_reason"] = corruptReason
+		} else if initialized {
+			errDetails["intent"] = delIntent
+			errDetails["intent_display"] = delIntentDisplay
+		}
+		_ = audit.New(filepath.Join(s.profiles.DataDir(), "profiles-audit.log")).Append(
+			prof.ID, account, "profile.delete", "error", errDetails,
+		)
+	}
+	if wasActive {
+		if removed != nil {
+			if nextProf, rErr := s.profiles.Resolve(""); rErr == nil && nextProf != nil {
+				s.selectProfileIfUnchanged(delGen, nextProf.ID)
+			}
+		} else if delErr != nil {
+			s.selectProfileIfUnchanged(delGen, prof.ID)
+		}
+	}
+	return removed, delErr
 }
 
 func (s *Service) SelectProfile(idOrName string) error {
@@ -530,6 +732,7 @@ func (s *Service) Status() (*Status, error) {
 						s.rootKey = nil
 					}
 					s.highSecMode = true
+					s.highSecSlotID = validHighSecSlotID(snap, s.highSecSlotID)
 					st.RootKeyCachedInRAM = false
 				} else if s.highSecMode && !s.unlocked {
 					s.highSecMode = false
@@ -722,6 +925,18 @@ func (s *Service) withSensitiveSessionEx(ctx context.Context, promptReason strin
 	return s.withSensitiveSessionPrepared(ctx, promptReason, nil, fn)
 }
 
+func validHighSecSlotID(snap *vault.Snapshot, cached string) string {
+	if cached == "" || snap == nil {
+		return ""
+	}
+	for _, sl := range snap.State.HardwareSlots {
+		if sl.SlotID == cached && sl.TrustTier == hwunlock.TrustTierHardware {
+			return cached
+		}
+	}
+	return ""
+}
+
 func (s *Service) withSensitiveSessionPrepared(ctx context.Context, promptReason string, prepareHighSec highSecPreparer, fn func(store *vault.Store, rootKey []byte, snap *vault.Snapshot, payload *vault.VaultPayload, meta SessionMeta) error) error {
 	s.mu.Lock()
 	if !s.unlocked || s.activeStore == nil {
@@ -777,6 +992,8 @@ func (s *Service) withSensitiveSessionPrepared(ctx context.Context, promptReason
 			crypto.ZeroBytes(s.rootKey)
 			s.rootKey = nil
 			s.highSecMode = true
+			s.highSecSlotID = validHighSecSlotID(snap, s.highSecSlotID)
+			hwSlotID = s.highSecSlotID
 		}
 		s.mu.Unlock()
 		if ctx != nil && ctx.Err() != nil {
@@ -813,6 +1030,23 @@ func (s *Service) withSensitiveSessionPrepared(ctx context.Context, promptReason
 		}
 		if promptReason == "" {
 			promptReason = "Authorize sensitive mygo-gpg operation"
+		}
+		if hwSlotID != "" {
+			curSnap := snap
+			if curSnap == nil {
+				if rs, sErr := store.ReadSnapshot(); sErr == nil {
+					curSnap = rs
+				}
+			}
+			if curSnap != nil && validHighSecSlotID(curSnap, hwSlotID) == "" {
+				origSlotID := hwSlotID
+				hwSlotID = ""
+				s.mu.Lock()
+				if s.sessionGen == gen && s.activeStore == store && s.highSecSlotID == origSlotID {
+					s.highSecSlotID = ""
+				}
+				s.mu.Unlock()
+			}
 		}
 		meta.Intent = promptReason
 		tok := s.beginIntent(promptReason)
@@ -866,6 +1100,7 @@ func (s *Service) withSensitiveSessionPrepared(ctx context.Context, promptReason
 				crypto.ZeroBytes(s.rootKey)
 				s.rootKey = nil
 				s.highSecMode = true
+				s.highSecSlotID = validHighSecSlotID(latest, s.highSecSlotID)
 			} else if s.highSecMode && !latest.State.Settings.HighSecurityPerOp {
 				// Bidirectional sync when HighSecurityPerOp is explicitly disabled via hardware-authorized UpdateSettings.
 				s.highSecMode = false
@@ -905,6 +1140,15 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	pwIntent := formatOpIntent(verb, "", "", "")
 	pwIntentDisplay := "session_cached"
 	if snap, sErr := store.ReadSnapshot(); sErr == nil && snap.State.Settings.HighSecurityPerOp {
+		if hwSlotID != "" && validHighSecSlotID(snap, hwSlotID) == "" {
+			origSlotID := hwSlotID
+			hwSlotID = ""
+			s.mu.Lock()
+			if s.sessionGen == gen && s.activeStore == store && s.highSecSlotID == origSlotID {
+				s.highSecSlotID = ""
+			}
+			s.mu.Unlock()
+		}
 		pwIntent = formatOpIntent(verb, snap.State.Username, "", "")
 		tok := s.beginIntent(pwIntent)
 		hwRes, hwErr := store.UnlockWithHardware(ctx, s.hwRegistry, hwSlotID, pwIntent, true)
@@ -945,11 +1189,13 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 			crypto.ZeroBytes(s.rootKey)
 			s.rootKey = nil
 			s.highSecMode = true
+			s.highSecSlotID = validHighSecSlotID(snap, s.highSecSlotID)
 		} else {
 			crypto.ZeroBytes(s.rootKey)
 			s.rootKey = make([]byte, len(freshRoot))
 			copy(s.rootKey, freshRoot)
 			s.highSecMode = false
+			s.highSecSlotID = ""
 		}
 	}
 	s.mu.Unlock()
@@ -1433,6 +1679,15 @@ func (s *Service) ExportBackup(ctx context.Context, opts backup.ExportOptions) (
 	if snapErr == nil {
 		account = snap.State.Username
 		highSec = snap.State.Settings.HighSecurityPerOp
+		if hwSlotID != "" && validHighSecSlotID(snap, hwSlotID) == "" {
+			origSlotID := hwSlotID
+			hwSlotID = ""
+			s.mu.Lock()
+			if s.activeStore == store && s.highSecSlotID == origSlotID {
+				s.highSecSlotID = ""
+			}
+			s.mu.Unlock()
+		}
 	}
 
 	exportIntent := formatOpIntent("Export encrypted vault backup", filepath.Base(opts.OutputPath), "", "")

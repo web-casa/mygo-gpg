@@ -431,7 +431,7 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 					if p.ID == idx.DefaultVaultID {
 						mark = "*"
 					}
-					writef(w, "%s %-20s  %s  (%s/%s)\n", mark, p.Name, p.ID, p.Icon, p.Color)
+					writef(w, "%s %-20s  %s  (%s/%s)\n", mark, pgp.SanitizeUIDDisplay(p.Name), p.ID, pgp.SanitizeUIDDisplay(p.Icon), pgp.SanitizeUIDDisplay(p.Color))
 				}
 			})
 		},
@@ -509,8 +509,8 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 	})
 
 	{
-		var confirmDelete, useHardware bool
-		var passwordFile string
+		var confirmDelete, useHardware, forceCorrupt bool
+		var passwordFile, hardwareSlot string
 		deleteCmd := &cobra.Command{
 			Use:   "delete <id-or-name>",
 			Short: "Permanently delete a Vault profile and its data",
@@ -519,8 +519,10 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 				if !confirmDelete {
 					return rc.emitFail(nil, errors.New("pass --yes to confirm permanent vault profile deletion"), nil)
 				}
-				if useHardware && strings.TrimSpace(passwordFile) != "" {
-					return rc.emitFail(nil, errors.New("--hardware and --password-file are mutually exclusive"), nil)
+				slotID := strings.TrimSpace(hardwareSlot)
+				hwRequested := useHardware || slotID != ""
+				if hwRequested && strings.TrimSpace(passwordFile) != "" {
+					return rc.emitFail(nil, errors.New("--hardware/--slot and --password-file are mutually exclusive"), nil)
 				}
 				svc, err := rc.openService()
 				if err != nil {
@@ -531,14 +533,27 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 					return rc.emitFail(nil, err, nil)
 				}
 				var authOpts app.DeleteProfileAuth
-				if policy.Initialized {
+				if forceCorrupt {
+					if !policy.Corrupted {
+						return rc.emitFail(nil, errors.New("--force-corrupt is only allowed for a genuinely corrupted/unreadable vault profile"), nil)
+					}
+					if hwRequested || strings.TrimSpace(passwordFile) != "" {
+						return rc.emitFail(nil, errors.New("--force-corrupt cannot be combined with --hardware, --slot, or --password-file"), nil)
+					}
+					authOpts.ConfirmCorruptName = policy.ProfileName
+				} else if policy.Initialized {
+					if policy.Corrupted {
+						return rc.emitFail(nil, fmt.Errorf("vault profile %q appears corrupted (%s); pass --yes --force-corrupt to force-delete it", policy.ProfileName, policy.CorruptReason), nil)
+					}
 					if policy.HighSecurityPerOp {
 						if strings.TrimSpace(passwordFile) != "" {
 							return rc.emitFail(nil, errors.New("High-Security vault deletion requires hardware confirmation; --password-file cannot be used"), nil)
 						}
 						authOpts.UseHardware = true
-					} else if useHardware {
+						authOpts.HardwareSlotID = slotID
+					} else if hwRequested {
 						authOpts.UseHardware = true
+						authOpts.HardwareSlotID = slotID
 					} else if strings.TrimSpace(passwordFile) != "" {
 						raw, err := app.ReadRestrictedSecretFile(passwordFile, 4096)
 						if err != nil {
@@ -554,7 +569,7 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 						authOpts.Password = pw
 					}
 				}
-				prof, err := svc.DeleteProfile(cmd.Context(), args[0], authOpts)
+				prof, err := svc.DeleteProfile(cmd.Context(), policy.ProfileID, authOpts)
 				if err != nil {
 					return rc.emitFail(nil, err, nil)
 				}
@@ -566,6 +581,8 @@ func (rc *rootContext) newProfileCmd() *cobra.Command {
 		deleteCmd.Flags().BoolVar(&confirmDelete, "yes", false, "Confirm deletion")
 		deleteCmd.Flags().StringVar(&passwordFile, "password-file", "", "0600 file containing the vault master password (required for non-interactive deletion of initialized vaults)")
 		deleteCmd.Flags().BoolVar(&useHardware, "hardware", false, "Confirm deletion using an enrolled hardware unlock device")
+		deleteCmd.Flags().StringVar(&hardwareSlot, "slot", "", "Optional hardware slot ID or label (--hardware)")
+		deleteCmd.Flags().BoolVar(&forceCorrupt, "force-corrupt", false, "Force-delete a genuinely corrupted/unreadable vault profile (requires --yes; rejected on healthy vaults)")
 		profileCmd.AddCommand(deleteCmd)
 	}
 
@@ -600,11 +617,11 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			return rc.emitOK(resp, func(w io.Writer) {
 				writef(w, "Data Dir:    %s\n", st.DataDir)
 				if st.Profile != nil {
-					writef(w, "Profile:     %s (%s)\n", st.Profile.Name, st.Profile.ID)
+					writef(w, "Profile:     %s (%s)\n", pgp.SanitizeUIDDisplay(st.Profile.Name), st.Profile.ID)
 				}
 				writef(w, "Initialized: %t\n", st.Initialized)
 				if st.Index != nil {
-					writef(w, "Account:     %s (epoch=%d, seq=%d)\n", st.Index.Username, st.Index.KeyEpoch, st.Index.CommitSeq)
+					writef(w, "Account:     %s (epoch=%d, seq=%d)\n", pgp.SanitizeUIDDisplay(st.Index.Username), st.Index.KeyEpoch, st.Index.CommitSeq)
 					writef(w, "Keys:        %d (default=%s)\n", len(st.Index.Keys), st.Index.DefaultSigningKey)
 					writef(w, "HW Slots:    %d (high-sec per-op=%t, allow_hardware_recovery=%t)\n", len(st.Index.HardwareSlots), st.Index.Settings.HighSecurityPerOp, !st.Index.Settings.DisableHardwareRecovery)
 					writef(w, "Recovery:    %d unused codes, offline hint=%s\n", st.Index.UnusedRecoveryCodes, st.Index.RecoveryKeyHint)
@@ -901,6 +918,7 @@ func (rc *rootContext) newVaultCmd() *cobra.Command {
 			if err != nil {
 				return rc.emitFail(nil, err, nil)
 			}
+			defer pending.Zeroize()
 			writef(rc.errOut, "New TOTP Secret: %s\nProvision URL: %s\n", pending.Secret, pending.ProvisionURL)
 			code, err := prompt.ReadLineContext(cmd.Context(), "Enter 6-digit code from authenticator to confirm")
 			if err != nil {

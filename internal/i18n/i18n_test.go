@@ -287,11 +287,11 @@ func TestNormalizeAndDetectOSLocale(t *testing.T) {
 		t.Errorf("DetectOSLocale(en-GB) with ZH env = %q, want en-US", got)
 	}
 
-	// Env var precedence: LC_ALL > LC_MESSAGES > LANG > LANGUAGE > fallback LangEN.
+	// Env var precedence: GNU LANGUAGE (when base locale is not C/POSIX) > LC_ALL > LC_MESSAGES > LANG > fallback LangEN.
+	t.Setenv("LANGUAGE", "")
 	t.Setenv("LC_ALL", "zh_CN.UTF-8")
 	t.Setenv("LC_MESSAGES", "en_US.UTF-8")
 	t.Setenv("LANG", "en_US.UTF-8")
-	t.Setenv("LANGUAGE", "en_US")
 	if got := DetectOSLocale(""); got != LangZH {
 		t.Errorf("LC_ALL priority failed: got %q, want zh-CN", got)
 	}
@@ -306,6 +306,48 @@ func TestNormalizeAndDetectOSLocale(t *testing.T) {
 	t.Setenv("LANG", "zh_SG.UTF-8")
 	if got := DetectOSLocale(""); got != LangZH {
 		t.Errorf("LANG priority failed: got %q, want zh-CN", got)
+	}
+
+	// GNU LANGUAGE priority over non-C/POSIX locales.
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANG", "en_US.UTF-8")
+	t.Setenv("LANGUAGE", "zh_CN:en")
+	if got := DetectOSLocale(""); got != LangZH {
+		t.Errorf("LANG=en_US.UTF-8 LANGUAGE=zh_CN:en failed: got %q, want zh-CN", got)
+	}
+
+	t.Setenv("LANG", "zh_CN.UTF-8")
+	t.Setenv("LANGUAGE", "en_US:zh_CN")
+	if got := DetectOSLocale(""); got != LangEN {
+		t.Errorf("LANG=zh_CN.UTF-8 LANGUAGE=en_US:zh_CN failed: got %q, want en-US", got)
+	}
+
+	t.Setenv("LANG", "en_US.UTF-8")
+	t.Setenv("LANGUAGE", "fr_FR:zh_TW:en")
+	if got := DetectOSLocale(""); got != LangZH {
+		t.Errorf("LANGUAGE unsupported prefix skip failed: got %q, want zh-CN", got)
+	}
+
+	// GNU gettext ignores LANGUAGE when base locale is C or POSIX.
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LANG", "en_US.UTF-8")
+	t.Setenv("LANGUAGE", "zh_CN")
+	if got := DetectOSLocale(""); got != LangEN {
+		t.Errorf("LC_ALL=C LANGUAGE=zh_CN failed: got %q, want en-US", got)
+	}
+
+	t.Setenv("LC_ALL", "POSIX")
+	t.Setenv("LANGUAGE", "zh_CN")
+	if got := DetectOSLocale(""); got != LangEN {
+		t.Errorf("LC_ALL=POSIX LANGUAGE=zh_CN failed: got %q, want en-US", got)
+	}
+
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LANG", "C")
+	t.Setenv("LANGUAGE", "zh_CN")
+	if got := DetectOSLocale(""); got != LangEN {
+		t.Errorf("LANG=C LANGUAGE=zh_CN failed: got %q, want en-US", got)
 	}
 
 	t.Setenv("LANG", "")

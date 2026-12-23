@@ -115,70 +115,96 @@ func (a *App) renderSidebar(vibrant mui.Reader[bool]) {
 
 	// Multi-Vault Profile Switcher card at top of sidebar.
 	mui.Column().Style(s.Padding(0, 12, 10, 12), s.Gap(6), s.NoShrink(true)).Children(func() {
-		mui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			mui.Watch(a.activeProfileID.Get, func(newID, prevID string) {
-				if newID == "" || newID == prevID {
-					return
-				}
+		mui.Watch(a.activeProfileID.Get, func(newID, prevID string) {
+			if newID == "" || newID == prevID {
+				return
+			}
+			if st := a.status.Peek(); st != nil && st.Profile != nil && st.Profile.ID == newID {
+				return
+			}
+			a.postUI(func() {
 				if st := a.status.Peek(); st != nil && st.Profile != nil && st.Profile.ID == newID {
 					return
 				}
-				a.postUI(func() {
-					if st := a.status.Peek(); st != nil && st.Profile != nil && st.Profile.ID == newID {
-						return
-					}
-					if err := a.SwitchProfile(newID); err != nil {
-						a.toastError(err)
-					}
-				})
+				if err := a.SwitchProfile(newID); err != nil {
+					a.toastError(err)
+				}
 			})
+		})
 
-			profOpts := mui.NewMemoFunc(func() []string {
-				p := a.profiles.Get()
-				if p == nil || len(p.Profiles) == 0 {
-					return nil
-				}
-				ids := make([]string, 0, len(p.Profiles))
-				for _, item := range p.Profiles {
-					ids = append(ids, item.ID)
-				}
-				return ids
-			}, nil)
+		profOpts := mui.NewMemoFunc(func() []string {
+			p := a.profiles.Get()
+			if p == nil || len(p.Profiles) == 0 {
+				return nil
+			}
+			ids := make([]string, 0, len(p.Profiles))
+			for _, item := range p.Profiles {
+				ids = append(ids, item.ID)
+			}
+			return ids
+		}, nil)
 
-			mui.Show(func() bool {
-				p := a.profiles.Get()
-				return p != nil && len(p.Profiles) > 0 && a.activeProfileID.Get() != ""
-			}, func() {
-				mui.SelectNamed(a.activeProfileID, profOpts, func(id string) string {
-					if p := a.profiles.Get(); p != nil {
-						for _, item := range p.Profiles {
-							if item.ID == id {
-								return item.Name
-							}
+		hasActiveProfile := func() bool {
+			p := a.profiles.Get()
+			return p != nil && len(p.Profiles) > 0 && a.activeProfileID.Get() != ""
+		}
+
+		// Row 1: full-width Profile dropdown so long vault names are never squeezed.
+		mui.Show(hasActiveProfile, func() {
+			mui.SelectNamed(a.activeProfileID, profOpts, func(id string) string {
+				if p := a.profiles.Get(); p != nil {
+					for _, item := range p.Profiles {
+						if item.ID == id {
+							return item.Name
 						}
 					}
-					return id
-				}).Disabled(a.busy).Label(a.tr("sidebar.profiles")).Style(s.Grow(1), s.MinWidth(0))
-			}, func() {
-				mui.Row().Style(
-					s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6),
-					s.Padding(6, 10), s.Radius(7),
-					s.Background(s.Palette.Surface),
-					s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-				).Children(func() {
-					mui.Icon(lucide.Shield()).Style(stIcon16, s.TextColor(s.Palette.TextMuted))
-					mui.Text(a.tr("sidebar.default_profile")).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-				})
+				}
+				return id
+			}).Disabled(a.busy).Label(a.tr("sidebar.profiles")).Style(s.Width(s.Fill), s.MinWidth(0))
+		}, func() {
+			mui.Row().Style(
+				s.Width(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(6),
+				s.Padding(6, 10), s.Radius(7),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+			).Children(func() {
+				mui.Icon(lucide.Shield()).Style(stIcon16, s.TextColor(s.Palette.TextMuted))
+				mui.Text(a.tr("sidebar.default_profile")).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 			})
+		})
 
+		// Row 2: compact vault management action row.
+		mui.Row().Style(s.Gap(6), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			mui.Button("").Label(a.tr("sidebar.new_profile")).Tooltip(a.tr("sidebar.new_profile")).
 				Disabled(a.busy).
-				Style(s.Padding(6, 8)).
-				OnClick(func() {
-					a.modalProfileTargetID.Set("")
-					a.modalProfileMode.Set("create")
-				}).
-				Children(func() { mui.Icon(lucide.Plus()).Style(stIcon16) })
+				Style(s.Grow(1), s.MinWidth(0), s.Padding(4, 8), s.Gap(4), s.FontSize(11)).
+				OnClick(func() { a.openCreateProfileModal() }).
+				Children(func() {
+					mui.Icon(lucide.Plus()).Style(stIcon16)
+					mui.Text(a.tr("sidebar.new_profile")).Style(s.FontSize(11), s.FontWeight(s.Medium), s.SingleLine(true))
+				})
+
+			mui.Show(hasActiveProfile, func() {
+				mui.Button("").Label(a.tr("sidebar.rename_profile")).Tooltip(a.tr("sidebar.rename_profile")).
+					Disabled(a.busy).
+					Style(s.Padding(5, 7), s.NoShrink(true)).
+					OnClick(func() {
+						if id, name := a.activeProfileInfo(); id != "" {
+							a.openRenameProfileModal(id, name)
+						}
+					}).
+					Children(func() { mui.Icon(lucide.Pencil()).Style(stIcon16) })
+
+				mui.Button("").Label(a.tr("sidebar.delete_profile")).Tooltip(a.tr("sidebar.delete_profile")).
+					Disabled(a.busy).
+					Style(s.Padding(5, 7), s.NoShrink(true), stDangerBtn).
+					OnClick(func() {
+						if id, name := a.activeProfileInfo(); id != "" {
+							a.openDeleteProfileModal(id, name)
+						}
+					}).
+					Children(func() { mui.Icon(lucide.Trash2()).Style(stIcon16) })
+			})
 		})
 	})
 
@@ -398,6 +424,8 @@ func (a *App) renderCommandPalette() {
 		l := a.lang.Get()
 		st := a.status.Get()
 		unlocked := st != nil && st.Unlocked
+		pIdx := a.profiles.Get()
+		hasActiveProfile := pIdx != nil && len(pIdx.Profiles) > 0 && a.activeProfileID.Get() != ""
 		return []command.Item{
 			{ID: "nav:overview", Title: i18n.T(l, "nav.overview"), Keywords: "home unlock dashboard vault", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key1}},
 			{ID: "nav:keys", Title: i18n.T(l, "nav.keys"), Keywords: "gpg pgp subkey fingerprint wkd", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key2}},
@@ -405,6 +433,9 @@ func (a *App) renderCommandPalette() {
 			{ID: "nav:packages", Title: i18n.T(l, "nav.packages"), Keywords: "rpm repomd deb apt repository sign", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key4}},
 			{ID: "nav:backup", Title: i18n.T(l, "nav.backup"), Keywords: "export restore mygogpg gpgvault migrate totp recovery", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key5}},
 			{ID: "nav:audit", Title: i18n.T(l, "nav.audit"), Keywords: "audit log settings profile high security hardware", Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.Key6}},
+			{ID: "act:profile_new", Title: i18n.T(l, "cmd.profile_new"), Keywords: "vault profile create new add"},
+			{ID: "act:profile_rename", Title: i18n.T(l, "cmd.profile_rename"), Keywords: "vault profile rename edit name", Disabled: !hasActiveProfile},
+			{ID: "act:profile_delete", Title: i18n.T(l, "cmd.profile_delete"), Keywords: "vault profile delete remove destroy", Disabled: !hasActiveProfile},
 			{ID: "act:lock", Title: i18n.T(l, "cmd.lock"), Keywords: "lock zeroize", Disabled: !unlocked, Shortcut: command.Shortcut{Mods: mui.Cmd, Key: mui.KeyL}},
 			{ID: "act:genkey", Title: i18n.T(l, "cmd.generate_key"), Keywords: "ed25519 rsa keygen", Disabled: !unlocked},
 			{ID: "act:importkey", Title: i18n.T(l, "cmd.import_key"), Keywords: "import asc gpg", Disabled: !unlocked},
@@ -429,6 +460,16 @@ func (a *App) renderCommandPalette() {
 			a.route.Set("backup")
 		case "nav:audit":
 			a.route.Set("audit")
+		case "act:profile_new":
+			a.openCreateProfileModal()
+		case "act:profile_rename":
+			if id, name := a.activeProfileInfo(); id != "" {
+				a.openRenameProfileModal(id, name)
+			}
+		case "act:profile_delete":
+			if id, name := a.activeProfileInfo(); id != "" {
+				a.openDeleteProfileModal(id, name)
+			}
 		case "act:lock":
 			a.LockNow()
 		case "act:genkey":

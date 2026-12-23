@@ -105,6 +105,13 @@ If these secrets are not yet configured, `release.yml` automatically falls back 
 ## CLI Overview
 
 ```bash
+# Manage multiple Vault profiles (create, rename, switch default, delete with password / hardware / corrupt cleanup)
+mygo-gpg-cli profile list
+mygo-gpg-cli profile create "Work Release" --default
+mygo-gpg-cli profile rename "Work Release" "Prod Signing"
+mygo-gpg-cli profile delete "Prod Signing" --yes --hardware
+mygo-gpg-cli profile delete "Broken Vault" --yes --force-corrupt
+
 # Initialize vault & manage keys (v4 and v6/PQC)
 mygo-gpg-cli vault init --username admin
 mygo-gpg-cli key generate --name "Release" --email "release@example.com" --preset ed25519

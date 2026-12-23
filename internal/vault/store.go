@@ -510,15 +510,32 @@ func (s *Store) Init(opts InitOptions) (*InitResult, error) {
 	return result, err
 }
 
+// CheckNotDeleted verifies that the vault has not been tombstoned as deleted (including empty
+// uninitialized directories). It holds the vault lock without creating any vault data files.
+func (s *Store) CheckNotDeleted() error {
+	return s.WithLock(func() error { return nil })
+}
+
 // ReadSnapshot loads and verifies the CURRENT immutable generation (manifest + SHA-256 digests).
 func (s *Store) ReadSnapshot() (*Snapshot, error) {
 	var snap *Snapshot
 	err := s.WithLock(func() error {
 		var err error
-		snap, err = s.readSnapshotUnlocked()
+		snap, err = s.ReadSnapshotAlreadyLocked()
 		return err
 	})
 	return snap, err
+}
+
+// ReadSnapshotAlreadyLocked performs the same tombstone check and snapshot verification as
+// ReadSnapshot for callers that ALREADY hold locks/<id>.lock (such as ProfileStore.DeleteChecked).
+func (s *Store) ReadSnapshotAlreadyLocked() (*Snapshot, error) {
+	if deleted, err := s.checkDeleted(); err != nil {
+		return nil, err
+	} else if deleted {
+		return nil, ErrVaultDeleted
+	}
+	return s.readSnapshotUnlocked()
 }
 
 func (s *Store) readSnapshotUnlocked() (*Snapshot, error) {

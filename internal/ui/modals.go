@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -393,6 +392,10 @@ func (a *App) renderWKDLookupModal() {
 
 		email := mui.NewSignal("")
 		conflictAck := mui.NewSignal(false)
+		lookupErr := mui.NewSignal("")
+		mui.OnCleanup(func() {
+			lookupErr.Set("")
+		})
 
 		mui.Text(a.tr("modal.wkd.title")).Style(stTitleLG)
 		mui.Text(a.tr("modal.wkd.desc")).Style(stMuted)
@@ -401,6 +404,8 @@ func (a *App) renderWKDLookupModal() {
 			mui.PrimaryButton(a.tr("modal.wkd.lookup")).Disabled(a.busy).OnClick(func() {
 				em := strings.TrimSpace(email.Peek())
 				conflictAck.Set(false)
+				lookupErr.Set("")
+				a.wkdResult.Set(nil)
 				a.runAsync("modal.wkd.lookup", func(ctx context.Context, post func(func())) error {
 					res, err := a.svc.LookupKeyByEmail(ctx, em)
 					if err != nil {
@@ -408,7 +413,18 @@ func (a *App) renderWKDLookupModal() {
 					}
 					post(func() { a.wkdResult.Set(res) })
 					return nil
-				}, nil)
+				}, func(err error) {
+					if err != nil {
+						lookupErr.Set(err.Error())
+						a.toastError(err)
+					}
+				})
+			})
+		})
+
+		mui.Show(func() bool { return lookupErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger).Children(func() {
+				mui.Text(lookupErr).Style(s.FontSize(12))
 			})
 		})
 
@@ -528,7 +544,13 @@ func (a *App) renderExportPrivateKeyModal() {
 		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalExportPrivOpen.Set(false) })
 			mui.PrimaryButton(a.tr("modal.export_priv.submit")).Disabled(a.busy).OnClick(func() {
-				if pass1.Peek() == "" || pass1.Peek() != pass2.Peek() {
+				p1 := pass1.Peek()
+				p2 := pass2.Peek()
+				if p1 == "" || strings.TrimSpace(p1) == "" || len(p1) < 12 || strings.ContainsAny(p1, "\x00\r\n") {
+					formErr.Set(a.t("modal.export_priv.err_pass_short"))
+					return
+				}
+				if p1 != p2 {
 					formErr.Set(a.t("modal.init.pass_mismatch"))
 					return
 				}
@@ -539,13 +561,14 @@ func (a *App) renderExportPrivateKeyModal() {
 				}
 				fpr := a.selectedKeyFpr.Peek()
 				kp := keyPass.Peek()
-				ep := pass1.Peek()
+				ep := p1
 				mode := pgp.ExportModeFull
 				incDec := false
 				if subkeysOnly.Peek() {
 					mode = pgp.ExportModeSigningSubkeysOnly
 					incDec = includeDecrypt.Peek()
 				}
+				formErr.Set("")
 				a.runAsync("modal.export_priv.submit", func(ctx context.Context, post func(func())) error {
 					res, err := a.svc.ExportPrivateKeyWithOptions(ctx, fpr, pgp.ExportPrivateKeyOptions{
 						UnlockPassphrase: kp,
@@ -556,6 +579,7 @@ func (a *App) renderExportPrivateKeyModal() {
 					if err != nil {
 						return err
 					}
+					defer crypto.ZeroBytes(res.Armored)
 					if _, err := fsutil.WriteFileAtomic(dest, res.Armored, 0o600); err != nil {
 						return err
 					}
@@ -1239,33 +1263,80 @@ func (a *App) saveGitHubEnvFile(raw []byte, fallback string) {
 }
 
 func formatRecoveryKitBytes(title, username, totpSecret, totpURL, offlineKey string, codes []string) []byte {
-	var buf bytes.Buffer
-	buf.WriteString("=== mygo-gpg Recovery Kit ===\n")
+	const (
+		header     = "=== mygo-gpg Recovery Kit ===\n"
+		typePrefix = "Type: "
+		userPrefix = "Username: "
+		genPrefix  = "Generated: "
+		notice     = "Store this file offline in a secure location.\n\n"
+		totpHdr    = "TOTP Base32 Secret:\n"
+		totpURLHdr = "TOTP Provisioning URL:\n"
+		offlineHdr = "Offline Recovery Key:\n"
+		codesHdr   = "One-Time Recovery Codes:\n"
+	)
+	generated := time.Now().UTC().Format(time.RFC3339)
+
+	total := len(header) + len(genPrefix) + len(generated) + 1 + len(notice)
 	if title != "" {
-		buf.WriteString("Type: " + title + "\n")
+		total += len(typePrefix) + len(title) + 1
 	}
 	if username != "" {
-		buf.WriteString("Username: " + username + "\n")
+		total += len(userPrefix) + len(username) + 1
 	}
-	buf.WriteString("Generated: " + time.Now().UTC().Format(time.RFC3339) + "\n")
-	buf.WriteString("Store this file offline in a secure location.\n\n")
 	if totpSecret != "" {
-		buf.WriteString("TOTP Base32 Secret:\n" + totpSecret + "\n\n")
+		total += len(totpHdr) + len(totpSecret) + 2
 	}
 	if totpURL != "" {
-		buf.WriteString("TOTP Provisioning URL:\n" + totpURL + "\n\n")
+		total += len(totpURLHdr) + len(totpURL) + 2
 	}
 	if offlineKey != "" {
-		buf.WriteString("Offline Recovery Key:\n" + offlineKey + "\n\n")
+		total += len(offlineHdr) + len(offlineKey) + 2
 	}
 	if len(codes) > 0 {
-		buf.WriteString("One-Time Recovery Codes:\n")
+		total += len(codesHdr)
 		for _, c := range codes {
-			buf.WriteString(c + "\n")
+			total += len(c) + 1
 		}
 	}
-	out := append([]byte(nil), buf.Bytes()...)
-	crypto.ZeroBytes(buf.Bytes())
+
+	out := make([]byte, 0, total)
+	out = append(out, header...)
+	if title != "" {
+		out = append(out, typePrefix...)
+		out = append(out, title...)
+		out = append(out, '\n')
+	}
+	if username != "" {
+		out = append(out, userPrefix...)
+		out = append(out, username...)
+		out = append(out, '\n')
+	}
+	out = append(out, genPrefix...)
+	out = append(out, generated...)
+	out = append(out, '\n')
+	out = append(out, notice...)
+	if totpSecret != "" {
+		out = append(out, totpHdr...)
+		out = append(out, totpSecret...)
+		out = append(out, '\n', '\n')
+	}
+	if totpURL != "" {
+		out = append(out, totpURLHdr...)
+		out = append(out, totpURL...)
+		out = append(out, '\n', '\n')
+	}
+	if offlineKey != "" {
+		out = append(out, offlineHdr...)
+		out = append(out, offlineKey...)
+		out = append(out, '\n', '\n')
+	}
+	if len(codes) > 0 {
+		out = append(out, codesHdr...)
+		for _, c := range codes {
+			out = append(out, c...)
+			out = append(out, '\n')
+		}
+	}
 	return out
 }
 
@@ -2165,15 +2236,24 @@ func (a *App) renderMigrateGPGToolsModal() {
 func (a *App) renderProfileModal() {
 	mui.DialogFor(a.modalProfileMode, func(mode string, panel mui.Element) {
 		titleKey := "modal.profile.create_title"
+		initName := ""
 		if mode == "rename" {
 			titleKey = "modal.profile.rename_title"
+			initName = a.modalProfileInitName.Peek()
 		}
 		panel.Label(a.tr(titleKey)).Style(s.Width(420), s.Padding(22), s.Gap(12), s.Radius(14))
 
-		name := mui.NewSignal("")
+		name := mui.NewSignal(initName)
 		makeDef := mui.NewSignal(false)
+		formErr := mui.NewSignal("")
 
 		mui.Text(a.tr(titleKey)).Style(stTitleLG)
+		mui.Show(func() bool { return formErr.Get() != "" }, func() {
+			mui.Row().Style(stBannerDanger, s.Width(s.Fill)).Children(func() {
+				mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+				mui.Text(formErr).Style(s.FontSize(12), s.Grow(1))
+			})
+		})
 		uiFormField(a.tr("modal.profile.name"), func() {
 			mui.TextInput(name).Label(a.tr("modal.profile.name")).Style(s.Width(s.Fill))
 		})
@@ -2181,31 +2261,47 @@ func (a *App) renderProfileModal() {
 			uiCheckboxRow(makeDef, a.tr("modal.profile.make_default"))
 		}
 		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
-			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() { a.modalProfileMode.Set("") })
+			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() {
+				a.modalProfileInitName.Set("")
+				a.modalProfileTargetID.Set("")
+				a.modalProfileMode.Set("")
+			})
 			mui.PrimaryButton(a.tr("common.save")).Disabled(a.busy).OnClick(func() {
 				n := strings.TrimSpace(name.Peek())
 				if n == "" {
+					formErr.Set(a.t("modal.profile.name_required"))
 					return
 				}
+				formErr.Set("")
 				if mode == "rename" {
-					if _, err := a.svc.RenameProfile(a.modalProfileTargetID.Peek(), n, "", ""); err != nil {
+					prof, err := a.svc.RenameProfile(a.modalProfileTargetID.Peek(), n, "", "")
+					if err != nil {
+						formErr.Set(err.Error())
 						a.toastError(err)
 						return
 					}
+					a.modalProfileInitName.Set("")
+					a.modalProfileTargetID.Set("")
 					a.modalProfileMode.Set("")
 					a.RefreshAll()
+					a.toastInfo(a.tf("modal.profile.renamed", prof.Name))
 					return
 				}
 				prof, err := a.svc.CreateProfile(n, "shield", "#2563eb", makeDef.Peek())
 				if err != nil {
+					formErr.Set(err.Error())
 					a.toastError(err)
 					return
 				}
 				if err := a.SwitchProfile(prof.ID); err != nil {
+					formErr.Set(err.Error())
 					a.toastError(err)
 					return
 				}
+				a.modalProfileInitName.Set("")
+				a.modalProfileTargetID.Set("")
 				a.modalProfileMode.Set("")
+				a.toastInfo(a.tf("modal.profile.created", prof.Name))
 			})
 		})
 	})
@@ -2234,87 +2330,174 @@ func (a *App) renderDeleteConfirms() {
 	})
 
 	mui.Dialog(a.alertDeleteProfOpen, func(panel mui.Element) {
-		panel.Label(a.tr("modal.profile.del_title")).Style(s.Width(440), s.Padding(22), s.Gap(12), s.Radius(14))
+		panel.Label(a.tr("modal.profile.del_title")).Style(s.Width(460), s.MaxHeight(520), s.Padding(22), s.Gap(12), s.Radius(14))
 
 		formErr := mui.NewSignal("")
 		mui.OnCleanup(func() {
 			a.alertDeleteProfPass.Set("")
+			a.alertDeleteProfConfirmName.Set("")
 			formErr.Set("")
 		})
 
-		mui.Text(a.tr("modal.profile.del_title")).Style(stTitleLG)
-		mui.Text(func() string {
-			return i18n.Tf(a.lang.Get(), "modal.profile.del_msg", a.alertDeleteProfName.Get())
-		}).Style(stMuted)
-		mui.Show(func() bool { return formErr.Get() != "" }, func() {
-			mui.Row().Style(stBannerDanger).Children(func() {
-				mui.Text(formErr).Style(s.FontSize(12))
+		mui.Text(a.tr("modal.profile.del_title")).Style(stTitleLG, s.NoShrink(true))
+		mui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(360), s.Width(s.Fill)).Children(func() {
+			mui.Column().Style(s.Gap(12), s.Width(s.Fill), s.Padding(0, 6, 0, 0)).Children(func() {
+				mui.Text(func() string {
+					return i18n.Tf(a.lang.Get(), "modal.profile.del_msg", a.alertDeleteProfName.Get())
+				}).Style(stMuted)
+
+				mui.Show(func() bool { return formErr.Get() != "" }, func() {
+					mui.Row().Style(stBannerDanger, s.Width(s.Fill)).Children(func() {
+						mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+						mui.Text(formErr).Style(s.FontSize(12), s.Grow(1))
+					})
+				})
+
+				mui.Show(a.alertDeleteProfIsLast, func() {
+					mui.Row().Style(stBannerDanger, s.Width(s.Fill)).Children(func() {
+						mui.Icon(lucide.AlertTriangle()).Style(stIcon16)
+						mui.Text(a.tr("modal.profile.del_last_warn")).Style(s.FontSize(12), s.Grow(1))
+					})
+				})
+
+				mui.Dynamic(func() {
+					isCorrupt := a.alertDeleteProfCorrupt.Get()
+					isInit := a.alertDeleteProfInit.Get()
+					isHighSec := a.alertDeleteProfHighSec.Get()
+					hasHW := a.alertDeleteProfHasHW.Get()
+					useHW := a.alertDeleteProfUseHW.Get()
+
+					if isCorrupt {
+						mui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+							mui.Row().Style(stBannerDanger, s.Width(s.Fill)).Children(func() {
+								mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
+								mui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+									mui.Text(a.tr("modal.profile.del_corrupt_warn")).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+									if reason := a.alertDeleteProfCorruptReason.Get(); reason != "" {
+										mui.Text(reason).Style(s.Font("monospace"), s.FontSize(11))
+									}
+								})
+							})
+							uiFormField(a.tr("modal.profile.del_corrupt_confirm_label"), func() {
+								mui.TextInput(a.alertDeleteProfConfirmName).
+									Placeholder(a.alertDeleteProfName.Get).
+									Label(a.tr("modal.profile.del_corrupt_confirm_label")).
+									Style(s.Width(s.Fill))
+							})
+						})
+						return
+					}
+
+					if !isInit {
+						return
+					}
+
+					if isHighSec {
+						mui.Row().Style(stBannerWarning, s.Width(s.Fill)).Children(func() {
+							mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
+							mui.Text(a.tr("modal.profile.del_highsec_warn")).Style(s.FontSize(12), s.Grow(1))
+						})
+						return
+					}
+
+					// Normal initialized vault: optional Passkey HW toggle when hardware slots exist.
+					mui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+						if hasHW {
+							mui.Row().Style(s.Gap(6), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+								ghChipButton(a.tr("modal.profile.del_auth_pass"), !useHW, func() {
+									formErr.Set("")
+									a.alertDeleteProfUseHW.Set(false)
+								})
+								ghChipButton(a.tr("modal.profile.del_auth_hw"), useHW, func() {
+									formErr.Set("")
+									a.alertDeleteProfUseHW.Set(true)
+								})
+							})
+						}
+						if useHW {
+							mui.Row().Style(stBannerAccent, s.Width(s.Fill)).Children(func() {
+								mui.Icon(lucide.Fingerprint()).Style(stIcon16)
+								mui.Text(a.tr("modal.profile.del_hw_hint")).Style(s.FontSize(12), s.Grow(1))
+							})
+						} else {
+							uiFormField(a.tr("modal.profile.del_pass_label"), func() {
+								mui.TextInput(a.alertDeleteProfPass).
+									Password(true).
+									Label(a.tr("modal.profile.del_pass_label")).
+									Style(s.Width(s.Fill))
+							})
+						}
+					})
+				})
 			})
 		})
-		mui.Show(a.alertDeleteProfHighSec, func() {
-			mui.Row().Style(stBannerWarning).Children(func() {
-				mui.Icon(lucide.ShieldAlert()).Style(stIcon16)
-				mui.Text(a.tr("modal.profile.del_highsec_warn")).Style(s.FontSize(12), s.Grow(1))
-			})
-		})
-		mui.Show(func() bool { return a.alertDeleteProfInit.Get() && !a.alertDeleteProfHighSec.Get() }, func() {
-			uiFormField(a.tr("modal.profile.del_pass_label"), func() {
-				mui.TextInput(a.alertDeleteProfPass).
-					Password(true).
-					Label(a.tr("modal.profile.del_pass_label")).
-					Style(s.Width(s.Fill))
-			})
-		})
-		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill)).Children(func() {
+		mui.Row().Style(s.Gap(8), s.Justify(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
 			mui.Button(a.tr("common.cancel")).Disabled(a.busy).OnClick(func() {
-				a.alertDeleteProfPass.Set("")
-				a.alertDeleteProfInit.Set(false)
-				a.alertDeleteProfHighSec.Set(false)
 				formErr.Set("")
-				a.alertDeleteProfOpen.Set(false)
+				a.resetDeleteProfileState()
 			})
 			delLabel := func() string {
-				if a.alertDeleteProfHighSec.Get() {
+				if !a.alertDeleteProfCorrupt.Get() && a.alertDeleteProfInit.Get() && (a.alertDeleteProfHighSec.Get() || a.alertDeleteProfUseHW.Get()) {
 					return i18n.T(a.lang.Get(), "modal.profile.del_confirm_hw")
 				}
 				return i18n.T(a.lang.Get(), "common.delete")
 			}
 			mui.Button(delLabel).Style(stDangerBtn).Disabled(a.busy).OnClick(func() {
 				id := a.alertDeleteProfID.Peek()
+				targetName := a.alertDeleteProfName.Peek()
+				isCorrupt := a.alertDeleteProfCorrupt.Peek()
 				isInit := a.alertDeleteProfInit.Peek()
 				isHighSec := a.alertDeleteProfHighSec.Peek()
+				useHW := !isCorrupt && isInit && (isHighSec || a.alertDeleteProfUseHW.Peek())
 				pw := a.alertDeleteProfPass.Peek()
-				if isInit && !isHighSec && pw == "" {
-					formErr.Set(a.t("modal.profile.del_pass_required"))
-					return
+				confirmName := strings.TrimSpace(a.alertDeleteProfConfirmName.Peek())
+
+				var authOpts app.DeleteProfileAuth
+				if isCorrupt {
+					if confirmName != targetName {
+						formErr.Set(a.tf("modal.profile.del_corrupt_mismatch", targetName))
+						return
+					}
+					authOpts.ConfirmCorruptName = confirmName
+				} else if isInit && !useHW {
+					if pw == "" {
+						formErr.Set(a.t("modal.profile.del_pass_required"))
+						return
+					}
+					authOpts.Password = pw
+				} else if isInit && useHW {
+					authOpts.UseHardware = true
 				}
 				formErr.Set("")
 				wasActive := false
 				if st := a.status.Peek(); st != nil && st.Profile != nil && st.Profile.ID == id {
 					wasActive = true
 				}
-				authOpts := app.DeleteProfileAuth{
-					Password:    pw,
-					UseHardware: isHighSec,
-				}
+				deletedName := targetName
 				a.runAsync("modal.profile.del_title", func(ctx context.Context, post func(func())) error {
-					if _, err := a.svc.DeleteProfile(ctx, id, authOpts); err != nil {
-						return err
+					removed, err := a.svc.DeleteProfile(ctx, id, authOpts)
+					if removed != nil {
+						post(func() {
+							formErr.Set("")
+							a.resetDeleteProfileState()
+							if wasActive {
+								a.scrubSensitiveUIState(false)
+								a.unlockUser.Set("")
+								a.route.Set("overview")
+							}
+							if err == nil {
+								a.toastInfo(a.tf("modal.profile.deleted", deletedName))
+							} else {
+								a.RefreshAll()
+							}
+						})
 					}
-					post(func() {
-						a.alertDeleteProfPass.Set("")
-						a.alertDeleteProfInit.Set(false)
-						a.alertDeleteProfHighSec.Set(false)
-						a.alertDeleteProfOpen.Set(false)
-						if wasActive {
-							a.scrubSensitiveUIState(false)
-							a.unlockUser.Set("")
-						}
-					})
-					return nil
+					return err
 				}, func(err error) {
 					if err != nil {
-						formErr.Set(err.Error())
+						if a.alertDeleteProfOpen.Peek() {
+							formErr.Set(err.Error())
+						}
 						a.toastError(err)
 					}
 				})

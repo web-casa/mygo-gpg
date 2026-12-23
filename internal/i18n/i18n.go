@@ -24,12 +24,43 @@ func Normalize(locale string) Lang {
 	return LangEN
 }
 
-// DetectOSLocale infers the initial language from an explicit MyGo locale tag or process env vars.
+func isCPosixLocale(v string) bool {
+	switch strings.ToUpper(strings.TrimSpace(v)) {
+	case "C", "POSIX":
+		return true
+	default:
+		return false
+	}
+}
+
+// DetectOSLocale infers the initial language from an explicit MyGo locale tag or process env vars,
+// following GNU gettext precedence (LANGUAGE overrides non-C/POSIX locales in colon-separated order).
 func DetectOSLocale(mygoLocale string) Lang {
 	if strings.TrimSpace(mygoLocale) != "" {
 		return Normalize(mygoLocale)
 	}
-	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"} {
+	base := strings.TrimSpace(os.Getenv("LC_ALL"))
+	if base == "" {
+		base = strings.TrimSpace(os.Getenv("LANG"))
+	}
+	if isCPosixLocale(base) {
+		return LangEN
+	}
+	if langList := strings.TrimSpace(os.Getenv("LANGUAGE")); langList != "" {
+		for _, entry := range strings.Split(langList, ":") {
+			s := strings.ToLower(strings.TrimSpace(entry))
+			if s == "" {
+				continue
+			}
+			if strings.HasPrefix(s, "zh") {
+				return LangZH
+			}
+			if strings.HasPrefix(s, "en") {
+				return LangEN
+			}
+		}
+	}
+	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			return Normalize(v)
 		}
@@ -78,6 +109,8 @@ var catalogs = map[Lang]map[string]string{
 		"sidebar.profiles":         "保险库配置",
 		"sidebar.default_profile":  "默认配置",
 		"sidebar.new_profile":      "新建保险库",
+		"sidebar.rename_profile":   "重命名当前保险库",
+		"sidebar.delete_profile":   "删除当前保险库",
 		"sidebar.locked":           "已锁定",
 		"sidebar.unlocked":         "已解锁",
 		"sidebar.high_sec":         "高安全逐次确认",
@@ -92,6 +125,9 @@ var catalogs = map[Lang]map[string]string{
 		"cmd.palette.placeholder":  "输入命令、视图或操作…",
 		"cmd.palette.empty":        "没有匹配的命令",
 		"cmd.lock":                 "立即锁定保险库",
+		"cmd.profile_new":          "新建保险库配置",
+		"cmd.profile_rename":       "重命名当前保险库配置",
+		"cmd.profile_delete":       "删除当前保险库配置",
 		"cmd.generate_key":         "生成新 OpenPGP 密钥",
 		"cmd.import_key":           "导入 OpenPGP 密钥 (.asc/.gpg)",
 		"cmd.wkd_lookup":           "通过邮箱查询公钥 (WKD / keys.openpgp.org)",
@@ -377,6 +413,7 @@ var catalogs = map[Lang]map[string]string{
 		"audit.malformed_warn":        "已跳过 %d 条损坏的日志行。",
 		"audit.empty":                 "没有符合条件的审计记录",
 		"settings.profiles.title":     "多保险库配置管理",
+		"settings.profiles.empty":     "暂无保险库配置，点击右上角「新建保险库」创建。",
 		"settings.profiles.switch":    "切换",
 		"settings.profiles.default":   "设为默认",
 		"settings.profiles.rename":    "重命名",
@@ -459,6 +496,7 @@ var catalogs = map[Lang]map[string]string{
 		"modal.export_priv.out_path":  "保存路径 (.asc)",
 		"modal.export_key.err_output_required": "请指定输出路径",
 		"modal.export_priv.submit":    "加密并导出私钥",
+		"modal.export_priv.err_pass_short": "导出加密口令不能仅为空白字符、不能包含空字节或换行，且至少需要 12 个字符",
 		"modal.export_priv.subkeys_only": "仅导出有效签名子密钥（剥离离线主私钥，推荐用于 CI）",
 		"modal.export_priv.include_decrypt": "同时包含解密子密钥",
 		"modal.export_github.title":             "导出为 GitHub Actions Secrets",
@@ -587,16 +625,27 @@ var catalogs = map[Lang]map[string]string{
 		"modal.migrate.submit":        "开始白名单迁移",
 		"modal.migrate.dropped_warn":  "已安全丢弃 %d 个不受信任的非密钥文件：%s",
 		"modal.migrate.result_summary": "已为 %[3]s 导入 %[1]d 个密钥（含 %[2]d 个私钥）",
-		"modal.profile.create_title":  "新建保险库配置",
-		"modal.profile.rename_title":  "重命名保险库配置",
-		"modal.profile.name":          "配置名称",
-		"modal.profile.make_default":  "设为默认启动保险库",
-		"modal.profile.del_title":         "确认删除保险库配置？",
-		"modal.profile.del_msg":           "将永久删除保险库配置「%s」及其本地加密目录，此操作不可撤销。",
-		"modal.profile.del_pass_label":    "输入该保险库主密码以确认永久删除",
-		"modal.profile.del_pass_required": "请输入主密码以确认删除已初始化的保险库",
-		"modal.profile.del_highsec_warn":  "此保险库已开启高安全逐次确认模式：点击删除后必须完成硬件设备实时确认。",
-		"modal.profile.del_confirm_hw":    "硬件确认并删除",
+		"modal.profile.create_title":              "新建保险库配置",
+		"modal.profile.rename_title":              "重命名保险库配置",
+		"modal.profile.name":                      "配置名称",
+		"modal.profile.name_required":             "请输入保险库名称",
+		"modal.profile.created":                   "已创建并切换至保险库「%s」",
+		"modal.profile.renamed":                   "保险库已重命名为「%s」",
+		"modal.profile.deleted":                   "已永久删除保险库「%s」",
+		"modal.profile.make_default":              "设为默认启动保险库",
+		"modal.profile.del_title":                 "确认删除保险库配置？",
+		"modal.profile.del_msg":                   "将永久删除保险库配置「%s」及其本地加密目录，此操作不可撤销。",
+		"modal.profile.del_last_warn":             "警告：这是最后一个保险库配置。删除后应用将回到未初始化状态，本地加密数据不可恢复。",
+		"modal.profile.del_auth_pass":             "使用主密码",
+		"modal.profile.del_auth_hw":               "使用 Passkey 硬件",
+		"modal.profile.del_hw_hint":               "点击下方按钮后将通过已绑定的硬件设备实时确认删除，无需输入主密码。",
+		"modal.profile.del_corrupt_warn":          "检测到该保险库状态损坏，无法验证主密码。输入准确的保险库名称即可强制清除：",
+		"modal.profile.del_corrupt_confirm_label": "输入保险库名称以确认强制删除",
+		"modal.profile.del_corrupt_mismatch":      "输入的名称与目标保险库「%s」不一致",
+		"modal.profile.del_pass_label":            "输入该保险库主密码以确认永久删除",
+		"modal.profile.del_pass_required":         "请输入主密码以确认删除已初始化的保险库",
+		"modal.profile.del_highsec_warn":          "此保险库已开启高安全逐次确认模式：点击删除后必须完成硬件设备实时确认。",
+		"modal.profile.del_confirm_hw":            "硬件确认并删除",
 	},
 	LangEN: {
 		// App & Navigation
@@ -615,6 +664,8 @@ var catalogs = map[Lang]map[string]string{
 		"sidebar.profiles":         "Vault Profile",
 		"sidebar.default_profile":  "Default",
 		"sidebar.new_profile":      "New Vault",
+		"sidebar.rename_profile":   "Rename Vault",
+		"sidebar.delete_profile":   "Delete Vault",
 		"sidebar.locked":           "Locked",
 		"sidebar.unlocked":         "Unlocked",
 		"sidebar.high_sec":         "High-Sec Per-Op",
@@ -629,6 +680,9 @@ var catalogs = map[Lang]map[string]string{
 		"cmd.palette.placeholder":  "Type a command or view…",
 		"cmd.palette.empty":        "No matching commands",
 		"cmd.lock":                 "Lock Vault Now",
+		"cmd.profile_new":          "New Vault Profile",
+		"cmd.profile_rename":       "Rename Active Vault Profile",
+		"cmd.profile_delete":       "Delete Active Vault Profile",
 		"cmd.generate_key":         "Generate OpenPGP Keypair",
 		"cmd.import_key":           "Import OpenPGP Key (.asc/.gpg)",
 		"cmd.wkd_lookup":           "Lookup Public Key by Email (WKD / keys.openpgp.org)",
@@ -914,6 +968,7 @@ var catalogs = map[Lang]map[string]string{
 		"audit.malformed_warn":        "Skipped %d malformed audit log line(s).",
 		"audit.empty":                 "No matching audit entries",
 		"settings.profiles.title":     "Multi-Vault Profiles",
+		"settings.profiles.empty":     "No vault profiles yet. Click New Vault to create one.",
 		"settings.profiles.switch":    "Switch",
 		"settings.profiles.default":   "Make Default",
 		"settings.profiles.rename":    "Rename",
@@ -996,6 +1051,7 @@ var catalogs = map[Lang]map[string]string{
 		"modal.export_priv.out_path":  "Save Path (.asc)",
 		"modal.export_key.err_output_required": "Output path is required",
 		"modal.export_priv.submit":    "Encrypt & Export Private Key",
+		"modal.export_priv.err_pass_short": "Export passphrase must not be whitespace-only, contain null or newline characters, and must be at least 12 characters",
 		"modal.export_priv.subkeys_only": "Export active signing subkey only (strip offline primary key, recommended for CI)",
 		"modal.export_priv.include_decrypt": "Also include decryption subkey",
 		"modal.export_github.title":             "Export for GitHub Actions Secrets",
@@ -1124,15 +1180,26 @@ var catalogs = map[Lang]map[string]string{
 		"modal.migrate.submit":        "Start Safe Migration",
 		"modal.migrate.dropped_warn":  "Safely dropped %d untrusted non-key file(s): %s",
 		"modal.migrate.result_summary": "Imported %d keys (%d secret) for %s",
-		"modal.profile.create_title":  "Create New Vault Profile",
-		"modal.profile.rename_title":  "Rename Vault Profile",
-		"modal.profile.name":          "Profile Name",
-		"modal.profile.make_default":  "Make default profile",
-		"modal.profile.del_title":         "Delete Vault Profile?",
-		"modal.profile.del_msg":           "Permanently delete vault profile %q and its local encrypted files. This cannot be undone.",
-		"modal.profile.del_pass_label":    "Master password to confirm permanent deletion",
-		"modal.profile.del_pass_required": "Master password is required to delete an initialized vault",
-		"modal.profile.del_highsec_warn":  "High-Security Per-Op mode is enabled: permanent deletion requires live hardware confirmation.",
-		"modal.profile.del_confirm_hw":    "Confirm with Hardware & Delete",
+		"modal.profile.create_title":              "Create New Vault Profile",
+		"modal.profile.rename_title":              "Rename Vault Profile",
+		"modal.profile.name":                      "Profile Name",
+		"modal.profile.name_required":             "Profile name is required",
+		"modal.profile.created":                   "Created and switched to vault %q",
+		"modal.profile.renamed":                   "Vault renamed to %q",
+		"modal.profile.deleted":                   "Permanently deleted vault %q",
+		"modal.profile.make_default":              "Make default profile",
+		"modal.profile.del_title":                 "Delete Vault Profile?",
+		"modal.profile.del_msg":                   "Permanently delete vault profile %q and its local encrypted files. This cannot be undone.",
+		"modal.profile.del_last_warn":             "Warning: This is the last vault profile. Deleting it returns the app to an uninitialized state and permanently removes local encrypted data.",
+		"modal.profile.del_auth_pass":             "Master Password",
+		"modal.profile.del_auth_hw":               "Hardware Passkey",
+		"modal.profile.del_hw_hint":               "Confirm deletion live with your enrolled hardware authenticator — no master password needed.",
+		"modal.profile.del_corrupt_warn":          "This vault appears corrupted and cannot verify a master password. Enter the exact profile name to force delete:",
+		"modal.profile.del_corrupt_confirm_label": "Type exact profile name to confirm deletion",
+		"modal.profile.del_corrupt_mismatch":      "Entered name does not match target profile %q",
+		"modal.profile.del_pass_label":            "Master password to confirm permanent deletion",
+		"modal.profile.del_pass_required":         "Master password is required to delete an initialized vault",
+		"modal.profile.del_highsec_warn":          "High-Security Per-Op mode is enabled: permanent deletion requires live hardware confirmation.",
+		"modal.profile.del_confirm_hw":            "Confirm with Hardware & Delete",
 	},
 }

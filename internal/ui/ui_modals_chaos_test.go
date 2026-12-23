@@ -313,8 +313,8 @@ func TestAll16ModalsValidationCleanupAndHappyPaths(t *testing.T) {
 		t.Fatalf("submit empty ExportPrivateKey: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("Master passwords do not match") {
-		t.Fatalf("expected mismatch error on empty ExportPrivateKey, texts=%v", tt.Texts())
+	if !tt.HasText(i18n.T(i18n.LangEN, "modal.export_priv.err_pass_short")) {
+		t.Fatalf("expected passphrase strength error on empty ExportPrivateKey, texts=%v", tt.Texts())
 	}
 	_ = tt.Click("Export Passphrase (Required)")
 	tt.Type("Export-Pass-1234!")

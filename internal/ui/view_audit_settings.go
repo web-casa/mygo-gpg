@@ -99,8 +99,7 @@ func (a *App) renderSettingsTab() {
 		mui.Row().Style(s.Justify(s.SpaceBetween), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 			mui.Text(a.tr("settings.profiles.title")).Style(stTitleMD)
 			mui.PrimaryButton(a.tr("sidebar.new_profile")).Disabled(a.busy).OnClick(func() {
-				a.modalProfileTargetID.Set("")
-				a.modalProfileMode.Set("create")
+				a.openCreateProfileModal()
 			})
 		})
 
@@ -112,6 +111,7 @@ func (a *App) renderSettingsTab() {
 				activeID = st.Profile.ID
 			}
 			if pIdx == nil || len(pIdx.Profiles) == 0 {
+				mui.Text(a.tr("settings.profiles.empty")).Style(stMuted)
 				return
 			}
 			mui.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
@@ -119,19 +119,25 @@ func (a *App) renderSettingsTab() {
 					p := item
 					isActive := p.ID == activeID
 					isDefault := p.ID == pIdx.DefaultVaultID
-					mui.Row().Style(stSubCard, s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill)).Children(func() {
-						mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Grow(1), s.MinWidth(0)).Children(func() {
-							mui.Icon(lucide.Shield()).Style(stIcon16, s.TextColor(s.Palette.Accent))
-							mui.Text(p.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-							mui.Text(p.ID).Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-							if isActive {
-								uiPill(a.tr("common.active"), toneSuccess)
-							}
-							if isDefault {
-								uiPill(a.tr("common.default"), toneAccent)
-							}
+					mui.Column().Style(stSubCard, s.Direction(s.Vertical), s.Gap(8), s.Width(s.Fill)).Children(func() {
+						// Row 1: identity (icon, name, status pills) + truncated ID on right.
+						mui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+							mui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true), s.Grow(1), s.MinWidth(0)).Children(func() {
+								mui.Icon(lucide.Shield()).Style(stIcon16, s.TextColor(s.Palette.Accent))
+								mui.Text(p.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold))
+								if isActive {
+									uiPill(a.tr("common.active"), toneSuccess)
+								}
+								if isDefault {
+									uiPill(a.tr("common.default"), toneAccent)
+								}
+							})
+							mui.Text(shortProfileID(p.ID)).
+								Tooltip(p.ID).
+								Style(s.Font("monospace"), s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 						})
-						mui.Row().Style(s.Gap(6)).Children(func() {
+						// Row 2: action buttons wrapped cleanly so none clip on narrow viewports.
+						mui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 							if !isActive {
 								mui.Button(a.tr("settings.profiles.switch")).Disabled(a.busy).Style(s.Padding(4, 10), s.FontSize(12)).OnClick(func() {
 									if err := a.SwitchProfile(p.ID); err != nil {
@@ -149,24 +155,11 @@ func (a *App) renderSettingsTab() {
 								})
 							}
 							mui.Button(a.tr("settings.profiles.rename")).Disabled(a.busy).Style(s.Padding(4, 10), s.FontSize(12)).OnClick(func() {
-								a.modalProfileTargetID.Set(p.ID)
-								a.modalProfileMode.Set("rename")
+								a.openRenameProfileModal(p.ID, p.Name)
 							})
-							if len(pIdx.Profiles) > 1 {
-								mui.Button(a.tr("common.delete")).Disabled(a.busy).Style(s.Padding(4, 10), s.FontSize(12), stDangerBtn).OnClick(func() {
-									policy, err := a.svc.InspectProfileDeletePolicy(p.ID)
-									if err != nil {
-										a.toastError(err)
-										return
-									}
-									a.alertDeleteProfPass.Set("")
-									a.alertDeleteProfInit.Set(policy.Initialized)
-									a.alertDeleteProfHighSec.Set(policy.HighSecurityPerOp)
-									a.alertDeleteProfID.Set(p.ID)
-									a.alertDeleteProfName.Set(p.Name)
-									a.alertDeleteProfOpen.Set(true)
-								})
-							}
+							mui.Button(a.tr("common.delete")).Disabled(a.busy).Style(s.Padding(4, 10), s.FontSize(12), stDangerBtn).OnClick(func() {
+								a.openDeleteProfileModal(p.ID, p.Name)
+							})
 						})
 					})
 				}

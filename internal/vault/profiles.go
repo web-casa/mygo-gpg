@@ -352,6 +352,13 @@ func (ps *ProfileStore) SetDefault(idOrName string) (*VaultProfile, error) {
 // locks/<id>.deleted tombstone, moves vaults/<id> into .trash/ while still holding the vault lock,
 // and cleans up the trashed directory afterwards.
 func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
+	return ps.DeleteChecked(idOrName, nil)
+}
+
+// DeleteChecked behaves like Delete, and additionally verifies the existing tombstone state and
+// executes preCommitCheck (while holding profiles.lock -> locks/<id>.lock) BEFORE mutating
+// profiles.json or writing the deletion tombstone.
+func (ps *ProfileStore) DeleteChecked(idOrName string, preCommitCheck func(target VaultProfile, vdir string) error) (*VaultProfile, error) {
 	var removed *VaultProfile
 	var trashDir string
 	err := ps.withLock(func() error {
@@ -382,6 +389,25 @@ func (ps *ProfileStore) Delete(idOrName string) (*VaultProfile, error) {
 			return err
 		}
 		defer func() { _ = unlockVault() }()
+
+		// Validate any pre-existing tombstone BEFORE mutating profiles.json or running preCommitCheck.
+		if info, lErr := os.Lstat(tombstonePath); lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return errors.New("validate existing vault deletion tombstone: tombstone path is a symlink")
+			}
+			if !info.Mode().IsRegular() {
+				return errors.New("validate existing vault deletion tombstone: tombstone path is not a regular file")
+			}
+			return ErrVaultDeleted
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return fmt.Errorf("inspect vault deletion tombstone: %w", lErr)
+		}
+
+		if preCommitCheck != nil {
+			if err := preCommitCheck(target, vdir); err != nil {
+				return err
+			}
+		}
 
 		// Snapshot prior index with an independent slice backing array so we can roll back
 		// profiles.json if creating or syncing the deletion tombstone fails.

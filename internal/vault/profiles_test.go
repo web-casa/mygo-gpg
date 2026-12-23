@@ -193,3 +193,73 @@ func TestProfileLifecycleValidationAndIsolation(t *testing.T) {
 		t.Fatalf("expected malformed profiles.json to fail")
 	}
 }
+
+func TestDeleteCheckedRunsPreCommitUnderLockAndAbortsCleanly(t *testing.T) {
+	dataDir := t.TempDir()
+	ps, err := NewProfileStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := ps.Create("Checked", "shield", "blue", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vdir, err := ps.VaultDir(prof.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(prof.ID, vdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tombstonePath := vaultLockAndTombstonePaths(vdir, prof.ID)
+
+	// 1. Aborting in preCommitCheck leaves profiles.json intact and writes no tombstone.
+	sentinel := errors.New("pre-commit conflict")
+	called := false
+	removed, err := ps.DeleteChecked(prof.ID, func(target VaultProfile, lockedVDir string) error {
+		called = true
+		if target.ID != prof.ID || lockedVDir != vdir {
+			t.Fatalf("unexpected target/vdir in preCommitCheck: %+v %q", target, lockedVDir)
+		}
+		// Must not deadlock calling ReadSnapshotAlreadyLocked while lock is held.
+		if _, rErr := store.ReadSnapshotAlreadyLocked(); !errors.Is(rErr, ErrVaultNotInitialized) {
+			t.Fatalf("expected ErrVaultNotInitialized from ReadSnapshotAlreadyLocked, got %v", rErr)
+		}
+		return sentinel
+	})
+	if !called {
+		t.Fatal("expected preCommitCheck to be called")
+	}
+	if removed != nil || !errors.Is(err, sentinel) {
+		t.Fatalf("expected abort with sentinel error, got removed=%+v err=%v", removed, err)
+	}
+	idx, err := ps.List()
+	if err != nil || len(idx.Profiles) != 1 || idx.Profiles[0].ID != prof.ID {
+		t.Fatalf("expected profiles.json unchanged after abort, got %+v err=%v", idx, err)
+	}
+	if _, lErr := os.Lstat(tombstonePath); !errors.Is(lErr, os.ErrNotExist) {
+		t.Fatalf("expected no tombstone after preCommitCheck abort, got %v", lErr)
+	}
+
+	// 2. Existing regular tombstone returns ErrVaultDeleted before invoking preCommitCheck.
+	if err := os.MkdirAll(filepath.Dir(tombstonePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tombstonePath, []byte("deleted\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calledAfterTombstone := false
+	if _, err := ps.DeleteChecked(prof.ID, func(VaultProfile, string) error {
+		calledAfterTombstone = true
+		return nil
+	}); !errors.Is(err, ErrVaultDeleted) {
+		t.Fatalf("expected ErrVaultDeleted for existing regular tombstone, got %v", err)
+	}
+	if calledAfterTombstone {
+		t.Fatal("preCommitCheck must not run when tombstone already exists")
+	}
+	if err := store.CheckNotDeleted(); !errors.Is(err, ErrVaultDeleted) {
+		t.Fatalf("expected CheckNotDeleted to return ErrVaultDeleted on empty tombstoned vault, got %v", err)
+	}
+}

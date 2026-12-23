@@ -265,16 +265,23 @@ type App struct {
 	migrateResult        *mui.Signal[*backup.MigrateGPGToolsResult]
 	migrateQRBitmap      *mui.Signal[*mui.Bitmap]
 	migrateResultAck     *mui.Signal[bool]
-	modalProfileMode     *mui.Signal[string] // "", "create", "rename"
-	modalProfileTargetID *mui.Signal[string]
-	alertDeleteKeyOpen   *mui.Signal[bool]
-	alertDeleteKeyFpr    *mui.Signal[string]
-	alertDeleteProfOpen    *mui.Signal[bool]
-	alertDeleteProfID      *mui.Signal[string]
-	alertDeleteProfName    *mui.Signal[string]
-	alertDeleteProfInit    *mui.Signal[bool]
-	alertDeleteProfHighSec *mui.Signal[bool]
-	alertDeleteProfPass    *mui.Signal[string]
+	modalProfileMode             *mui.Signal[string] // "", "create", "rename"
+	modalProfileTargetID         *mui.Signal[string]
+	modalProfileInitName         *mui.Signal[string]
+	alertDeleteKeyOpen           *mui.Signal[bool]
+	alertDeleteKeyFpr            *mui.Signal[string]
+	alertDeleteProfOpen          *mui.Signal[bool]
+	alertDeleteProfID            *mui.Signal[string]
+	alertDeleteProfName          *mui.Signal[string]
+	alertDeleteProfInit          *mui.Signal[bool]
+	alertDeleteProfHighSec       *mui.Signal[bool]
+	alertDeleteProfHasHW         *mui.Signal[bool]
+	alertDeleteProfUseHW         *mui.Signal[bool]
+	alertDeleteProfCorrupt       *mui.Signal[bool]
+	alertDeleteProfCorruptReason *mui.Signal[string]
+	alertDeleteProfIsLast        *mui.Signal[bool]
+	alertDeleteProfConfirmName   *mui.Signal[string]
+	alertDeleteProfPass          *mui.Signal[string]
 }
 
 // NewApp constructs the reactive UI controller backed by svc.
@@ -454,16 +461,23 @@ func NewApp(svc *app.Service, hooks PlatformHooks) *App {
 		migrateResult:        mui.NewSignal[*backup.MigrateGPGToolsResult](nil),
 		migrateQRBitmap:      mui.NewSignal[*mui.Bitmap](nil),
 		migrateResultAck:     mui.NewSignal(false),
-		modalProfileMode:     mui.NewSignal(""),
-		modalProfileTargetID: mui.NewSignal(""),
-		alertDeleteKeyOpen:   mui.NewSignal(false),
-		alertDeleteKeyFpr:    mui.NewSignal(""),
-		alertDeleteProfOpen:    mui.NewSignal(false),
-		alertDeleteProfID:      mui.NewSignal(""),
-		alertDeleteProfName:    mui.NewSignal(""),
-		alertDeleteProfInit:    mui.NewSignal(false),
-		alertDeleteProfHighSec: mui.NewSignal(false),
-		alertDeleteProfPass:    mui.NewSignal(""),
+		modalProfileMode:             mui.NewSignal(""),
+		modalProfileTargetID:         mui.NewSignal(""),
+		modalProfileInitName:         mui.NewSignal(""),
+		alertDeleteKeyOpen:           mui.NewSignal(false),
+		alertDeleteKeyFpr:            mui.NewSignal(""),
+		alertDeleteProfOpen:          mui.NewSignal(false),
+		alertDeleteProfID:            mui.NewSignal(""),
+		alertDeleteProfName:          mui.NewSignal(""),
+		alertDeleteProfInit:          mui.NewSignal(false),
+		alertDeleteProfHighSec:       mui.NewSignal(false),
+		alertDeleteProfHasHW:         mui.NewSignal(false),
+		alertDeleteProfUseHW:         mui.NewSignal(false),
+		alertDeleteProfCorrupt:       mui.NewSignal(false),
+		alertDeleteProfCorruptReason: mui.NewSignal(""),
+		alertDeleteProfIsLast:        mui.NewSignal(false),
+		alertDeleteProfConfirmName:   mui.NewSignal(""),
+		alertDeleteProfPass:          mui.NewSignal(""),
 	}
 	a.pal.Height = 368
 	a.syncPaletteLocale(lang)
@@ -913,11 +927,10 @@ func (a *App) scrubSensitiveUIState(keepOneTimeRecovery bool) {
 	a.modalRotateTOTPOpen.Set(false)
 	a.modalOfflineRecOpen.Set(false)
 	a.modalProfileMode.Set("")
+	a.modalProfileTargetID.Set("")
+	a.modalProfileInitName.Set("")
 	a.alertDeleteKeyOpen.Set(false)
-	a.alertDeleteProfOpen.Set(false)
-	a.alertDeleteProfInit.Set(false)
-	a.alertDeleteProfHighSec.Set(false)
-	a.alertDeleteProfPass.Set("")
+	a.resetDeleteProfileState()
 
 	// Scrub shared UI draft/secret signals.
 	a.unlockPass.Set("")
@@ -1083,12 +1096,14 @@ func (a *App) clearExportGitHubSecrets() {
 	a.ghExportFormErr.Set("")
 	a.ghExportAutoPass.Set(true)
 	a.ghExportSubkeyID.Set("")
+	a.ghExportRepoSlug.Set("")
 	a.ghExportEncoding.Set(string(app.GitHubEncodingArmor))
 }
 
 // openExportGitHubModal resets transient secret state and opens the GitHub Secrets export dialog.
 func (a *App) openExportGitHubModal() {
 	a.clearExportGitHubSecrets()
+	a.ghExportRepoSlug.Set("")
 	a.ghExportScope.Set("signing")
 	a.ghExportTemplate.Set(string(app.GitHubTemplateFileSign))
 	a.ghExportDelivery.Set(string(app.GitHubDeliveryEnv))
@@ -1148,6 +1163,87 @@ func (a *App) FlushPendingScrubSafe() {
 	a.postUI(func() {
 		a.FlushPendingScrub()
 	})
+}
+
+// activeProfileInfo returns the ID and display name of the currently active profile,
+// or empty strings when no profile is active.
+func (a *App) activeProfileInfo() (id, name string) {
+	id = a.activeProfileID.Peek()
+	if p := a.profiles.Peek(); p != nil && id != "" {
+		for _, item := range p.Profiles {
+			if item.ID == id {
+				return item.ID, item.Name
+			}
+		}
+	}
+	if st := a.status.Peek(); st != nil && st.Profile != nil {
+		return st.Profile.ID, st.Profile.Name
+	}
+	return "", ""
+}
+
+func (a *App) openCreateProfileModal() {
+	a.modalProfileTargetID.Set("")
+	a.modalProfileInitName.Set("")
+	a.modalProfileMode.Set("create")
+}
+
+func (a *App) openRenameProfileModal(id, currentName string) {
+	a.modalProfileTargetID.Set(id)
+	a.modalProfileInitName.Set(currentName)
+	a.modalProfileMode.Set("rename")
+}
+
+func (a *App) resetDeleteProfileState() {
+	a.alertDeleteProfOpen.Set(false)
+	a.alertDeleteProfID.Set("")
+	a.alertDeleteProfName.Set("")
+	a.alertDeleteProfInit.Set(false)
+	a.alertDeleteProfHighSec.Set(false)
+	a.alertDeleteProfHasHW.Set(false)
+	a.alertDeleteProfUseHW.Set(false)
+	a.alertDeleteProfCorrupt.Set(false)
+	a.alertDeleteProfCorruptReason.Set("")
+	a.alertDeleteProfIsLast.Set(false)
+	a.alertDeleteProfConfirmName.Set("")
+	a.alertDeleteProfPass.Set("")
+}
+
+func (a *App) openDeleteProfileModal(id, name string) {
+	policy, err := a.svc.InspectProfileDeletePolicy(id)
+	if err != nil {
+		a.toastError(err)
+		return
+	}
+	targetID := policy.ProfileID
+	if targetID == "" {
+		targetID = id
+	}
+	targetName := policy.ProfileName
+	if targetName == "" {
+		targetName = name
+	}
+	a.alertDeleteProfPass.Set("")
+	a.alertDeleteProfConfirmName.Set("")
+	a.alertDeleteProfID.Set(targetID)
+	a.alertDeleteProfName.Set(targetName)
+	a.alertDeleteProfInit.Set(policy.Initialized)
+	a.alertDeleteProfHighSec.Set(policy.HighSecurityPerOp)
+	a.alertDeleteProfHasHW.Set(policy.HasHardwareSlots)
+	a.alertDeleteProfUseHW.Set(policy.HighSecurityPerOp)
+	a.alertDeleteProfCorrupt.Set(policy.Corrupted)
+	a.alertDeleteProfCorruptReason.Set(policy.CorruptReason)
+	a.alertDeleteProfIsLast.Set(policy.IsLastProfile)
+	a.alertDeleteProfOpen.Set(true)
+}
+
+func shortProfileID(id string) string {
+	trimmed := strings.TrimSpace(id)
+	runes := []rune(trimmed)
+	if len(runes) > 8 {
+		return string(runes[:8]) + "…"
+	}
+	return trimmed
 }
 
 // SwitchProfile safely switches active vault profiles with full session invalidation,
